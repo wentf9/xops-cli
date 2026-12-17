@@ -52,14 +52,24 @@ func (p *Pool) onPinHandle(msg controlMsg) {
 		return
 	}
 	if target != nil {
-		if !p.slots.bindSlotToHop(msg.handleID, msg.handleGen, target.digest, target.epoch) {
-			msg.pinResCh <- pinHandleReply{err: ErrHandleRevoked}
-			return
-		}
 		if target.pinnedHandles == nil {
 			target.pinnedHandles = make(map[plan.HandleID]uint64)
 		}
+		prevGen, hadPrev := target.pinnedHandles[msg.handleID]
 		target.pinnedHandles[msg.handleID] = msg.handleGen
+		if !p.slots.bindSlotToHop(msg.handleID, msg.handleGen, target.digest, target.epoch) {
+			if hadPrev {
+				target.pinnedHandles[msg.handleID] = prevGen
+			} else {
+				delete(target.pinnedHandles, msg.handleID)
+			}
+			if p.halted.Load() || p.closed.Load() {
+				msg.pinResCh <- pinHandleReply{err: p.terminalStateError()}
+				return
+			}
+			msg.pinResCh <- pinHandleReply{err: ErrHandleRevoked}
+			return
+		}
 	}
 	msg.pinResCh <- pinHandleReply{inst: target}
 }
@@ -273,14 +283,20 @@ func (p *Pool) onAbortRoot(root *hopInstance, doneCh chan struct{}) {
 	}
 	batch := p.collectAndDetachSubtree(root, ErrTeardownEscalated, events.PoolActionEvicted, "90ms teardown escalation abort root")
 	toClose := make([]*hopInstance, 0, len(batch))
+	restStart := 0
 	if !root.closing.Load() {
 		p.deactivateInstance(root, ErrTeardownEscalated)
 		toClose = append(toClose, root)
+		restStart = 1
 	}
 	for _, inst := range batch {
 		if inst != root && !inst.closing.Load() {
 			toClose = append(toClose, inst)
 		}
+	}
+	// Abort root first to sever the stuck child's parent transport, then close remaining descendants leaves-first.
+	if len(toClose)-restStart > 1 {
+		sortLeavesFirst(toClose[restStart:])
 	}
 	p.commitActiveConnsAndTeardown(toClose, int64(len(p.active)))
 }

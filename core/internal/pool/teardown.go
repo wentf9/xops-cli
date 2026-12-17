@@ -125,6 +125,23 @@ func (p *Pool) incTeardownPending() {
 	p.tdPending++
 	p.tdMu.Unlock()
 }
+func (p *Pool) sealTeardownPending() {
+	p.tdMu.Lock()
+	p.tdSealed = true
+	p.tdMu.Unlock()
+}
+func (p *Pool) tryIncTeardownPending() bool {
+	p.tdMu.Lock()
+	defer p.tdMu.Unlock()
+	if p.tdSealed {
+		return false
+	}
+	if p.tdPending == 0 {
+		p.tdIdleCh = make(chan struct{})
+	}
+	p.tdPending++
+	return true
+}
 func (p *Pool) decTeardownPending() {
 	p.tdMu.Lock()
 	p.tdPending--
@@ -238,7 +255,6 @@ func (p *Pool) fallbackAbortRootDirect(root *hopInstance) {
 }
 
 func (p *Pool) scheduleOrphanConnClose(conn ports.TransportConn) { p.scheduleCloserBounded(conn) }
-func (p *Pool) scheduleResourceClose(res ManagedResource)        { p.scheduleCloserBounded(res) }
 func (p *Pool) scheduleResourceCloseReserved(res ManagedResource) {
 	p.scheduleCloserBoundedReserved(res)
 }

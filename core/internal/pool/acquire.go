@@ -248,8 +248,20 @@ func (p *Pool) cancelOrDrainWaiter(msg acquireMsg, fallbackErr error) (*hopInsta
 		p.actor.SendControl(controlMsg{kind: ctrlCancelWaiter, hopDigest: msg.hopDigest, waiter: msg.waiter})
 		return nil, fallbackErr
 	}
-	if rep := <-msg.waiter.replyCh; rep.err == nil && rep.inst != nil {
-		p.releaseHopLease(rep.inst)
+	select {
+	case rep := <-msg.waiter.replyCh:
+		if rep.err == nil && rep.inst != nil {
+			p.releaseHopLease(rep.inst)
+		}
+	case <-p.actor.Done():
+		// Guard against permanent block if the actor panicked between claimGrant() and deliverGrant().
+		select {
+		case rep := <-msg.waiter.replyCh:
+			if rep.err == nil && rep.inst != nil {
+				p.releaseHopLease(rep.inst)
+			}
+		default:
+		}
 	}
 	return nil, fallbackErr
 }

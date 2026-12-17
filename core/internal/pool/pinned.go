@@ -214,18 +214,18 @@ func RegisterLeaseHandleWith[K plan.HandleKind, R ComparableManagedResource](
 	if err != nil {
 		return zero, fmt.Errorf("%w: failed to generate HandleID: %w", ErrInvalidHandle, err)
 	}
-	meta, err := p.slots.allocateHandle(p, id, planDig, binding, nil, plan.HandleKindOf[K]())
+	meta, err := p.slots.allocateHandle(p, id, planDig, binding, plan.HandleKindOf[K]())
 	if err != nil {
 		return zero, err
 	}
 	typed, err := plan.NewManagedHandle[K](meta.id, meta.gen, planDig, binding)
 	if err != nil {
-		p.rollbackSlot(meta.id)
+		p.rollbackSlot(meta.id, meta.gen)
 		return zero, err
 	}
 	inst, pinErr := p.pinHandleOnActor(meta.id, meta.gen, planDig, hopDig, hopEpoch, true)
 	if pinErr != nil || inst == nil {
-		p.rollbackSlot(meta.id)
+		p.rollbackSlot(meta.id, meta.gen)
 		if pinErr != nil {
 			return zero, pinErr
 		}
@@ -236,7 +236,7 @@ func RegisterLeaseHandleWith[K plan.HandleKind, R ComparableManagedResource](
 	defer func() {
 		if !committed {
 			_ = pinnedConn.Close()
-			p.rollbackSlot(meta.id)
+			p.rollbackSlot(meta.id, meta.gen)
 			p.sendUnpinIfBound(hopDig, hopEpoch, meta.id, meta.gen)
 		}
 	}()
@@ -247,9 +247,13 @@ func RegisterLeaseHandleWith[K plan.HandleKind, R ComparableManagedResource](
 	if err := checkValidManagedResource(res); err != nil {
 		return zero, err
 	}
-	if err := p.slots.attachResource(p, meta.id, meta.gen, res); err != nil {
+	if reserved, err := p.slots.attachResourceOrReserveClose(p, meta.id, meta.gen, res); err != nil {
 		_ = pinnedConn.Close()
-		p.scheduleResourceClose(res)
+		if reserved {
+			p.scheduleResourceCloseReserved(res)
+		} else {
+			_ = res.Close()
+		}
 		return zero, err
 	}
 	committed = true

@@ -54,6 +54,7 @@ type Pool struct {
 	teardownCompleted, teardownEscalated, nextLeaseSeq, eventSeq atomic.Uint64
 	tdMu                                                         sync.Mutex
 	tdPending                                                    int64
+	tdSealed                                                     bool
 	tdIdleCh                                                     chan struct{}
 	finalCleanupOnce, closeOnce                                  sync.Once
 	closeErr                                                     error
@@ -312,6 +313,7 @@ func (p *Pool) Close() error {
 		<-p.actor.Done()
 		workErr := p.workNursery.Close()
 		p.cleanupAfterActorExit()
+		p.sealTeardownPending()
 		_ = p.WaitPendingTeardowns(context.Background())
 		tdErr := p.teardownNursery.Wait()
 		p.closeErr = errors.Join(workErr, tdErr)

@@ -86,18 +86,29 @@ func registerHandleCore[K plan.HandleKind, R ComparableManagedResource](
 	if err != nil {
 		return zero, fmt.Errorf("%w: failed to generate HandleID: %w", ErrInvalidHandle, err)
 	}
-	meta, err := p.slots.allocateHandle(p, id, planDigest, binding, resource, plan.HandleKindOf[K]())
+	meta, err := p.slots.allocateHandle(p, id, planDigest, binding, plan.HandleKindOf[K]())
 	if err != nil {
 		return zero, err
 	}
 	typed, err := plan.NewManagedHandle[K](meta.id, meta.gen, planDigest, binding)
 	if err != nil {
-		p.rollbackSlot(meta.id)
+		p.rollbackSlot(meta.id, meta.gen)
 		return zero, err
 	}
-	if _, pinErr := p.pinHandleOnActor(meta.id, meta.gen, planDigest, hopDigest, hopEpoch, pinStrict); pinErr != nil {
-		p.rollbackSlot(meta.id)
-		return zero, pinErr
+	inst, pinErr := p.pinHandleOnActor(meta.id, meta.gen, planDigest, hopDigest, hopEpoch, pinStrict)
+	if pinErr != nil || (pinStrict && inst == nil) {
+		p.rollbackSlot(meta.id, meta.gen)
+		if pinErr != nil {
+			return zero, pinErr
+		}
+		return zero, ErrLeaseRevoked
+	}
+	if err := p.slots.attachResource(p, meta.id, meta.gen, resource); err != nil {
+		p.rollbackSlot(meta.id, meta.gen)
+		if inst != nil {
+			p.sendUnpinIfBound(inst.digest, inst.epoch, meta.id, meta.gen)
+		}
+		return zero, err
 	}
 	p.emitHandleEvent(events.PoolActionMuxHandover, typed.Kind(), typed.ID(), planDigest, typed.Generation(), "managed handle registered")
 	return typed, nil
@@ -143,7 +154,7 @@ type allocatedSlotMeta struct {
 	active    *atomic.Bool
 }
 
-func (m *slotMap) allocateHandle(p *Pool, id plan.HandleID, planDigest plan.PlanDigest, binding security.OperationBinding, res ManagedResource, kind plan.HandleKindCode) (allocatedSlotMeta, error) {
+func (m *slotMap) allocateHandle(p *Pool, id plan.HandleID, planDigest plan.PlanDigest, binding security.OperationBinding, kind plan.HandleKindCode) (allocatedSlotMeta, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if err := checkPoolAvailable(p); err != nil {
@@ -163,24 +174,44 @@ func (m *slotMap) allocateHandle(p *Pool, id plan.HandleID, planDigest plan.Plan
 	slotActive.Store(true)
 	m.slots[idx] = slotRecord{
 		occupied: true, active: slotActive, gen: gen, id: id, kind: kind, planDigest: planDigest,
-		binding: binding, resource: res, revokeCtx: revokeCtx, revokeCancel: revokeCancel,
+		binding: binding, revokeCtx: revokeCtx, revokeCancel: revokeCancel,
 	}
 	m.byID[id] = idx
 	m.activeCnt.Store(int64(len(m.byID)))
 	return allocatedSlotMeta{id: id, gen: gen, revokeCtx: revokeCtx, active: slotActive}, nil
 }
 func (m *slotMap) attachResource(p *Pool, id plan.HandleID, gen uint64, res ManagedResource) error {
+	_, err := m.attachResourceInternal(p, id, gen, res, false)
+	return err
+}
+func (m *slotMap) attachResourceOrReserveClose(p *Pool, id plan.HandleID, gen uint64, res ManagedResource) (bool, error) {
+	return m.attachResourceInternal(p, id, gen, res, true)
+}
+func (m *slotMap) attachResourceInternal(p *Pool, id plan.HandleID, gen uint64, res ManagedResource, reserveOnErr bool) (bool, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if err := checkPoolAvailable(p); err != nil {
-		return err
+		if idx, ok := m.byID[id]; ok && m.slots[idx].gen == gen && m.slots[idx].resource == nil {
+			rec := m.slots[idx]
+			_ = m.evictIndexLocked(idx, err)
+			p.sendUnpinIfBound(rec.boundHop, rec.boundEpoch, rec.id, rec.gen)
+		}
+		reserved := false
+		if reserveOnErr && res != nil {
+			reserved = p.tryIncTeardownPending()
+		}
+		return reserved, err
 	}
 	idx, ok := m.byID[id]
 	if !ok || !m.slots[idx].occupied || m.slots[idx].gen != gen || m.slots[idx].active == nil || !m.slots[idx].active.Load() {
-		return ErrHandleRevoked
+		reserved := false
+		if reserveOnErr && res != nil {
+			reserved = p.tryIncTeardownPending()
+		}
+		return reserved, ErrHandleRevoked
 	}
 	m.slots[idx].resource = res
-	return nil
+	return false, nil
 }
 func (m *slotMap) claimFreeSlotLocked() uint32 {
 	if n := len(m.freeList); n > 0 {
@@ -202,10 +233,12 @@ func (m *slotMap) bindSlotToHop(id plan.HandleID, gen uint64, hopDig plan.HopDig
 	m.slots[idx].boundHop, m.slots[idx].boundEpoch = hopDig, hopEpoch
 	return true
 }
-func (p *Pool) rollbackSlot(id plan.HandleID) {
+func (p *Pool) rollbackSlot(id plan.HandleID, gen uint64) {
 	p.slots.mu.Lock()
-	if idx, ok := p.slots.byID[id]; ok {
+	if idx, ok := p.slots.byID[id]; ok && p.slots.slots[idx].gen == gen && p.slots.slots[idx].resource == nil {
+		rec := p.slots.slots[idx]
 		_ = p.slots.evictIndexLocked(idx, ErrHandleRevoked)
+		p.sendUnpinIfBound(rec.boundHop, rec.boundEpoch, rec.id, rec.gen)
 	}
 	p.slots.mu.Unlock()
 }
@@ -292,11 +325,11 @@ func ReleaseHandle[K plan.HandleKind](p *Pool, handle plan.ManagedHandle[K]) err
 	res := p.slots.evictIndexLocked(idx, ErrHandleRevoked)
 	if res != nil {
 		p.incTeardownPending()
+		defer p.scheduleResourceCloseReserved(res)
 	}
-	p.slots.mu.Unlock()
 	p.sendUnpinIfBound(rec.boundHop, rec.boundEpoch, rec.id, rec.gen)
+	p.slots.mu.Unlock()
 	p.emitHandleEvent(events.PoolActionRetired, rec.kind, rec.id, rec.planDigest, rec.gen, "managed handle released")
-	p.scheduleResourceCloseReserved(res)
 	return nil
 }
 
@@ -335,10 +368,10 @@ func (p *Pool) RevokeHandlesByPlan(planDigest plan.PlanDigest) int {
 	if p == nil || !p.initialized || !planDigest.IsValid() {
 		return 0
 	}
-	evicted := p.evictMatchingSlots(ErrHandleRevoked, func(rec slotRecord) bool {
+	evicted := p.evictMatchingSlots(ErrHandleRevoked, true, func(rec slotRecord) bool {
 		return rec.occupied && rec.planDigest.Equal(planDigest)
 	})
-	p.finalizeRevokedSlots(evicted, events.PoolActionEvicted, "revoked by plan digest", true)
+	p.finalizeRevokedSlots(evicted, events.PoolActionEvicted, "revoked by plan digest")
 	return len(evicted)
 }
 
@@ -347,21 +380,21 @@ func (p *Pool) revokeSlotsForHop(pinned map[plan.HandleID]uint64, cause error) {
 		return
 	}
 	cause = cmp.Or(cause, ErrHandleRevoked)
-	evicted := p.evictMatchingSlots(cause, func(rec slotRecord) bool {
+	evicted := p.evictMatchingSlots(cause, false, func(rec slotRecord) bool {
 		gen, ok := pinned[rec.id]
 		return ok && rec.occupied && rec.gen == gen
 	})
-	p.finalizeRevokedSlots(evicted, events.PoolActionEvicted, "revoked by detached hop", false)
+	p.finalizeRevokedSlots(evicted, events.PoolActionEvicted, "revoked by detached hop")
 }
 
 func (p *Pool) revokeAllSlots(action events.PoolEventAction, cause error) {
 	if p == nil || p.slots == nil {
 		return
 	}
-	evicted := p.evictMatchingSlots(cause, func(slotRecord) bool { return true })
-	p.finalizeRevokedSlots(evicted, action, cause.Error(), false)
+	evicted := p.evictMatchingSlots(cause, false, func(slotRecord) bool { return true })
+	p.finalizeRevokedSlots(evicted, action, cause.Error())
 }
-func (p *Pool) evictMatchingSlots(cause error, match func(slotRecord) bool) []revokedSlot {
+func (p *Pool) evictMatchingSlots(cause error, sendUnpin bool, match func(slotRecord) bool) []revokedSlot {
 	var evicted []revokedSlot
 	p.slots.mu.Lock()
 	for id, idx := range p.slots.byID {
@@ -371,22 +404,29 @@ func (p *Pool) evictMatchingSlots(cause error, match func(slotRecord) bool) []re
 			if res != nil {
 				p.incTeardownPending()
 			}
+			if sendUnpin {
+				p.sendUnpinIfBound(rec.boundHop, rec.boundEpoch, id, rec.gen)
+			}
 			evicted = append(evicted, revokedSlot{id: id, kind: rec.kind, gen: rec.gen, pd: rec.planDigest, boundHop: rec.boundHop, boundEpoch: rec.boundEpoch, res: res})
 		}
 	}
 	p.slots.mu.Unlock()
 	return evicted
 }
-func (p *Pool) finalizeRevokedSlots(evicted []revokedSlot, action events.PoolEventAction, detail string, sendUnpin bool) {
+func (p *Pool) finalizeRevokedSlots(evicted []revokedSlot, action events.PoolEventAction, detail string) {
 	if len(evicted) == 0 {
 		return
 	}
 	slices.SortFunc(evicted, func(a, b revokedSlot) int { return cmp.Compare(a.gen, b.gen) })
-	for _, ev := range evicted {
-		if sendUnpin {
-			p.sendUnpinIfBound(ev.boundHop, ev.boundEpoch, ev.id, ev.gen)
+	scheduled := 0
+	defer func() {
+		for i := scheduled; i < len(evicted); i++ {
+			p.scheduleResourceCloseReserved(evicted[i].res)
 		}
+	}()
+	for i, ev := range evicted {
 		p.emitHandleEvent(action, ev.kind, ev.id, ev.pd, ev.gen, detail)
+		scheduled = i + 1
 		p.scheduleResourceCloseReserved(ev.res)
 	}
 }

@@ -10,13 +10,15 @@ import (
 )
 
 func (p *Pool) runActor(ctx context.Context) error {
+	defer func() {
+		if !p.closed.Load() {
+			p.closed.Store(true)
+			p.haltCancel(ErrPoolClosed)
+			p.revokeAllSlots(events.PoolActionRetired, ErrPoolClosed)
+		}
+		p.cleanupAfterActorExit()
+	}()
 	err := p.actor.Run(ctx)
-	if !p.closed.Load() {
-		p.closed.Store(true)
-		p.haltCancel(ErrPoolClosed)
-		p.revokeAllSlots(events.PoolActionRetired, ErrPoolClosed)
-	}
-	p.cleanupAfterActorExit()
 	if err != nil && errors.Is(err, context.Canceled) {
 		return nil
 	}
@@ -144,8 +146,18 @@ func (p *Pool) isCurrentParent(parent *hopInstance, expectEpoch uint64) bool {
 	if parent == nil {
 		return true
 	}
-	cur, ok := p.active[parent.digest]
-	return ok && cur == parent && parent.epoch == expectEpoch && parent.active.Load() && parent.conn.IsAlive()
+	if parent.epoch != expectEpoch {
+		return false
+	}
+	for cur := parent; cur != nil; cur = cur.parent {
+		if !cur.inActiveMap || p.active[cur.digest] != cur || !cur.active.Load() || !cur.conn.IsAlive() {
+			return false
+		}
+		if cur.parent != nil && cur.parentEpoch != cur.parent.epoch {
+			return false
+		}
+	}
+	return true
 }
 func (p *Pool) isReusableInstance(inst *hopInstance, parent *hopInstance, parentEpoch uint64) bool {
 	if inst == nil || !inst.inActiveMap || !inst.active.Load() || !inst.conn.IsAlive() {

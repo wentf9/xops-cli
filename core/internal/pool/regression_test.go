@@ -719,3 +719,312 @@ func assertChanClosedNow(t *testing.T, ch <-chan struct{}, msg string) {
 		t.Fatal(msg)
 	}
 }
+
+func TestThreeHopAncestorLivenessCASRejectsDeadGrandparent(t *testing.T) {
+	t.Run("HandleHopAcquireRejectsDeadRootUnderLiveMid", func(t *testing.T) {
+		defer goleak.VerifyNone(t)
+		runThreeHopDeadGrandparentAcquireTest(t)
+	})
+	t.Run("ValidateDialPublishRejectsDeadRootAndOrphanClosesLeaf", func(t *testing.T) {
+		defer goleak.VerifyNone(t)
+		runThreeHopDeadGrandparentPublishTest(t)
+	})
+	t.Run("RegisterLeaseHandleWithReservesTdPendingOnAttachErr", func(t *testing.T) {
+		defer goleak.VerifyNone(t)
+		runAttachOrReserveCloseTeardownTest(t)
+	})
+}
+
+func newThreeHopDeadRootSetup(t *testing.T) (plan.SealedConnectionPlan, plan.SealedConnectionPlan, plan.HopDigest, plan.HopDigest) {
+	t.Helper()
+	h0 := mustHop(t, 0, "gp-root", "198.51.100.174", 22, 0, 0)
+	h1 := mustHop(t, 1, "gp-mid", "198.51.100.175", 22, 0, 0)
+	h2 := mustHop(t, 2, "gp-leaf", "198.51.100.176", 22, 0, 0)
+	midPlan := mustPlan(t, h0, h1)
+	fullPlan := mustPlan(t, h0, h1, h2)
+	dig0, _ := fullPlan.HopDigestAt(0)
+	dig2, _ := fullPlan.HopDigestAt(2)
+	return midPlan, fullPlan, dig0, dig2
+}
+
+func runThreeHopDeadGrandparentAcquireTest(t *testing.T) {
+	t.Helper()
+	midPlan, fullPlan, dig0, dig2 := newThreeHopDeadRootSetup(t)
+	var rootConn *mockConn
+	var leafDials atomic.Int32
+	dialer := &mockDialer{
+		hook: func(_ context.Context, hop plan.HopSpec, dig plan.HopDigest, _ ports.TransportConn) (ports.TransportConn, error) {
+			mc := newMockConn(dig, hop.Endpoint())
+			if dig.Equal(dig0) {
+				rootConn = mc
+			}
+			if dig.Equal(dig2) {
+				leafDials.Add(1)
+			}
+			return mc, nil
+		},
+	}
+	p, _, _ := newTestPool(t, PoolConfig{Dialer: dialer})
+	defer func() { requireNoErr(t, p.Close(), "Pool.Close") }()
+
+	ctx := context.Background()
+	midInst, err := p.acquirePlan(ctx, midPlan)
+	requireNoErr(t, err, "acquirePlan(midPlan)")
+	defer p.releaseHopLease(midInst)
+	requireTrue(t, rootConn != nil && rootConn.IsAlive() && midInst.conn.IsAlive(), "root and mid must start alive")
+
+	// Simulate async root transport death while mid.conn.IsAlive() remains true.
+	rootConn.alive.Store(false)
+	requireTrue(t, !rootConn.IsAlive() && midInst.conn.IsAlive(), "precondition: dead root, live mid")
+
+	leafHop, _ := fullPlan.HopAt(2)
+	_, err = p.acquireHop(ctx, leafHop, dig2, algebraic.Some(fullPlan.PlanDigest()), midInst, midInst.epoch)
+	requireErrIs(t, err, ErrParentEpochChanged, "handleHopAcquire(leaf) must reject dead grandparent")
+	requireTrue(t, leafDials.Load() == 0, "handleHopAcquire(leaf) must not dial leaf over dead root")
+	requireTrue(t, p.Stats().ParentCASRejections >= 1, "ParentCASRejections must increment")
+}
+
+func runThreeHopDeadGrandparentPublishTest(t *testing.T) {
+	t.Helper()
+	midPlan, fullPlan, dig0, dig2 := newThreeHopDeadRootSetup(t)
+	var rootConn *mockConn
+	leafDialEntered := make(chan struct{}, 1)
+	releaseLeafDial := make(chan struct{})
+	leafConnCh := make(chan *mockConn, 1)
+
+	dialer := &mockDialer{
+		hook: func(_ context.Context, hop plan.HopSpec, dig plan.HopDigest, _ ports.TransportConn) (ports.TransportConn, error) {
+			mc := newMockConn(dig, hop.Endpoint())
+			if dig.Equal(dig0) {
+				rootConn = mc
+			}
+			if dig.Equal(dig2) {
+				select {
+				case leafDialEntered <- struct{}{}:
+				default:
+				}
+				<-releaseLeafDial
+				leafConnCh <- mc
+			}
+			return mc, nil
+		},
+	}
+	p, _, _ := newTestPool(t, PoolConfig{Dialer: dialer})
+	defer func() { requireNoErr(t, p.Close(), "Pool.Close") }()
+
+	ctx := context.Background()
+	midInst, err := p.acquirePlan(ctx, midPlan)
+	requireNoErr(t, err, "acquirePlan(midPlan)")
+	defer p.releaseHopLease(midInst)
+	requireTrue(t, rootConn != nil, "rootConn captured")
+
+	leafHop, _ := fullPlan.HopAt(2)
+	var acquireErr error
+	runErr := conc.RunWait(ctx, func(c context.Context, n *conc.Nursery) error {
+		if gErr := n.Go(func(context.Context) error {
+			<-leafDialEntered
+			// Kill root transport asynchronously mid-dial while mid stays alive.
+			rootConn.alive.Store(false)
+			close(releaseLeafDial)
+			return nil
+		}); gErr != nil {
+			return gErr
+		}
+		_, acquireErr = p.acquireHop(c, leafHop, dig2, algebraic.Some(fullPlan.PlanDigest()), midInst, midInst.epoch)
+		return nil
+	})
+	requireNoErr(t, runErr, "conc.RunWait(3-hop mid-dial root death)")
+	requireErrIs(t, acquireErr, ErrParentEpochChanged, "validateDialPublish(leaf) must reject dead grandparent")
+	waitMockConnFromCh(t, leafConnCh, "orphan leaf connection must be closed")
+	requireNoErr(t, p.WaitPendingTeardowns(ctx), "WaitPendingTeardowns(orphan leaf)")
+	st := p.Stats()
+	requireTrue(t, st.ActiveConns == 2 && st.ParentCASRejections >= 1, "leaf must not be published and CAS rejection must increment")
+}
+
+func runAttachOrReserveCloseTeardownTest(t *testing.T) {
+	t.Helper()
+	p, _, _ := newTestPool(t, PoolConfig{})
+	defer func() { _ = p.Close() }()
+
+	ctx := context.Background()
+	pl := mustPlan(t, mustHop(t, 0, "res-td-node", "198.51.100.177", 22, 0, 0))
+	binding := mustBindingForPlan(t, pl.PlanDigest(), "tunnel", "reserve-td")
+	requireNoErr(t, p.WithLease(ctx, pl, func(context.Context, *Lease) error { return nil }), "warmup")
+
+	id, err := plan.NewHandleIDFrom(p.entropy)
+	requireNoErr(t, err, "NewHandleIDFrom")
+	meta, err := p.slots.allocateHandle(p, id, pl.PlanDigest(), binding, plan.HandleKindOf[plan.KindTunnel]())
+	requireNoErr(t, err, "allocateHandle")
+
+	_ = p.RevokeHandlesByPlan(pl.PlanDigest())
+	res := &mockManagedRes{label: "reserved-close"}
+	reserved, attachErr := p.slots.attachResourceOrReserveClose(p, meta.id, meta.gen, res)
+	requireErrIs(t, attachErr, ErrHandleRevoked, "attachResourceOrReserveClose must fail on revoked slot")
+	requireTrue(t, reserved, "attachResourceOrReserveClose must reserve tdPending while pool is open")
+
+	// tdPending is already reserved BEFORE scheduleResourceCloseReserved is called.
+	waitStarted := make(chan struct{})
+	waitDone := make(chan error, 1)
+	runErr := conc.RunWait(ctx, func(c context.Context, n *conc.Nursery) error {
+		if gErr := n.Go(func(context.Context) error {
+			close(waitStarted)
+			waitDone <- p.WaitPendingTeardowns(c)
+			return nil
+		}); gErr != nil {
+			return gErr
+		}
+		<-waitStarted
+		assertNoWaitResult(t, waitDone, "WaitPendingTeardowns must block while attachResourceOrReserveClose reservation is active")
+		p.scheduleResourceCloseReserved(res)
+		requireNoErr(t, awaitWaitResult(t, waitDone), "WaitPendingTeardowns after scheduleResourceCloseReserved")
+		return nil
+	})
+	requireNoErr(t, runErr, "conc.RunWait(attachResourceOrReserveClose)")
+	requireTrue(t, res.closeCount.Load() == 1, "resource must be closed exactly once")
+}
+
+func TestRegisterLeaseHandleWithLateStartAfterPoolCloseKeepsPoolDrained(t *testing.T) {
+	defer goleak.VerifyNone(t)
+	ctx := context.Background()
+	p, _, _ := newTestPool(t, PoolConfig{})
+	defer func() { _ = p.Close() }()
+
+	pl := mustPlan(t, mustHop(t, 0, "postclose-node", "198.51.100.178", 22, 0, 0))
+	binding := mustBindingForPlan(t, pl.PlanDigest(), "tunnel", "postclose-drain")
+
+	inStart := make(chan struct{})
+	releaseStart := make(chan struct{})
+	closeEntered := make(chan struct{})
+	releaseClose := make(chan struct{})
+	res := &mockManagedRes{
+		label: "late-postclose-res",
+		closeHook: func() error {
+			close(closeEntered)
+			<-releaseClose
+			return nil
+		},
+	}
+
+	var regErr error
+	runErr := conc.RunWait(ctx, func(c context.Context, n *conc.Nursery) error {
+		if gErr := n.Go(func(gc context.Context) error {
+			return p.WithLease(gc, pl, func(_ context.Context, lease *Lease) error {
+				_, regErr = RegisterLeaseHandleWith[plan.KindTunnel](p, lease, binding, func(revokeCtx context.Context, _ ports.TransportConn) (*mockManagedRes, error) {
+					close(inStart)
+					<-releaseStart
+					<-revokeCtx.Done()
+					return res, nil
+				})
+				return nil
+			})
+		}); gErr != nil {
+			return gErr
+		}
+		return n.Go(func(context.Context) error {
+			<-inStart
+			requireNoErr(t, p.Close(), "Pool.Close must return nil while external start() is still running")
+			close(releaseStart)
+			<-closeEntered
+			p.tdMu.Lock()
+			pending, sealed := p.tdPending, p.tdSealed
+			p.tdMu.Unlock()
+			requireTrue(t, sealed && pending == 0, "late post-Close attachResourceOrReserveClose must never resurrect tdPending")
+			requireNoErr(t, p.WaitPendingTeardowns(c), "WaitPendingTeardowns must stay immediately drained after Pool.Close")
+			close(releaseClose)
+			return nil
+		})
+	})
+	requireNoErr(t, runErr, "conc.RunWait(late post-Close start)")
+	requireErrIs(t, regErr, ErrPoolClosed, "late RegisterLeaseHandleWith must fail with ErrPoolClosed")
+	requireTrue(t, res.closeCount.Load() == 1, "late resource must be closed synchronously exactly once")
+}
+
+func TestThreeHopFastPathDeadGrandparentRetiresEntireSubtree(t *testing.T) {
+	defer goleak.VerifyNone(t)
+	_, fullPlan, dig0, _ := newThreeHopDeadRootSetup(t)
+	var firstChain []*mockConn
+	var mu sync.Mutex
+	dialer := &mockDialer{
+		hook: func(_ context.Context, hop plan.HopSpec, dig plan.HopDigest, _ ports.TransportConn) (ports.TransportConn, error) {
+			mc := newMockConn(dig, hop.Endpoint())
+			mu.Lock()
+			if len(firstChain) < 3 {
+				firstChain = append(firstChain, mc)
+			}
+			mu.Unlock()
+			return mc, nil
+		},
+	}
+	p, _, _ := newTestPool(t, PoolConfig{Dialer: dialer, MaxConns: 3})
+	defer func() { requireNoErr(t, p.Close(), "Pool.Close") }()
+
+	ctx := context.Background()
+	var ep1 uint64
+	requireNoErr(t, p.WithLease(ctx, fullPlan, func(_ context.Context, l *Lease) error {
+		ep1 = l.Epoch()
+		return nil
+	}), "warmup 3-hop chain")
+	requireTrue(t, p.Stats().ActiveConns == 3 && len(firstChain) == 3, "all 3 hops must be active")
+	requireTrue(t, firstChain[0].HopDigest().Equal(dig0), "firstChain[0] must be root")
+
+	// Kill root asynchronously while mid and leaf remain alive.
+	firstChain[0].alive.Store(false)
+	requireTrue(t, !firstChain[0].IsAlive() && firstChain[1].IsAlive() && firstChain[2].IsAlive(), "precondition: dead root, live mid & leaf")
+
+	var ep2 uint64
+	requireNoErr(t, p.WithLease(ctx, fullPlan, func(_ context.Context, l *Lease) error {
+		ep2 = l.Epoch()
+		return nil
+	}), "fast-path detect dead root and redial 3-hop chain")
+	requireTrue(t, ep2 > ep1, "must redial fresh leaf epoch after retiring dead root subtree")
+	requireNoErr(t, p.WaitPendingTeardowns(ctx), "WaitPendingTeardowns")
+	for i, c := range firstChain {
+		requireTrue(t, c.closeCount.Load() == 1, "old 3-hop chain member must be closed once")
+		_ = i
+	}
+	requireTrue(t, p.Stats().ActiveConns == 3 && dialer.dialCount.Load() == 6, "fresh 3-hop chain must replace retired 3-hop chain")
+}
+
+func TestCloseCloserBoundedGraceTimeoutAndCloseInstanceDirectReentry(t *testing.T) {
+	defer goleak.VerifyNone(t)
+	clk := newSimClock()
+	p, _, _ := newTestPool(t, PoolConfig{Dialer: &mockDialer{}, Clock: clk})
+	defer func() { requireNoErr(t, p.Close(), "Pool.Close") }()
+
+	// Verify closeInstanceDirect closes the underlying conn exactly once on repeated calls.
+	hop0 := mustHop(t, 0, "reentry", "198.51.100.160", 22, 0, 3)
+	pl := mustPlan(t, hop0)
+	dig0, _ := pl.HopDigestAt(0)
+	mc := newMockConn(dig0, hop0.Endpoint())
+	inst := &hopInstance{conn: mc, closeDone: make(chan struct{})}
+	p.closeInstanceDirect(inst)
+	p.closeInstanceDirect(inst)
+	requireTrue(t, mc.closeCount.Load() == 1, "closeInstanceDirect must be idempotent via closeOnce")
+	select {
+	case <-inst.closeDone:
+	default:
+		t.Fatal("closeInstanceDirect must close closeDone")
+	}
+
+	// Verify closeCloserBounded escalates when a managed resource exceeds teardownGrace (90ms).
+	closeEntered := make(chan struct{})
+	releaseClose := make(chan struct{})
+	defer close(releaseClose)
+	res := &mockManagedRes{
+		label: "stuck-res",
+		closeHook: func() error {
+			close(closeEntered)
+			<-releaseClose
+			return nil
+		},
+	}
+	requireTrue(t, p.tryIncTeardownPending(), "tryIncTeardownPending")
+	p.scheduleResourceCloseReserved(res)
+	<-closeEntered
+	clk.WaitTimerCreated(t, 1)
+	clk.Advance(p.teardownGrace + time.Millisecond)
+	waitCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	requireNoErr(t, p.WaitPendingTeardowns(waitCtx), "WaitPendingTeardowns must return after grace escalation")
+	requireTrue(t, p.teardownEscalated.Load() == 1, "expected teardownEscalated == 1 on stuck resource")
+}

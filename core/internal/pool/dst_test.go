@@ -200,12 +200,12 @@ func mustPoolDSTPlans(t *testing.T) poolDSTPlans {
 }
 
 type dstManagedRes struct {
-	closed atomic.Bool
+	closes atomic.Int64
 }
 
-func (r *dstManagedRes) IsValid() bool { return r != nil && !r.closed.Load() }
+func (r *dstManagedRes) IsValid() bool { return r != nil && r.closes.Load() == 0 }
 func (r *dstManagedRes) Close() error {
-	r.closed.Store(true)
+	r.closes.Add(1)
 	return nil
 }
 
@@ -259,6 +259,13 @@ func TestDST_PoolRandomizedConcurrencyAndFaults(t *testing.T) {
 	})
 }
 
+type poolDSTHandles struct {
+	mu              sync.Mutex
+	handles         []plan.ManagedHandle[plan.KindSession]
+	resources       []*dstManagedRes
+	failedResources []*dstManagedRes
+}
+
 func runPoolChaosSeed(fx poolDSTPlans, seed uint64) error {
 	rng := sim.NewSeededRand(seed)
 	clk := sim.NewSynctestClock()
@@ -290,12 +297,10 @@ func runPoolChaosSeed(fx poolDSTPlans, seed uint64) error {
 		return err
 	}
 
-	var mu sync.Mutex
-	var handles []plan.ManagedHandle[plan.KindSession]
-	var resources []*dstManagedRes
+	var hs poolDSTHandles
 	triggerHalt := rng.IntN(4) == 0
 
-	runErr := runPoolChaosWorkload(fx, p, dialer, rng, triggerHalt, &mu, &handles, &resources)
+	runErr := runPoolChaosWorkload(fx, p, dialer, rng, triggerHalt, &hs)
 	closeErr := p.Close()
 	if runErr != nil {
 		return runErr
@@ -303,7 +308,7 @@ func runPoolChaosSeed(fx poolDSTPlans, seed uint64) error {
 	if closeErr != nil {
 		return fmt.Errorf("Pool.Close 失败: %w", closeErr)
 	}
-	return verifyPoolPostClose(p, dialer, scopeDialer, clk, resources, triggerHalt)
+	return verifyPoolPostClose(p, dialer, scopeDialer, clk, &hs, triggerHalt)
 }
 
 func runPoolChaosWorkload(
@@ -312,16 +317,14 @@ func runPoolChaosWorkload(
 	dialer *sim.SimDialer,
 	rng *sim.SeededRand,
 	triggerHalt bool,
-	mu *sync.Mutex,
-	handles *[]plan.ManagedHandle[plan.KindSession],
-	resources *[]*dstManagedRes,
+	hs *poolDSTHandles,
 ) error {
 	return conc.RunWait(context.Background(), func(_ context.Context, n *conc.Nursery) error {
 		for w := range 4 {
 			wRng := rng.Fork()
 			doHalt := triggerHalt && w == 3
 			if gErr := n.Go(func(wCtx context.Context) error {
-				return runPoolWorkerSteps(wCtx, fx, p, dialer, wRng, mu, handles, resources, doHalt)
+				return runPoolWorkerSteps(wCtx, fx, p, dialer, wRng, hs, doHalt)
 			}); gErr != nil {
 				return gErr
 			}
@@ -336,9 +339,7 @@ func runPoolWorkerSteps(
 	p *pool.Pool,
 	dialer *sim.SimDialer,
 	rng *sim.SeededRand,
-	mu *sync.Mutex,
-	handles *[]plan.ManagedHandle[plan.KindSession],
-	resources *[]*dstManagedRes,
+	hs *poolDSTHandles,
 	doHalt bool,
 ) error {
 	steps := 5 + rng.IntN(4)
@@ -348,7 +349,7 @@ func runPoolWorkerSteps(
 			p.GateHalted(sim.ErrSimulatedENOSPC)
 			continue
 		}
-		if err := execSinglePoolAction(ctx, fx, p, dialer, rng, mu, handles, resources); err != nil {
+		if err := execSinglePoolAction(ctx, fx, p, dialer, rng, hs); err != nil {
 			return err
 		}
 	}
@@ -361,9 +362,7 @@ func execSinglePoolAction(
 	p *pool.Pool,
 	dialer *sim.SimDialer,
 	rng *sim.SeededRand,
-	mu *sync.Mutex,
-	handles *[]plan.ManagedHandle[plan.KindSession],
-	resources *[]*dstManagedRes,
+	hs *poolDSTHandles,
 ) error {
 	pl := fx.all[rng.IntN(len(fx.all))]
 	switch rng.IntN(8) {
@@ -384,7 +383,7 @@ func execSinglePoolAction(
 			conns[rng.IntN(len(conns))].Drop()
 		}
 	default:
-		return execPoolHandleStep(ctx, fx, p, pl, rng, mu, handles, resources)
+		return execPoolHandleStep(ctx, fx, p, pl, rng, hs)
 	}
 	return nil
 }
@@ -457,28 +456,32 @@ func execPoolHandleStep(
 	p *pool.Pool,
 	pl plan.SealedConnectionPlan,
 	rng *sim.SeededRand,
-	mu *sync.Mutex,
-	handles *[]plan.ManagedHandle[plan.KindSession],
-	resources *[]*dstManagedRes,
+	hs *poolDSTHandles,
 ) error {
 	if rng.Bool() {
 		res := &dstManagedRes{}
 		h, err := pool.RegisterHandle[plan.KindSession](p, pl.PlanDigest(), fx.bindings[pl.PlanDigest()], res)
 		if err == nil {
-			mu.Lock()
-			*handles = append(*handles, h)
-			*resources = append(*resources, res)
-			mu.Unlock()
+			hs.mu.Lock()
+			hs.handles = append(hs.handles, h)
+			hs.resources = append(hs.resources, res)
+			hs.mu.Unlock()
 			return nil
 		}
+		if res.closes.Load() != 0 {
+			return fmt.Errorf("RegisterHandle 失败 (%w) 后连接池不得关闭调用方资源", err)
+		}
+		hs.mu.Lock()
+		hs.failedResources = append(hs.failedResources, res)
+		hs.mu.Unlock()
 		return checkPoolChaosErr("RegisterHandle", err)
 	}
-	mu.Lock()
+	hs.mu.Lock()
 	var h plan.ManagedHandle[plan.KindSession]
-	if len(*handles) > 0 {
-		h = (*handles)[rng.IntN(len(*handles))]
+	if len(hs.handles) > 0 {
+		h = hs.handles[rng.IntN(len(hs.handles))]
 	}
-	mu.Unlock()
+	hs.mu.Unlock()
 	if !h.IsValid() {
 		return nil
 	}
@@ -493,7 +496,7 @@ func execPoolHandleStep(
 	}
 }
 
-func verifyPoolPostClose(p *pool.Pool, dialer *sim.SimDialer, scopeDialer *leaseScopeAssertDialer, clk *sim.SynctestClock, resources []*dstManagedRes, triggerHalt bool) error {
+func verifyPoolPostClose(p *pool.Pool, dialer *sim.SimDialer, scopeDialer *leaseScopeAssertDialer, clk *sim.SynctestClock, hs *poolDSTHandles, triggerHalt bool) error {
 	st := p.Stats()
 	if !st.Closed || st.ActiveConns != 0 || st.DialingConns != 0 || st.ActiveLeases != 0 || st.ActiveHandles != 0 {
 		return fmt.Errorf("Close 后连接池状态未归零: %+v", st)
@@ -510,9 +513,14 @@ func verifyPoolPostClose(p *pool.Pool, dialer *sim.SimDialer, scopeDialer *lease
 	if clk.PendingTimers() != 0 {
 		return fmt.Errorf("Close 后 SynctestClock 残留未释放定时器: pending=%d", clk.PendingTimers())
 	}
-	for i, res := range resources {
-		if !res.closed.Load() {
-			return fmt.Errorf("Close 后第 %d 个托管资源未被关闭", i)
+	for i, res := range hs.resources {
+		if n := res.closes.Load(); n != 1 {
+			return fmt.Errorf("Close 后第 %d 个托管资源关闭次数期望 1，实际=%d", i, n)
+		}
+	}
+	for i, res := range hs.failedResources {
+		if n := res.closes.Load(); n != 0 {
+			return fmt.Errorf("Close 后第 %d 个注册失败的资源不得被连接池关闭，实际=%d", i, n)
 		}
 	}
 	return nil
