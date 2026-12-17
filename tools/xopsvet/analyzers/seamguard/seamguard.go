@@ -93,20 +93,35 @@ func matchPkgPrefix(relPkg, prefix string) bool {
 
 func inspectFile(info *types.Info, file *ast.File, currentPkgPath string, rules []SeamRule) []vetutil.Diag {
 	var diags []vetutil.Diag
+	callFuns := make(map[ast.Expr]struct{})
 	ast.Inspect(file, func(n ast.Node) bool {
 		switch node := n.(type) {
 		case *ast.CallExpr:
+			callFuns[ast.Unparen(node.Fun)] = struct{}{}
 			diags = append(diags, checkCallNode(info, node, rules)...)
 		case *ast.Ident:
 			diags = append(diags, checkIdentUseNode(info, node, rules)...)
 		case *ast.SelectorExpr:
-			diags = append(diags, checkFieldSelectorNode(info, node, rules)...)
+			_, isCallee := callFuns[node]
+			diags = append(diags, checkFieldSelectorNode(info, node, isCallee, rules)...)
 		case *ast.CompositeLit:
 			diags = append(diags, checkCompositeLitFields(info, node, rules)...)
 		case *ast.TypeSpec:
 			diags = append(diags, checkStructFieldDecl(node, currentPkgPath, rules)...)
 		case *ast.InterfaceType:
 			diags = append(diags, checkInterfaceMethodDecl(info, node, rules)...)
+		case *ast.ReturnStmt:
+			diags = append(diags, checkReturnSymbolNode(info, node, rules)...)
+		case *ast.AssignStmt:
+			diags = append(diags, checkAssignErrorSymbolNode(info, node, rules)...)
+		case *ast.ValueSpec:
+			diags = append(diags, checkValueSpecErrorSymbolNode(info, node, rules)...)
+		case *ast.SendStmt:
+			diags = append(diags, checkErrorExprList(info, []ast.Expr{node.Value}, rules)...)
+		case *ast.ExprStmt:
+			if call, ok := ast.Unparen(node.X).(*ast.CallExpr); ok && isVoidCall(info, call) {
+				diags = append(diags, checkErrorExprList(info, call.Args, rules)...)
+			}
 		}
 		return true
 	})
@@ -169,13 +184,13 @@ func checkIdentUseNode(info *types.Info, id *ast.Ident, rules []SeamRule) []vetu
 	return diags
 }
 
-func checkFieldSelectorNode(info *types.Info, selExpr *ast.SelectorExpr, rules []SeamRule) []vetutil.Diag {
+func checkFieldSelectorNode(info *types.Info, selExpr *ast.SelectorExpr, isCallee bool, rules []SeamRule) []vetutil.Diag {
 	sel := info.Selections[selExpr]
 	if sel == nil {
 		return nil
 	}
 	if _, ok := sel.Obj().(*types.Func); ok {
-		return checkMethodSelectorUse(sel, selExpr, rules)
+		return checkMethodSelectorUse(sel, selExpr, isCallee, rules)
 	}
 	v, ok := sel.Obj().(*types.Var)
 	if !ok || !v.IsField() {

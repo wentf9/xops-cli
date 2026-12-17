@@ -53,8 +53,8 @@ func TestSeamGuardAllRuleKinds(t *testing.T) {
 
 func TestDefaultRulesIntegrity(t *testing.T) {
 	rules := defaultRules()
-	if len(rules) != 13 {
-		t.Fatalf("expected 13 seamguard rules, got %d", len(rules))
+	if len(rules) != 16 {
+		t.Fatalf("expected 16 seamguard rules, got %d", len(rules))
 	}
 	seenIDs := make(map[string]bool, len(rules))
 	activeIDs := make([]string, 0, len(rules))
@@ -74,6 +74,7 @@ func TestDefaultRulesIntegrity(t *testing.T) {
 		"SG-01", "SG-02", "SG-04", "SG-05",
 		"SG-10a", "SG-11", "SG-14",
 		"SG-15a", "SG-15b", "SG-17", "SG-18", "SG-19", "SG-20",
+		"SG-21", "SG-22", "SG-23",
 	} {
 		if !slices.Contains(activeIDs, wantActive) {
 			t.Fatalf("expected %s to be active; active=%v", wantActive, activeIDs)
@@ -116,7 +117,7 @@ func assertRuleTargetsValid(t *testing.T, r SeamRule) {
 func assertRuleKindConfig(t *testing.T, r SeamRule) {
 	t.Helper()
 	switch r.Kind {
-	case RuleKindCall, RuleKindSymbolUse, RuleKindRawANSISGR:
+	case RuleKindCall, RuleKindSymbolUse, RuleKindRawANSISGR, RuleKindReturnSymbol:
 	case RuleKindCallArgPrefix:
 		if len(r.ArgPrefixes) == 0 {
 			t.Fatalf("rule %s missing ArgPrefixes", r.ID)

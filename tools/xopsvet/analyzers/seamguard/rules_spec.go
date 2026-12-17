@@ -9,6 +9,7 @@ const (
 	RuleKindRawANSISGR
 	RuleKindCallArgExact
 	RuleKindInterfaceMethod
+	RuleKindReturnSymbol
 )
 
 type SymbolTarget struct {
@@ -18,19 +19,20 @@ type SymbolTarget struct {
 }
 
 type SeamRule struct {
-	ID             string
-	Active         bool
-	Kind           RuleKind
-	CallerScope    []string
-	AllowPkgs      []string
-	Targets        []SymbolTarget
-	MethodNames    []string
-	ArgIndex       int
-	ArgPrefixes    []string
-	ArgExactValues []string
-	CanonicalAPI   string
-	Diagnostic     string
-	ActivationRef  string
+	ID              string
+	Active          bool
+	Kind            RuleKind
+	ForbidMethodRef bool
+	CallerScope     []string
+	AllowPkgs       []string
+	Targets         []SymbolTarget
+	MethodNames     []string
+	ArgIndex        int
+	ArgPrefixes     []string
+	ArgExactValues  []string
+	CanonicalAPI    string
+	Diagnostic      string
+	ActivationRef   string
 }
 
 const xopsMod = "github.com/wentf9/xops-cli/"
@@ -50,6 +52,9 @@ func defaultRules() []SeamRule {
 		ruleSG18DNSNoImplicitOperatorReadFS(),
 		ruleSG19TUINoDirScanInterface(),
 		ruleSG20EngineNoSecondAuditDispatcher(),
+		ruleSG21StoreNoRawAppendLine(),
+		ruleSG22GateNoSelfMatchesBlockedCommands(),
+		ruleSG23MCPToolsNoRawErrGateHaltedReturn(),
 	}
 }
 
@@ -272,5 +277,54 @@ func ruleSG20EngineNoSecondAuditDispatcher() SeamRule {
 		CanonicalAPI:  "core/internal/gate.Gate",
 		Diagnostic:    "禁止在 core/engine/** 中装配或引用 events.NewAuditDispatcher / AuditDispatcher 作为第二套独立熔断状态机；审计落盘与 Halted 熔断由 core/internal/gate.Gate 唯一持有",
 		ActivationRef: "Phase 2A (active)",
+	}
+}
+
+func ruleSG21StoreNoRawAppendLine() SeamRule {
+	return SeamRule{
+		ID:              "SG-21",
+		Active:          true,
+		Kind:            RuleKindCall,
+		ForbidMethodRef: true,
+		CallerScope:     []string{"internal/host/store"},
+		Targets: []SymbolTarget{
+			{PkgPath: xopsMod + "core/ports", Receiver: "RootHandle", Names: []string{"AppendLine"}},
+			{PkgPath: xopsMod + "core/osfs", Receiver: "*", Names: []string{"AppendLine"}},
+		},
+		CanonicalAPI:  "CreateExclusive (Seq==1) / AppendLineExisting (Seq>1)",
+		Diagnostic:    "禁止在 internal/host/store 中调用带 O_CREAT 语义的 AppendLine 追加 WAL，避免复活已裁剪旧代文件；首帧请用 CreateExclusive，后续帧请用 AppendLineExisting",
+		ActivationRef: "Formal Anti-Loop Gate (active)",
+	}
+}
+
+func ruleSG22GateNoSelfMatchesBlockedCommands() SeamRule {
+	return SeamRule{
+		ID:              "SG-22",
+		Active:          true,
+		Kind:            RuleKindCall,
+		ForbidMethodRef: true,
+		CallerScope:     []string{"core/internal/gate", "core/internal/usecase/session"},
+		Targets: []SymbolTarget{
+			{PkgPath: xopsMod + "core/internal/gate", Receiver: "Gate", Names: []string{"MatchesBlockedCommands"}},
+			{PkgPath: xopsMod + "core/internal/gate", Receiver: "Authorizer", Names: []string{"MatchesBlockedCommands"}},
+		},
+		CanonicalAPI:  "g.policy.MatchesBlockedCommands + 显式 g.haltedErr()（包外用 g.IsHalted() + g.Policy().MatchesBlockedCommands）",
+		Diagnostic:    "禁止在 core/internal/gate 与 core/internal/usecase/session 调用 (*Gate)/Authorizer.MatchesBlockedCommands，防止将 Gate 熔断误判为命令命中黑名单",
+		ActivationRef: "Formal Anti-Loop Gate (active)",
+	}
+}
+
+func ruleSG23MCPToolsNoRawErrGateHaltedReturn() SeamRule {
+	return SeamRule{
+		ID:          "SG-23",
+		Active:      true,
+		Kind:        RuleKindReturnSymbol,
+		CallerScope: []string{"core/internal/mcpruntime/tools"},
+		Targets: []SymbolTarget{
+			{PkgPath: xopsMod + "core/internal/gate", Names: []string{"ErrGateHalted"}},
+		},
+		CanonicalAPI:  "session.GateHaltedOrClientCancelErr(ctx) / gateHaltedOrClientCancelErr(ctx)",
+		Diagnostic:    "禁止在 MCP 工具层直接 return、赋值或包装返回 gate.ErrGateHalted；必须经由 session.GateHaltedOrClientCancelErr(ctx) 保留纯客户端取消抑制语义",
+		ActivationRef: "Formal Anti-Loop Gate (active)",
 	}
 }
