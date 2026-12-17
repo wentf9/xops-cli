@@ -153,7 +153,7 @@ func initStoreAndPolicy(
 	}
 	cfg.Security.AuditSink = auditSink
 	cfg.Security.Reconciler = reconciler
-	stack.Add("audit", func(context.Context) error { return auditSink.Close() })
+	stack.Add("audit", func(shutCtx context.Context) error { return auditSink.DrainAndClose(shutCtx) })
 	stack.Add("store", func(context.Context) error { return nil })
 
 	if err = initVaultAndSessionCache(ctx, doc, mode, cfg, extras, stack); err != nil {

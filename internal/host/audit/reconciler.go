@@ -101,7 +101,7 @@ func (r *FileReconciler) ReconcileCrashedAudits(ctx context.Context, now time.Ti
 		report, rErr = r.reconcileInRoot(ctx, root, now.UTC().Round(0))
 		return rErr
 	})
-	if errors.Is(err, ports.ErrNotFound) {
+	if errors.Is(err, ports.ErrNotFound) && !report.IsValid() {
 		return ports.NewCrashReconcileReport(ports.CrashReconcileReportSpec{})
 	}
 	return report, err
@@ -150,20 +150,17 @@ func (r *FileReconciler) reconcileInRoot(ctx context.Context, root ports.RootHan
 	var abortedOps []security.OperationID
 	for _, entry := range entries {
 		if err := ctx.Err(); err != nil {
-			return algebraic.Zero[ports.CrashReconcileReport](), err
+			return buildPartialReconcileReport(scanned, liveSkipped, deadClaimed, abortedOps, err)
 		}
 		procID, lockDest, ok, pErr := r.parseLockCandidate(entry)
 		if errors.Is(pErr, ports.ErrNotRegularFile) {
-			return algebraic.Zero[ports.CrashReconcileReport](), pErr
+			return buildPartialReconcileReport(scanned, liveSkipped, deadClaimed, abortedOps, pErr)
 		}
 		if pErr != nil || !ok {
 			continue
 		}
 		scanned++
 		status, ops, cErr := r.claimOneLock(ctx, root, procID, lockDest, now)
-		if cErr != nil {
-			return algebraic.Zero[ports.CrashReconcileReport](), cErr
-		}
 		switch status {
 		case lockClaimLive:
 			liveSkipped++
@@ -172,6 +169,9 @@ func (r *FileReconciler) reconcileInRoot(ctx context.Context, root ports.RootHan
 			abortedOps = append(abortedOps, ops...)
 		case lockClaimVanished:
 		}
+		if cErr != nil {
+			return buildPartialReconcileReport(scanned, liveSkipped, deadClaimed, abortedOps, cErr)
+		}
 	}
 	return ports.NewCrashReconcileReport(ports.CrashReconcileReportSpec{
 		ScannedLocks:      scanned,
@@ -179,6 +179,26 @@ func (r *FileReconciler) reconcileInRoot(ctx context.Context, root ports.RootHan
 		DeadLocksClaimed:  deadClaimed,
 		AbortedOperations: abortedOps,
 	})
+}
+
+func buildPartialReconcileReport(
+	scanned, liveSkipped, deadClaimed int,
+	abortedOps []security.OperationID,
+	cause error,
+) (ports.CrashReconcileReport, error) {
+	if deadClaimed == 0 && len(abortedOps) == 0 {
+		return algebraic.Zero[ports.CrashReconcileReport](), cause
+	}
+	rep, rErr := ports.NewCrashReconcileReport(ports.CrashReconcileReportSpec{
+		ScannedLocks:      scanned,
+		LiveLocksSkipped:  liveSkipped,
+		DeadLocksClaimed:  deadClaimed,
+		AbortedOperations: abortedOps,
+	})
+	if rErr != nil {
+		return algebraic.Zero[ports.CrashReconcileReport](), cause
+	}
+	return rep, cause
 }
 
 type lockClaimStatus uint8
@@ -227,10 +247,10 @@ func (r *FileReconciler) claimOneLock(
 		}
 		if len(pending) > 0 {
 			ops, sErr := r.reconcileSlowPath(ctx, root, procID, pending, now)
+			aborted = ops
 			if sErr != nil {
 				return sErr
 			}
-			aborted = ops
 		}
 		return truncateAndRewind(lf)
 	})
@@ -238,13 +258,16 @@ func (r *FileReconciler) claimOneLock(
 		return lockClaimVanished, nil, nil
 	}
 	if err != nil {
+		if acquired && len(aborted) > 0 {
+			return lockClaimDead, aborted, err
+		}
 		return lockClaimVanished, nil, err
 	}
 	if !acquired {
 		return lockClaimLive, nil, nil
 	}
 	if _, rmErr := osfs.RemoveLockedFileSafely(root, lockDest); rmErr != nil {
-		return lockClaimVanished, nil, rmErr
+		return lockClaimDead, aborted, rmErr
 	}
 	return lockClaimDead, aborted, nil
 }
@@ -402,14 +425,14 @@ func appendAbortedEntries(
 			Command:     auth.Command(),
 		})
 		if err != nil {
-			return nil, err
+			return aborted, err
 		}
 		rawJSON, err := entry.CanonicalJSON()
 		if err != nil {
-			return nil, err
+			return aborted, err
 		}
 		if err := root.AppendLine(auditDest, auditFilePerm, rawJSON); err != nil {
-			return nil, i18n.WrapS(ports.ErrAuditWriteFailed, err, i18n.KeyHostAuditAppendAbortedFailed)
+			return aborted, i18n.WrapS(ports.ErrAuditWriteFailed, err, i18n.KeyHostAuditAppendAbortedFailed)
 		}
 		aborted = append(aborted, opID)
 	}
