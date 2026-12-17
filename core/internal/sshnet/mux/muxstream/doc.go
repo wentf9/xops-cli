@@ -8,6 +8,7 @@ import (
 	"io/fs"
 	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/wentf9/xops-cli/core/conc"
@@ -26,8 +27,11 @@ type HalfWriteCloser interface {
 }
 
 type SyncFrameWriter struct {
-	mu sync.Mutex
-	w  io.Writer
+	mu     sync.Mutex
+	w      io.Writer
+	closed atomic.Bool
+	failed atomic.Bool
+	err    error
 }
 
 func NewSyncFrameWriter(w io.Writer) *SyncFrameWriter {
@@ -35,9 +39,58 @@ func NewSyncFrameWriter(w io.Writer) *SyncFrameWriter {
 }
 
 func (fw *SyncFrameWriter) Write(msgType uint32, body []byte) error {
+	if fw == nil || fw.w == nil || fw.closed.Load() {
+		return net.ErrClosed
+	}
 	fw.mu.Lock()
 	defer fw.mu.Unlock()
-	return WritePacket(fw.w, msgType, body)
+	if fw.closed.Load() {
+		return net.ErrClosed
+	}
+	if fw.err != nil {
+		return fw.err
+	}
+	err := WritePacket(fw.w, msgType, body)
+	if err != nil && !errors.Is(err, ports.ErrLimitExceeded) {
+		fw.err = err
+		fw.failed.Store(true)
+	}
+	return err
+}
+
+// WriteFinal 原子写出终态帧并封锁后续写出，保证终态帧（如 LstMsgListenerClosed）之后不会再出现任何帧。
+func (fw *SyncFrameWriter) WriteFinal(msgType uint32, body []byte) error {
+	if fw == nil || fw.w == nil || fw.closed.Load() {
+		return net.ErrClosed
+	}
+	fw.mu.Lock()
+	defer fw.mu.Unlock()
+	if fw.closed.Load() {
+		return net.ErrClosed
+	}
+	fw.closed.Store(true)
+	if fw.err != nil {
+		return fw.err
+	}
+	err := WritePacket(fw.w, msgType, body)
+	if err != nil && !errors.Is(err, ports.ErrLimitExceeded) {
+		fw.err = err
+		fw.failed.Store(true)
+	}
+	return err
+}
+
+// Close 无锁封锁后续 Write/WriteFinal，确保关流路径不会与阻塞在底层 io.Writer 的写协程死锁。
+func (fw *SyncFrameWriter) Close() {
+	if fw == nil {
+		return
+	}
+	fw.closed.Store(true)
+}
+
+// Failed 报告底层传输是否已发生不可恢复写错误（排除写前包长超限校验错误）。
+func (fw *SyncFrameWriter) Failed() bool {
+	return fw != nil && fw.failed.Load()
 }
 
 func SpliceStreams(ctx context.Context, left, right io.ReadWriteCloser) error {
