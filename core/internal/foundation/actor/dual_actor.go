@@ -106,6 +106,10 @@ func (a *DualActor[Req, Ctrl]) SendAcquire(ctx context.Context, req Req) error {
 	a.acqMu.Unlock()
 	defer a.acqSenders.Done()
 
+	if a.isStopping() {
+		return ErrActorStopped
+	}
+
 	select {
 	case a.acquireCh <- req:
 		return nil
@@ -167,6 +171,8 @@ func (a *DualActor[Req, Ctrl]) Run(ctx context.Context) error {
 	defer close(a.actorDone)
 	defer func() {
 		a.beginStop()
+		a.acqSenders.Wait()
+		a.discardPendingAcquires()
 		a.ctrlMu.Lock()
 		a.ctrlClosed = true
 		a.ctrlQueue.reset()
@@ -182,7 +188,7 @@ func (a *DualActor[Req, Ctrl]) Run(ctx context.Context) error {
 }
 
 func (a *DualActor[Req, Ctrl]) step(ctx context.Context) (bool, error) {
-	a.drainControls()
+	a.drainControls(ctx)
 
 	if stopped, err := a.checkShutdown(ctx); stopped {
 		return true, err
@@ -190,10 +196,10 @@ func (a *DualActor[Req, Ctrl]) step(ctx context.Context) (bool, error) {
 
 	select {
 	case <-a.controlReady:
-		a.drainControls()
+		a.drainControls(ctx)
 		return false, nil
 	case req := <-a.acquireCh:
-		a.drainControls()
+		a.drainControls(ctx)
 		if stopped, err := a.isShutdown(ctx); stopped {
 			a.drainAndStopWithPending(req)
 			return true, err
@@ -212,6 +218,17 @@ func (a *DualActor[Req, Ctrl]) step(ctx context.Context) (bool, error) {
 		}
 		a.drainAndStop()
 		return true, exitErr
+	}
+}
+
+func (a *DualActor[Req, Ctrl]) isShutdownPending(ctx context.Context) bool {
+	select {
+	case <-a.stopCh:
+		return true
+	case <-ctx.Done():
+		return true
+	default:
+		return false
 	}
 }
 
@@ -243,9 +260,12 @@ func (a *DualActor[Req, Ctrl]) checkShutdown(ctx context.Context) (bool, error) 
 	return true, err
 }
 
-func (a *DualActor[Req, Ctrl]) drainControls() {
+func (a *DualActor[Req, Ctrl]) drainControls(ctx context.Context) {
 	var batch []Ctrl
 	for {
+		if a.isShutdownPending(ctx) {
+			return
+		}
 		batch = a.popControlBatch(batch)
 		if len(batch) == 0 {
 			return
@@ -253,6 +273,13 @@ func (a *DualActor[Req, Ctrl]) drainControls() {
 		for _, ctrl := range batch {
 			a.onControl(ctrl)
 		}
+	}
+}
+
+func (a *DualActor[Req, Ctrl]) drainControlBatch() {
+	batch := a.popControlBatch(nil)
+	for _, ctrl := range batch {
+		a.onControl(ctrl)
 	}
 }
 
@@ -266,7 +293,7 @@ func (a *DualActor[Req, Ctrl]) popControlBatch(dst []Ctrl) []Ctrl {
 func (a *DualActor[Req, Ctrl]) drainAndStop() {
 	a.beginStop()
 	a.acqSenders.Wait()
-	a.drainControls()
+	a.drainControlBatch()
 	a.drainAcquireCh()
 	a.closeAndDrainControls()
 }
@@ -274,7 +301,7 @@ func (a *DualActor[Req, Ctrl]) drainAndStop() {
 func (a *DualActor[Req, Ctrl]) drainAndStopWithPending(pending Req) {
 	a.beginStop()
 	a.acqSenders.Wait()
-	a.drainControls()
+	a.drainControlBatch()
 	a.onDrainRequest(pending)
 	a.drainAcquireCh()
 	a.closeAndDrainControls()
@@ -284,8 +311,18 @@ func (a *DualActor[Req, Ctrl]) drainAcquireCh() {
 	for {
 		select {
 		case req := <-a.acquireCh:
-			a.drainControls()
+			a.drainControlBatch()
 			a.onDrainRequest(req)
+		default:
+			return
+		}
+	}
+}
+
+func (a *DualActor[Req, Ctrl]) discardPendingAcquires() {
+	for {
+		select {
+		case <-a.acquireCh:
 		default:
 			return
 		}
