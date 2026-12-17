@@ -787,16 +787,39 @@ func handleServerHalfCloseFrame(
 }
 
 type chanListener struct {
+	mu       sync.Mutex
+	closed   bool
 	ch       chan net.Conn
 	closedCh chan struct{}
-	once     sync.Once
 }
 
 func newChanListener(capLen int) *chanListener {
 	return &chanListener{ch: make(chan net.Conn, capLen), closedCh: make(chan struct{})}
 }
 
+func (l *chanListener) enqueue(c net.Conn) {
+	l.mu.Lock()
+	if l.closed {
+		l.mu.Unlock()
+		_ = c.Close()
+		return
+	}
+	select {
+	case l.ch <- c:
+		l.mu.Unlock()
+	default:
+		l.mu.Unlock()
+		_ = c.Close()
+		panic("chanListener buffer overflow")
+	}
+}
+
 func (l *chanListener) Accept() (net.Conn, error) {
+	select {
+	case <-l.closedCh:
+		return nil, net.ErrClosed
+	default:
+	}
 	select {
 	case c := <-l.ch:
 		return c, nil
@@ -806,7 +829,26 @@ func (l *chanListener) Accept() (net.Conn, error) {
 }
 
 func (l *chanListener) Close() error {
-	l.once.Do(func() { close(l.closedCh) })
+	l.mu.Lock()
+	if l.closed {
+		l.mu.Unlock()
+		return nil
+	}
+	l.closed = true
+	close(l.closedCh)
+	var pending []net.Conn
+	for draining := true; draining; {
+		select {
+		case c := <-l.ch:
+			pending = append(pending, c)
+		default:
+			draining = false
+		}
+	}
+	l.mu.Unlock()
+	for _, c := range pending {
+		_ = c.Close()
+	}
 	return nil
 }
 
@@ -878,7 +920,7 @@ func verifyServerPeerWriteErrorClosesStream(t *testing.T) {
 		defer func() { _ = rl.Close() }()
 
 		badPeer := newWriteErrPeerConn(errors.New("peer broken pipe"))
-		ln.ch <- badPeer
+		ln.enqueue(badPeer)
 		ac, aErr := rl.Accept()
 		if aErr != nil {
 			return fmt.Errorf("Accept: %w", aErr)
@@ -939,7 +981,7 @@ func verifyNoServerHOLOnStalledPeerWrite(t *testing.T) {
 func driveStalledVsActiveServerStreams(ctx context.Context, n *conc.Nursery, ln *chanListener, rl *muxstream.RemoteListener) error {
 	stalledSrv, stalledPeer := net.Pipe()
 	defer func() { _ = stalledPeer.Close() }()
-	ln.ch <- stalledSrv
+	ln.enqueue(stalledSrv)
 	acStalled, err := rl.Accept()
 	if err != nil {
 		return fmt.Errorf("accept stalled: %w", err)
@@ -948,7 +990,7 @@ func driveStalledVsActiveServerStreams(ctx context.Context, n *conc.Nursery, ln 
 
 	activeSrv, activePeer := net.Pipe()
 	defer func() { _ = activePeer.Close() }()
-	ln.ch <- activeSrv
+	ln.enqueue(activeSrv)
 	acActive, err := rl.Accept()
 	if err != nil {
 		return fmt.Errorf("accept active: %w", err)
@@ -1147,7 +1189,7 @@ func driveS2CWireRaceRounds(
 ) error {
 	for range rounds {
 		peer := newRaceEOFWritePeerConn()
-		ln.ch <- peer
+		ln.enqueue(peer)
 		id := <-rec.acceptCh
 		doneCh := rec.registerCloseWait(id)
 		if wErr := fw.Write(muxstream.LstMsgData, muxstream.AppendBytes(muxstream.AppendU32(nil, id), []byte("race"))); wErr != nil {
@@ -1239,7 +1281,7 @@ func TestMuxStream_ServeListenerBridgeCloseAllUnblocksBlockedMuxWrite(t *testing
 		}); gErr != nil {
 			return gErr
 		}
-		ln.ch <- peerSrv
+		ln.enqueue(peerSrv)
 		select {
 		case <-muxConn.writeEnter:
 		case <-ctx.Done():
@@ -1444,6 +1486,7 @@ func verifyNoFramesAfterListenerClosedRound(t *testing.T, round int) {
 		t.Fatalf("round %d newLoopbackTCPPair: %v", round, err)
 	}
 	ln := newChanListener(8)
+	defer func() { _ = ln.Close() }()
 	var frames []uint32
 	var sawData atomic.Int32
 	dataReady := make(chan struct{})
@@ -1484,7 +1527,7 @@ func spawnStreamingPeers(n *conc.Nursery, ln *chanListener, count int) error {
 	payload := bytes.Repeat([]byte("P"), 2048)
 	for i := range count {
 		srvSide, peerSide := net.Pipe()
-		ln.ch <- srvSide
+		ln.enqueue(srvSide)
 		peerIdx := i
 		if err := n.Go(func(context.Context) error {
 			defer func() { _ = peerSide.Close() }()
@@ -1569,7 +1612,7 @@ func verifyRemoteListenerReceivesCloseOverTCP(t *testing.T) {
 
 		srvPeer, cliPeer := net.Pipe()
 		defer func() { _ = cliPeer.Close() }()
-		ln.ch <- srvPeer
+		ln.enqueue(srvPeer)
 		ac, aErr := rl.Accept()
 		if aErr != nil {
 			return aErr
@@ -1752,7 +1795,7 @@ func TestMuxStream_ListenerBridgeHalfCloseEdgeCases(t *testing.T) {
 func enqueueHalfCloseTestPeer(n *conc.Nursery, ln *chanListener, useCloseWriteErrConn bool) (<-chan struct{}, func(), error) {
 	if useCloseWriteErrConn {
 		badPeer := newCloseWriteErrPeerConn(errors.New("closewrite broken"))
-		ln.ch <- badPeer
+		ln.enqueue(badPeer)
 		return badPeer.closedCh, func() {}, nil
 	}
 	srvPeer, cliPeer := net.Pipe()
@@ -1766,7 +1809,7 @@ func enqueueHalfCloseTestPeer(n *conc.Nursery, ln *chanListener, useCloseWriteEr
 		_ = cliPeer.Close()
 		return nil, func() {}, gErr
 	}
-	ln.ch <- srvPeer
+	ln.enqueue(srvPeer)
 	return ch, func() { _ = cliPeer.Close() }, nil
 }
 
