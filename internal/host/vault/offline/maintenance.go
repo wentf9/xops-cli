@@ -33,7 +33,7 @@ func (v *Vault) Inspect(ctx context.Context) (ports.VaultInspectReport, error) {
 		if rErr != nil {
 			return rErr
 		}
-		stats, rErr = scanVaultForInspect(root, meta.generation)
+		stats, rErr = scanVaultForInspect(root, meta.activeItemsDir())
 		return rErr
 	})
 	if err != nil {
@@ -45,14 +45,22 @@ func (v *Vault) Inspect(ctx context.Context) (ports.VaultInspectReport, error) {
 //xops:syncclosure
 //xops:borrowed
 func (v *Vault) withMetaLocked(ctx context.Context, md pathalg.LocalRootedDest, mode ports.LockMode, fn func(root ports.RootHandle) error) error {
+	return v.withMetaLockedWithFile(ctx, md, mode, func(root ports.RootHandle, _ ports.LockedFile) error {
+		return fn(root)
+	})
+}
+
+//xops:syncclosure
+//xops:borrowed
+func (v *Vault) withMetaLockedWithFile(ctx context.Context, md pathalg.LocalRootedDest, mode ports.LockMode, fn func(root ports.RootHandle, lf ports.LockedFile) error) error {
 	return v.fs.WithRoot(v.rootDir, func(root ports.RootHandle) error {
 		if _, sErr := root.Stat(md); errors.Is(sErr, ports.ErrNotFound) {
 			return ports.ErrNotFound
 		} else if sErr != nil {
 			return sErr
 		}
-		return osfs.WithSidecarLock(ctx, root, md, mode, vaultFilePerm, func(ports.LockedFile) error {
-			return fn(root)
+		return osfs.WithSidecarLock(ctx, root, md, mode, vaultFilePerm, func(lf ports.LockedFile) error {
+			return fn(root, lf)
 		})
 	})
 }
@@ -61,9 +69,8 @@ type inspectScanStats struct {
 	itemCount, corruptItems, orphanTempFiles, staleReencryptDirs uint64
 }
 
-func scanVaultForInspect(root ports.RootHandle, gen uint64) (inspectScanStats, error) {
+func scanVaultForInspect(root ports.RootHandle, activeDir string) (inspectScanStats, error) {
 	var stats inspectScanStats
-	activeDir := itemsDirNameForGen(gen)
 	entries, err := root.ReadDir(algebraic.None[pathalg.LocalRootedDest]())
 	if err != nil {
 		return stats, err

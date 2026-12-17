@@ -36,7 +36,7 @@ func (v *Vault) Prune(ctx context.Context, req ports.VaultPruneRequest) (ports.V
 		if rErr != nil {
 			return rErr
 		}
-		return pruneInRootLocked(root, meta.generation, req.DryRun(), &spec)
+		return pruneInRootLocked(root, meta.activeItemsDir(), req.DryRun(), &spec)
 	})
 	if err != nil {
 		return zero, err
@@ -44,8 +44,7 @@ func (v *Vault) Prune(ctx context.Context, req ports.VaultPruneRequest) (ports.V
 	return ports.NewVaultPruneReport(spec)
 }
 
-func pruneInRootLocked(root ports.RootHandle, activeGen uint64, dryRun bool, spec *ports.VaultPruneReportSpec) error {
-	activeDir := itemsDirNameForGen(activeGen)
+func pruneInRootLocked(root ports.RootHandle, activeDir string, dryRun bool, spec *ports.VaultPruneReportSpec) error {
 	entries, err := root.ReadDir(algebraic.None[pathalg.LocalRootedDest]())
 	if err != nil {
 		return err

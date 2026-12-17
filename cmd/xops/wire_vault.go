@@ -243,6 +243,7 @@ func buildDefaultVaultAdapters(ctx context.Context, defaultName string, invKnown
 		PromptTimeout:  defaultOfflinePromptTimeout,
 		UnlockTimeout:  defaultOfflineUnlockTimeout,
 		SessionCache:   resolveOfflineSessionCache(deps, offline.UnlockModePassphrase, isMCP),
+		SessionEvictor: resolveOfflineSessionEvictor(deps),
 	})
 	if err != nil {
 		return wiredVault{}, i18n.Wrap(err, i18n.KeyCmdInitComponentFailed, i18n.Msg("component", i18n.NewMessage(i18n.KeyCmdCompDefaultOfflineVault)))

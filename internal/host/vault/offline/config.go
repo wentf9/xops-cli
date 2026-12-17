@@ -142,10 +142,13 @@ func (v *Vault) snapshotStoreNames() []string {
 	return slices.Clone(v.storeNames)
 }
 
-func (v *Vault) invalidateAEADIfState(staleGen uint64, staleDEKKeyID string) {
+func (v *Vault) invalidateAEADIfState(stale vaultSession) {
 	v.mu.Lock()
-	if v.generation == staleGen && (staleDEKKeyID == "" || v.dekKeyID == staleDEKKeyID) {
-		v.aead, v.generation, v.dekKeyID, v.lastActive = nil, 0, "", time.Time{}
+	if v.generation == stale.gen &&
+		v.dekKeyID == stale.dekKeyID &&
+		v.itemsDir == stale.itemsDir &&
+		v.metaFingerprint == stale.metaFingerprint {
+		v.clearSessionLocked(false)
 	}
 	v.mu.Unlock()
 }

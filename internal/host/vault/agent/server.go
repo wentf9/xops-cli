@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"math"
 	"slices"
 	"sync"
 	"time"
@@ -13,7 +14,15 @@ import (
 	"github.com/wentf9/xops-cli/internal/i18n"
 )
 
-const maxCachedVaults = 64
+const (
+	maxCachedVaults  = 64
+	maxTrackedEpochs = 256
+)
+
+type epochBarrier struct {
+	minEpoch  uint64
+	updatedAt time.Time
+}
 
 type ServerSpec struct {
 	Clock         ports.Clock
@@ -26,6 +35,7 @@ type ServerSpec struct {
 type cachedEntry struct {
 	dek        [dekBytes]byte
 	generation uint64
+	epoch      uint64
 	dekKeyID   string
 	stores     []string
 	idleTTL    time.Duration
@@ -55,6 +65,7 @@ type Server struct {
 
 	mu         sync.Mutex
 	entries    map[[vaultIDBytes]byte]*cachedEntry
+	minEpochs  map[[vaultIDBytes]byte]epochBarrier
 	everStored bool
 	closed     bool
 	closedCh   chan struct{}
@@ -94,6 +105,7 @@ func NewServer(spec ServerSpec) (*Server, error) {
 		onEmpty:       spec.OnEmpty,
 		startedAt:     spec.Clock.Now(),
 		entries:       make(map[[vaultIDBytes]byte]*cachedEntry),
+		minEpochs:     make(map[[vaultIDBytes]byte]epochBarrier),
 		closedCh:      make(chan struct{}),
 		valid:         true,
 	}, nil
@@ -133,7 +145,7 @@ func (s *Server) HandleConn(ctx context.Context, rw io.ReadWriteCloser) {
 func (s *Server) dispatchOp(w io.Writer, op byte, payload []byte) (bool, error) {
 	switch op {
 	case opStore:
-		return false, s.handleStore(w, payload)
+		return s.handleStore(w, payload)
 	case opFetch:
 		return s.handleFetch(w, payload)
 	case opStatus:
@@ -149,42 +161,58 @@ func (s *Server) dispatchOp(w io.Writer, op byte, payload []byte) (bool, error) 
 	}
 }
 
-func (s *Server) handleStore(w io.Writer, payload []byte) error {
+func (s *Server) handleStore(w io.Writer, payload []byte) (bool, error) {
 	req, err := decodeStoreReq(payload)
 	if err != nil {
-		return writeFrame(w, statusError, nil)
+		return false, writeFrame(w, statusError, nil)
 	}
 	defer req.wipe()
 
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
-		return writeFrame(w, statusError, nil)
+		return false, writeFrame(w, statusError, nil)
+	}
+	if barrier, hasBarrier := s.minEpochs[req.key.VaultID]; hasBarrier && req.key.Epoch < barrier.minEpoch {
+		s.mu.Unlock()
+		return false, writeFrame(w, statusStale, nil)
 	}
 	existing, exists := s.entries[req.key.VaultID]
+	if existing != nil && req.key.Epoch < existing.epoch {
+		s.mu.Unlock()
+		return false, writeFrame(w, statusStale, nil)
+	}
 	if !exists && len(s.entries) >= maxCachedVaults {
 		s.sweepExpiredLocked()
 	}
 	if !exists && len(s.entries) >= maxCachedVaults {
+		notifyEmpty := s.shouldNotifyEmptyLocked()
 		s.mu.Unlock()
-		return writeFrame(w, statusError, nil)
+		return notifyEmpty, writeFrame(w, statusError, nil)
+	}
+	now := s.clock.Now()
+	if !s.recordMinEpochLocked(req.key.VaultID, req.key.Epoch, now) {
+		notifyEmpty := s.shouldNotifyEmptyLocked()
+		s.mu.Unlock()
+		return notifyEmpty, writeFrame(w, statusError, nil)
 	}
 	if existing != nil {
 		existing.wipe()
 	}
 	entry := &cachedEntry{
 		generation: req.key.Generation,
+		epoch:      req.key.Epoch,
 		dekKeyID:   req.key.DEKKeyID,
 		stores:     slices.Clone(req.stores),
 		idleTTL:    req.idleTTL,
-		lastActive: s.clock.Now(),
+		lastActive: now,
 	}
 	copy(entry.dek[:], req.dek[:])
 	s.entries[req.key.VaultID] = entry
 	s.everStored = true
 	s.mu.Unlock()
 
-	return writeFrame(w, statusOK, nil)
+	return false, writeFrame(w, statusOK, nil)
 }
 
 func (s *Server) handleFetch(w io.Writer, payload []byte) (bool, error) {
@@ -198,7 +226,7 @@ func (s *Server) handleFetch(w io.Writer, payload []byte) (bool, error) {
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
-		return false, writeFrame(w, statusError, nil)
+		return false, writeFrame(w, statusMiss, nil)
 	}
 	entry, hit, notifyEmpty := s.lookupLocked(key, true)
 	var storesCopy []string
@@ -227,7 +255,7 @@ func (s *Server) handleStatus(w io.Writer, payload []byte) (bool, error) {
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
-		return false, writeFrame(w, statusError, nil)
+		return false, writeFrame(w, statusMiss, nil)
 	}
 	_, hit, notifyEmpty := s.lookupLocked(key, false)
 	s.mu.Unlock()
@@ -239,22 +267,29 @@ func (s *Server) handleStatus(w io.Writer, payload []byte) (bool, error) {
 }
 
 func (s *Server) handleEvict(w io.Writer, payload []byte) (bool, error) {
-	vaultID, err := decodeVaultIDReq(payload)
+	vaultID, minEpoch, err := decodeEvictReq(payload)
 	if err != nil {
 		return false, writeFrame(w, statusError, nil)
 	}
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
-		return false, writeFrame(w, statusError, nil)
+		return false, writeFrame(w, statusOK, nil)
 	}
 	if entry, ok := s.entries[vaultID]; ok {
 		entry.wipe()
 		delete(s.entries, vaultID)
 	}
+	barrierOK := true
+	if minEpoch > 0 {
+		barrierOK = s.recordMinEpochLocked(vaultID, minEpoch, s.clock.Now())
+	}
 	notifyEmpty := s.shouldNotifyEmptyLocked()
 	s.mu.Unlock()
 
+	if !barrierOK {
+		return notifyEmpty, writeFrame(w, statusError, nil)
+	}
 	return notifyEmpty, writeFrame(w, statusOK, nil)
 }
 
@@ -265,15 +300,26 @@ func (s *Server) handleEvictAll(w io.Writer, payload []byte) (bool, error) {
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
-		return false, writeFrame(w, statusError, nil)
+		return false, writeFrame(w, statusOK, nil)
 	}
+	now := s.clock.Now()
+	barrierFailed := false
 	for id, entry := range s.entries {
+		epoch := entry.epoch
 		entry.wipe()
 		delete(s.entries, id)
+		// Advance barrier past the evicted entry's epoch so a delayed opStore frame arriving
+		// between Unlock() and tryNotifyEmpty() cannot resurrect the evicted DEK.
+		if epoch < math.MaxUint64 && !s.recordMinEpochLocked(id, epoch+1, now) {
+			barrierFailed = true
+		}
 	}
 	notifyEmpty := s.shouldNotifyEmptyLocked()
 	s.mu.Unlock()
 
+	if barrierFailed {
+		return notifyEmpty, writeFrame(w, statusError, nil)
+	}
 	return notifyEmpty, writeFrame(w, statusOK, nil)
 }
 
@@ -359,8 +405,53 @@ func (s *Server) Close() error {
 		entry.wipe()
 		delete(s.entries, id)
 	}
+	clear(s.minEpochs)
 	s.mu.Unlock()
 	return nil
+}
+
+func (s *Server) recordMinEpochLocked(vaultID [vaultIDBytes]byte, epoch uint64, now time.Time) bool {
+	if epoch == 0 {
+		return true
+	}
+	if prev, ok := s.minEpochs[vaultID]; ok {
+		if epoch > prev.minEpoch {
+			prev.minEpoch = epoch
+		}
+		prev.updatedAt = now
+		s.minEpochs[vaultID] = prev
+		return true
+	}
+	if len(s.minEpochs) >= maxTrackedEpochs && !s.evictOldestExpiredInactiveBarrierLocked(now) {
+		return false
+	}
+	s.minEpochs[vaultID] = epochBarrier{minEpoch: epoch, updatedAt: now}
+	return true
+}
+
+func (s *Server) evictOldestExpiredInactiveBarrierLocked(now time.Time) bool {
+	var (
+		oldestID   [vaultIDBytes]byte
+		oldestTime time.Time
+		found      bool
+	)
+	for id, rec := range s.minEpochs {
+		if _, active := s.entries[id]; active {
+			continue
+		}
+		// Retain inactive barriers for at least ioTimeout so a buffered opStore frame within
+		// HandleConn's deadline cannot resurrect a just-evicted DEK.
+		if now.Before(rec.updatedAt.Add(s.ioTimeout)) {
+			continue
+		}
+		if !found || rec.updatedAt.Before(oldestTime) {
+			oldestID, oldestTime, found = id, rec.updatedAt, true
+		}
+	}
+	if found {
+		delete(s.minEpochs, oldestID)
+	}
+	return found
 }
 
 func (s *Server) isClosed() bool {
@@ -380,7 +471,7 @@ func (s *Server) lookupLocked(key offline.SessionKey, refresh bool) (*cachedEntr
 		delete(s.entries, key.VaultID)
 		return nil, false, s.shouldNotifyEmptyLocked()
 	}
-	if entry.generation != key.Generation || entry.dekKeyID != key.DEKKeyID {
+	if entry.generation != key.Generation || entry.epoch != key.Epoch || entry.dekKeyID != key.DEKKeyID {
 		return nil, false, false
 	}
 	if refresh {

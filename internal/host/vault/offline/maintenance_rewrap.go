@@ -1,6 +1,7 @@
 package offline
 
 import (
+	"bytes"
 	"context"
 	"crypto/cipher"
 	"io"
@@ -40,57 +41,59 @@ func (v *Vault) Rewrap(
 		return zero, err
 	}
 	var report ports.VaultRewrapReport
-	err = v.withMetaLocked(ctx, md, ports.LockExclusive, func(root ports.RootHandle) error {
-		var rErr error
-		report, rErr = v.rewrapLocked(ctx, root, md, req, currentPass, newPass)
-		return rErr
+	err = v.withMetaLockedWithFile(ctx, md, ports.LockExclusive, func(root ports.RootHandle, lf ports.LockedFile) error {
+		var (
+			nextEpoch uint64
+			rErr      error
+		)
+		report, nextEpoch, rErr = v.rewrapLocked(ctx, root, lf, md, req, currentPass, newPass)
+		if rErr != nil {
+			return v.evictAfterMaintErr(ctx, nextEpoch, rErr)
+		}
+		return v.evictSessionCacheCleanup(ctx, nextEpoch)
 	})
 	if err != nil {
 		return zero, err
 	}
-	if req.TargetUnlockMode() == ports.VaultUnlockModeKeyFile {
-		if err := v.evictSessionCache(ctx); err != nil {
-			return zero, err
-		}
-	}
 	return report, nil
 }
 
-func (v *Vault) rewrapLocked(ctx context.Context, root ports.RootHandle, md pathalg.LocalRootedDest, req ports.VaultRewrapRequest,
+func (v *Vault) rewrapLocked(ctx context.Context, root ports.RootHandle, lf ports.LockedFile, md pathalg.LocalRootedDest, req ports.VaultRewrapRequest,
 	//xops:borrowed
 	currentPass *secret.SecretBox,
 	//xops:borrowed
 	newPass *secret.SecretBox,
-) (ports.VaultRewrapReport, error) {
+) (ports.VaultRewrapReport, uint64, error) {
 	var zero ports.VaultRewrapReport
 	meta, _, err := readMetaInRootLocked(root, md)
 	if err != nil {
-		return zero, err
+		return zero, 0, err
 	}
 	prevMode := kdfToPortUnlockMode(meta.kdf)
 	oldKEK, err := v.deriveCurrentKEKAEAD(ctx, meta, currentPass)
 	if err != nil {
-		return zero, err
+		return zero, 0, err
 	}
 	dek, err := oldKEK.Open(nil, meta.wrapNonce, meta.wrappedDEK, []byte(dekAAD))
 	if err != nil {
-		return zero, ports.ErrAuthFailed
+		return zero, 0, ports.ErrAuthFailed
 	}
 	defer clear(dek)
 
 	switch req.TargetUnlockMode() {
 	case ports.VaultUnlockModePassphrase:
-		return v.rewrapToPassphraseLocked(ctx, root, md, meta, prevMode, req, dek, newPass)
+		return v.rewrapToPassphraseLocked(ctx, root, lf, md, meta, prevMode, req, dek, newPass)
 	case ports.VaultUnlockModeKeyFile:
-		return v.rewrapToKeyFileLocked(root, md, meta, prevMode, req, dek, newPass)
+		return v.rewrapToKeyFileLocked(root, lf, md, meta, prevMode, req, dek, newPass)
 	default:
-		return zero, i18n.EF(ports.ErrInvalidArgument, i18n.KeyHostInvalidField, i18n.Str("field", "TargetUnlockMode"))
+		return zero, 0, i18n.EF(ports.ErrInvalidArgument, i18n.KeyHostInvalidField, i18n.Str("field", "TargetUnlockMode"))
 	}
 }
 
 func (v *Vault) rewrapToPassphraseLocked(
 	ctx context.Context,
 	root ports.RootHandle,
+	lf ports.LockedFile,
 	md pathalg.LocalRootedDest,
 	meta parsedVaultMeta,
 	prevMode ports.VaultUnlockMode,
@@ -98,98 +101,158 @@ func (v *Vault) rewrapToPassphraseLocked(
 	dek []byte,
 	//xops:borrowed
 	newPass *secret.SecretBox,
-) (ports.VaultRewrapReport, error) {
+) (ports.VaultRewrapReport, uint64, error) {
 	var zero ports.VaultRewrapReport
 	if !newPass.IsValid() {
-		return zero, i18n.EF(ports.ErrInvalidArgument, i18n.KeyHostInvalidSecretBox)
+		return zero, 0, i18n.EF(ports.ErrInvalidArgument, i18n.KeyHostInvalidSecretBox)
 	}
 	params, err := v.resolveRewrapArgon2Params(meta, req)
 	if err != nil {
-		return zero, err
+		return zero, 0, err
 	}
 	var newSalt [vaultSaltBytes]byte
 	newWrapNonce := make([]byte, vaultNonceBytes)
 	if err := v.fillRandom(newSalt[:], newWrapNonce); err != nil {
-		return zero, err
+		return zero, 0, err
 	}
 	newKEK, err := v.deriveKEKAEAD(ctx, params, newSalt, newPass)
 	if err != nil {
-		return zero, err
+		return zero, 0, err
 	}
-	metaBytes, err := encodeVaultMeta(parsedVaultMeta{
+	nextMeta := parsedVaultMeta{
 		kdf: kdfArgon2id, params: params, salt: newSalt[:], wrapNonce: newWrapNonce,
 		wrappedDEK: newKEK.Seal(nil, newWrapNonce, dek, []byte(dekAAD)),
 		stores:     meta.stores, generation: meta.generation, dekKeyID: meta.dekKeyID,
-	})
+		itemsDir: meta.itemsDir,
+	}
+	metaBytes, err := encodeVaultMeta(nextMeta)
 	if err != nil {
-		return zero, err
+		return zero, 0, err
+	}
+	nextEpoch, err := bumpSessionEpochLocked(lf)
+	if err != nil {
+		return zero, 0, err
 	}
 	if err := writeAtomicBytes(root, md, metaBytes); err != nil {
-		return zero, err
+		return zero, nextEpoch, err
 	}
+	oldSess := meta.session()
 	v.mu.Lock()
 	v.unlockMode, v.kdfParams = UnlockModePassphrase, params
 	v.keyFileFS, v.keyFileDir, v.keyFileName = nil, algebraic.Zero[pathalg.LocalDir](), algebraic.Zero[pathalg.LocalRootedDest]()
+	if v.aead != nil && v.generation == oldSess.gen && v.dekKeyID == oldSess.dekKeyID && v.itemsDir == oldSess.itemsDir && v.metaFingerprint == oldSess.metaFingerprint {
+		v.metaFingerprint = nextMeta.wrapFingerprint()
+	}
 	v.mu.Unlock()
 
 	kdfPortParams, err := ports.NewVaultKDFParams(ports.VaultKDFParamsSpec{
 		Time: params.TimeCost(), MemoryKiB: params.MemoryKiB(), Threads: params.Threads(),
 	})
 	if err != nil {
-		return zero, err
+		return zero, nextEpoch, err
 	}
-	return ports.NewVaultRewrapReport(ports.VaultRewrapReportSpec{
+	rep, repErr := ports.NewVaultRewrapReport(ports.VaultRewrapReportSpec{
 		PreviousUnlockMode: prevMode, UnlockMode: ports.VaultUnlockModePassphrase,
 		KDF: kdfArgon2id, KDFParams: algebraic.Some(kdfPortParams), Generation: meta.generation,
 	})
+	return rep, nextEpoch, repErr
 }
 
-func (v *Vault) rewrapToKeyFileLocked(root ports.RootHandle, md pathalg.LocalRootedDest, meta parsedVaultMeta, prevMode ports.VaultUnlockMode, req ports.VaultRewrapRequest, dek []byte,
+func (v *Vault) rewrapToKeyFileLocked(
+	root ports.RootHandle,
+	lf ports.LockedFile,
+	md pathalg.LocalRootedDest,
+	meta parsedVaultMeta,
+	prevMode ports.VaultUnlockMode,
+	req ports.VaultRewrapRequest,
+	dek []byte,
 	//xops:borrowed
 	newPass *secret.SecretBox,
-) (ports.VaultRewrapReport, error) {
+) (ports.VaultRewrapReport, uint64, error) {
 	var zero ports.VaultRewrapReport
 	if newPass != nil {
-		return zero, errPassphraseKeyFileMix()
+		return zero, 0, errPassphraseKeyFileMix()
 	}
 	newSalt, newWrapNonce := make([]byte, hkdfSaltBytes), make([]byte, vaultNonceBytes)
 	if err := v.fillRandom(newSalt, newWrapNonce); err != nil {
-		return zero, err
+		return zero, 0, err
 	}
 	newDir, hasNewDir := req.NewKeyFileDir().Get()
 	newDest, _ := req.NewKeyFileDest().Get()
 	newKEK, reportedKeyPath, createdNewFile, err := v.prepareTargetKeyFileKEK(prevMode, hasNewDir, newDir, newDest, newSalt)
 	if err != nil {
-		return zero, err
+		return zero, 0, err
 	}
 	committed := false
+	metaWriteAttempted := false
+	var targetMetaRaw []byte
+	var targetMetaFP [32]byte
 	defer func() {
-		if !committed && createdNewFile {
-			_ = v.fs.WithRoot(newDir, func(kfRoot ports.RootHandle) error { return kfRoot.Remove(newDest) })
+		if committed || !createdNewFile {
+			return
 		}
+		if metaWriteAttempted {
+			removeKeyFileIfMetaUncommitted(v.fs, root, md, newDir, newDest, targetMetaRaw, targetMetaFP)
+			return
+		}
+		_ = v.fs.WithRoot(newDir, func(kfRoot ports.RootHandle) error { return kfRoot.Remove(newDest) })
 	}()
-	metaBytes, err := encodeVaultMeta(parsedVaultMeta{
+	nextMeta := parsedVaultMeta{
 		kdf: kdfHKDFSHA256, salt: newSalt, wrapNonce: newWrapNonce,
 		wrappedDEK: newKEK.Seal(nil, newWrapNonce, dek, []byte(dekAAD)),
 		stores:     meta.stores, generation: meta.generation, dekKeyID: meta.dekKeyID,
-	})
-	if err != nil {
-		return zero, err
+		itemsDir: meta.itemsDir,
 	}
+	metaBytes, err := encodeVaultMeta(nextMeta)
+	if err != nil {
+		return zero, 0, err
+	}
+	nextEpoch, err := bumpSessionEpochLocked(lf)
+	if err != nil {
+		return zero, 0, err
+	}
+	targetMetaRaw = metaBytes
+	targetMetaFP = nextMeta.wrapFingerprint()
+	metaWriteAttempted = true
 	if err := writeAtomicBytes(root, md, metaBytes); err != nil {
-		return zero, err
+		return zero, nextEpoch, err
 	}
 	committed = true
+	oldSess := meta.session()
 	v.mu.Lock()
 	v.unlockMode = UnlockModeKeyFile
 	if hasNewDir {
 		v.keyFileFS, v.keyFileDir, v.keyFileName = v.fs, newDir, newDest
 	}
+	if v.aead != nil && v.generation == oldSess.gen && v.dekKeyID == oldSess.dekKeyID && v.itemsDir == oldSess.itemsDir && v.metaFingerprint == oldSess.metaFingerprint {
+		v.metaFingerprint = targetMetaFP
+	}
 	v.mu.Unlock()
-	return ports.NewVaultRewrapReport(ports.VaultRewrapReportSpec{
+	rep, repErr := ports.NewVaultRewrapReport(ports.VaultRewrapReportSpec{
 		PreviousUnlockMode: prevMode, UnlockMode: ports.VaultUnlockModeKeyFile,
 		KDF: kdfHKDFSHA256, Generation: meta.generation, KeyFilePath: reportedKeyPath,
 	})
+	return rep, nextEpoch, repErr
+}
+
+func removeKeyFileIfMetaUncommitted(
+	fsPort ports.ScopedRootFS,
+	root ports.RootHandle,
+	md pathalg.LocalRootedDest,
+	newDir pathalg.LocalDir,
+	newDest pathalg.LocalRootedDest,
+	targetMetaRaw []byte,
+	targetMetaFP [32]byte,
+) {
+	diskMeta, diskRaw, err := readMetaInRootLocked(root, md)
+	if err != nil {
+		// Fail-safe: cannot prove vault.meta.json remained uncommitted; retain newly created key file.
+		return
+	}
+	if bytes.Equal(diskRaw, targetMetaRaw) || diskMeta.wrapFingerprint() == targetMetaFP {
+		return
+	}
+	_ = fsPort.WithRoot(newDir, func(kfRoot ports.RootHandle) error { return kfRoot.Remove(newDest) })
 }
 
 func (v *Vault) prepareTargetKeyFileKEK(prevMode ports.VaultUnlockMode, hasNewDir bool, newDir pathalg.LocalDir, newDest pathalg.LocalRootedDest, newSalt []byte) (cipher.AEAD, string, bool, error) {

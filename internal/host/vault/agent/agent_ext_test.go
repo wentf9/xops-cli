@@ -7,6 +7,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"io"
+	"net"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -14,7 +15,9 @@ import (
 	"time"
 
 	"github.com/wentf9/xops-cli/core/conc"
+	"github.com/wentf9/xops-cli/core/osfs"
 	"github.com/wentf9/xops-cli/core/ports"
+	"github.com/wentf9/xops-cli/internal/host/sys"
 	"github.com/wentf9/xops-cli/internal/host/vault/agent"
 	"github.com/wentf9/xops-cli/internal/host/vault/offline"
 	"go.uber.org/goleak"
@@ -1036,4 +1039,634 @@ func testClientStoreRetriesAfterShutdownRace(t *testing.T) {
 		}
 		_ = n.Wait()
 	}
+}
+
+type scriptedShutdownDialer struct {
+	mu          sync.Mutex
+	ensureCalls int
+	dialCalls   int
+	ensureFn    func(call int) error
+	dialFn      func(call int, ctx context.Context, n *conc.Nursery) (io.ReadWriteCloser, error)
+	nursery     *conc.Nursery
+}
+
+func (d *scriptedShutdownDialer) EnsureStarted(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	d.mu.Lock()
+	d.ensureCalls++
+	call := d.ensureCalls
+	fn := d.ensureFn
+	d.mu.Unlock()
+	if fn != nil {
+		return fn(call)
+	}
+	return nil
+}
+
+func (d *scriptedShutdownDialer) Dial(ctx context.Context) (io.ReadWriteCloser, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	d.mu.Lock()
+	d.dialCalls++
+	call := d.dialCalls
+	fn := d.dialFn
+	d.mu.Unlock()
+	return fn(call, ctx, d.nursery)
+}
+
+func serveOnePipeConn(ctx context.Context, n *conc.Nursery, srv *agent.Server) (io.ReadWriteCloser, error) {
+	cEnd, sEnd := newPipePair()
+	if err := n.Go(func(context.Context) error {
+		srv.HandleConn(ctx, sEnd)
+		return nil
+	}); err != nil {
+		_ = cEnd.Close()
+		_ = sEnd.Close()
+		return nil, err
+	}
+	return cEnd, nil
+}
+
+func closedPipeConn() io.ReadWriteCloser {
+	cEnd, sEnd := newPipePair()
+	_ = sEnd.Close()
+	return cEnd
+}
+
+func TestAgent_ShutdownWindowGracefulReadEvictAndMultiAttemptStore(t *testing.T) {
+	defer goleak.VerifyNone(t)
+	t.Run("ClosedServerReadAndEvictDegradeCleanly", testClosedServerReadAndEvictClean)
+	t.Run("StoreRetriesAcrossMultiStepShutdownWindow", testStoreRetriesMultiStepShutdownWindow)
+	t.Run("ReadAndEvictRecoverFromDyingEOFAndRespawn", testReadAndEvictRecoverFromDyingEOF)
+}
+
+func testClosedServerReadAndEvictClean(t *testing.T) {
+	ctx := context.Background()
+	clk := newDetClock(time.Date(2026, 12, 15, 14, 0, 0, 0, time.UTC))
+	srv, err := agent.NewServer(agent.ServerSpec{Clock: clk})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	if err := srv.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	dialer := newPipeDialer(t, srv, true)
+	defer dialer.Wait()
+	cli, err := agent.NewClient(dialer, 2*time.Second)
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	key := offline.SessionKey{VaultID: testVaultID("closed-read"), Generation: 0, DEKKeyID: "dek-c"}
+	if dek, stores, hit, err := cli.Fetch(ctx, key); err != nil || hit || dek != nil || stores != nil {
+		t.Fatalf("closed Fetch = (%v, %v, %v, %v), want clean miss", dek, stores, hit, err)
+	}
+	if unlocked, err := cli.Status(ctx, key); err != nil || unlocked {
+		t.Fatalf("closed Status = (%v, %v), want (false, nil)", unlocked, err)
+	}
+	if err := cli.Evict(ctx, key.VaultID); err != nil {
+		t.Fatalf("closed Evict = %v, want nil", err)
+	}
+	if err := cli.EvictAll(ctx); err != nil {
+		t.Fatalf("closed EvictAll = %v, want nil", err)
+	}
+}
+
+func testStoreRetriesMultiStepShutdownWindow(t *testing.T) {
+	ctx := context.Background()
+	clk := newDetClock(time.Date(2026, 12, 15, 14, 10, 0, 0, time.UTC))
+	srvDead, _ := agent.NewServer(agent.ServerSpec{Clock: clk})
+	_ = srvDead.Close()
+	srvLive, _ := agent.NewServer(agent.ServerSpec{Clock: clk})
+	defer func() { _ = srvLive.Close() }()
+
+	n, err := conc.NewNursery(context.Background())
+	if err != nil {
+		t.Fatalf("NewNursery: %v", err)
+	}
+	defer func() { _ = n.Wait() }()
+
+	// Attempt 1: hits dying srvDead (statusError)
+	// Attempt 2: hits dying socket EOF
+	// Attempt 3: EnsureStarted transiently hits osfs.ErrSlotOccupied while old daemon exits
+	// Attempt 4: reaches live respawned srvLive and succeeds!
+	d := &scriptedShutdownDialer{
+		nursery: n,
+		ensureFn: func(call int) error {
+			if call == 3 {
+				return osfs.ErrSlotOccupied
+			}
+			return nil
+		},
+		dialFn: func(call int, c context.Context, nu *conc.Nursery) (io.ReadWriteCloser, error) {
+			switch call {
+			case 1:
+				return serveOnePipeConn(c, nu, srvDead)
+			case 2:
+				return closedPipeConn(), nil
+			default:
+				return serveOnePipeConn(c, nu, srvLive)
+			}
+		},
+	}
+	cli, _ := agent.NewClient(d, 2*time.Second)
+	key := offline.SessionKey{VaultID: testVaultID("multi-retry"), Generation: 1, DEKKeyID: "dek-m"}
+	wantDEK := testDEK(0xE1)
+	if err := cli.Store(ctx, key, wantDEK, []string{"offline"}, time.Minute); err != nil {
+		t.Fatalf("Store across multi-step shutdown window failed: %v", err)
+	}
+	if srvLive.EntryCount() != 1 {
+		t.Fatalf("expected DEK in srvLive, got count=%d", srvLive.EntryCount())
+	}
+}
+
+func testReadAndEvictRecoverFromDyingEOF(t *testing.T) {
+	ctx := context.Background()
+	clk := newDetClock(time.Date(2026, 12, 15, 14, 20, 0, 0, time.UTC))
+	key := offline.SessionKey{VaultID: testVaultID("eof-read-evict"), Generation: 0, DEKKeyID: "dek-e"}
+	wantDEK := testDEK(0x7C)
+
+	// Subcase 1: dying server drops conn with EOF and then disappears (ErrNotFound) -> clean miss / no-op.
+	n1, _ := conc.NewNursery(context.Background())
+	dGone := &scriptedShutdownDialer{
+		nursery: n1,
+		dialFn: func(call int, _ context.Context, _ *conc.Nursery) (io.ReadWriteCloser, error) {
+			if call%2 == 1 {
+				return closedPipeConn(), nil
+			}
+			return nil, ports.ErrNotFound
+		},
+	}
+	cliGone, _ := agent.NewClient(dGone, 2*time.Second)
+	if _, _, hit, err := cliGone.Fetch(ctx, key); err != nil || hit {
+		t.Fatalf("Fetch(EOF->NotFound) = (hit=%v, err=%v), want miss", hit, err)
+	}
+	if unlocked, err := cliGone.Status(ctx, key); err != nil || unlocked {
+		t.Fatalf("Status(EOF->NotFound) = (%v, %v), want (false, nil)", unlocked, err)
+	}
+	if err := cliGone.Evict(ctx, key.VaultID); err != nil {
+		t.Fatalf("Evict(EOF->NotFound) = %v, want nil", err)
+	}
+	if err := cliGone.EvictAll(ctx); err != nil {
+		t.Fatalf("EvictAll(EOF->NotFound) = %v, want nil", err)
+	}
+	if dGone.ensureCalls != 0 {
+		t.Fatalf("read/evict must never call EnsureStarted, got %d", dGone.ensureCalls)
+	}
+	_ = n1.Wait()
+
+	// Subcase 2: first dial hits dying server EOF, second dial reaches newly respawned srv2 -> Evict actually evicts srv2!
+	srv2, _ := agent.NewServer(agent.ServerSpec{Clock: clk})
+	defer func() { _ = srv2.Close() }()
+	dSeed := newPipeDialer(t, srv2, true)
+	cliSeed, _ := agent.NewClient(dSeed, 2*time.Second)
+	if err := cliSeed.Store(ctx, key, wantDEK, []string{"offline"}, time.Minute); err != nil {
+		t.Fatalf("seed srv2 Store: %v", err)
+	}
+	dSeed.Wait()
+
+	n2, _ := conc.NewNursery(context.Background())
+	var dialSeq atomic.Int32
+	dSwap := &scriptedShutdownDialer{
+		nursery: n2,
+		dialFn: func(_ int, c context.Context, nu *conc.Nursery) (io.ReadWriteCloser, error) {
+			if dialSeq.Add(1)%2 == 1 {
+				return closedPipeConn(), nil
+			}
+			return serveOnePipeConn(c, nu, srv2)
+		},
+	}
+	cliSwap, _ := agent.NewClient(dSwap, 2*time.Second)
+	gotDEK, _, hit, err := cliSwap.Fetch(ctx, key)
+	defer clear(gotDEK)
+	if err != nil || !hit || !bytes.Equal(gotDEK, wantDEK) {
+		t.Fatalf("Fetch(EOF->srv2) = (hit=%v, err=%v), want hit from respawned srv2", hit, err)
+	}
+	if err := cliSwap.Evict(ctx, key.VaultID); err != nil {
+		t.Fatalf("Evict(EOF->srv2) = %v, want nil", err)
+	}
+	_ = n2.Wait()
+	if srv2.EntryCount() != 0 {
+		t.Fatalf("Evict(EOF->srv2) must evict respawned srv2, remaining=%d", srv2.EntryCount())
+	}
+}
+
+type failingReadConn struct {
+	readErr error
+}
+
+func (c *failingReadConn) Read([]byte) (int, error)    { return 0, c.readErr }
+func (c *failingReadConn) Write(p []byte) (int, error) { return len(p), nil }
+func (c *failingReadConn) Close() error                { return nil }
+
+func truncatedHeaderPipeConn(n *conc.Nursery) (io.ReadWriteCloser, error) {
+	cEnd, sEnd := newPipePair()
+	if err := n.Go(func(context.Context) error {
+		defer func() { _ = sEnd.Close() }()
+		var buf [256]byte
+		_, _ = sEnd.Read(buf[:])
+		// Write partial 4-byte header and abruptly close so readFrame returns io.ErrUnexpectedEOF.
+		_, _ = sEnd.Write([]byte("XOPS"))
+		return nil
+	}); err != nil {
+		_ = cEnd.Close()
+		_ = sEnd.Close()
+		return nil, err
+	}
+	return cEnd, nil
+}
+
+func TestAgent_EvictNonSilentFailureUnexpectedEOFAndStoreECONNRESET(t *testing.T) {
+	defer goleak.VerifyNone(t)
+	t.Run("EvictFailsOnPersistentNonTimeoutNetOpErrorWhileReadDegrades", testEvictFailsOnPersistentNetOpErr)
+	t.Run("UnexpectedEOFRetriesToNotFoundAndFailsWhenPersistentOnEvict", testUnexpectedEOFRetryAndEvictFail)
+	t.Run("StoreRetriesECONNRESETFromPruneStaleUnixSocket", testStoreRetriesECONNRESET)
+	t.Run("EvictFailsOnWrappedErrNotFoundECONNRESET", testEvictFailsOnWrappedErrNotFoundECONNRESET)
+	t.Run("EvictMasksErrNotFoundWhenCtxCancelsOnDialReset", testEvictMasksErrNotFoundWhenCtxCancelsOnDialReset)
+}
+
+func testEvictFailsOnWrappedErrNotFoundECONNRESET(t *testing.T) {
+	ctx := context.Background()
+	key := offline.SessionKey{VaultID: testVaultID("evict-wrapped-rst"), Generation: 0, DEKKeyID: "dek-wr"}
+	n, err := conc.NewNursery(context.Background())
+	if err != nil {
+		t.Fatalf("NewNursery: %v", err)
+	}
+	defer func() { _ = n.Wait() }()
+	// Mirror vaultagent.Transport.mapDialErr wrapping ECONNRESET/WSAECONNRESET in ports.ErrNotFound.
+	wrapped := errors.Join(ports.ErrNotFound, &net.OpError{Op: "dial", Net: "unix", Err: sys.ConnResetErr()})
+	var dials atomic.Int32
+	d := &scriptedShutdownDialer{
+		nursery: n,
+		dialFn: func(int, context.Context, *conc.Nursery) (io.ReadWriteCloser, error) {
+			dials.Add(1)
+			return nil, wrapped
+		},
+	}
+	cli, _ := agent.NewClient(d, 2*time.Second)
+	if err := cli.EvictAtEpoch(ctx, key.VaultID, 2); err == nil {
+		t.Fatal("EvictAtEpoch on wrapped ErrNotFound+ECONNRESET returned nil, want fail-closed error")
+	} else if errors.Is(err, ports.ErrNotFound) {
+		t.Fatalf("EvictAtEpoch retry-exhausted error must not match ports.ErrNotFound: %v", err)
+	} else if !sys.IsConnResetErr(err) {
+		t.Fatalf("EvictAtEpoch retry-exhausted error must preserve conn-reset cause: %v", err)
+	}
+	if dials.Load() < 2 {
+		t.Fatalf("expected EvictAtEpoch to retry wrapped reset error, got dials=%d", dials.Load())
+	}
+}
+
+func testEvictMasksErrNotFoundWhenCtxCancelsOnDialReset(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	key := offline.SessionKey{VaultID: testVaultID("evict-cancel-dial-rst"), Generation: 0, DEKKeyID: "dek-cdr"}
+	n, err := conc.NewNursery(context.Background())
+	if err != nil {
+		t.Fatalf("NewNursery: %v", err)
+	}
+	defer func() { _ = n.Wait() }()
+	// Cancel ctx right before returning wrapped ErrNotFound+ECONNRESET so tryExchangeOnce returns retry=false.
+	wrapped := errors.Join(ports.ErrNotFound, &net.OpError{Op: "dial", Net: "unix", Err: sys.ConnResetErr()})
+	var dials atomic.Int32
+	d := &scriptedShutdownDialer{
+		nursery: n,
+		dialFn: func(int, context.Context, *conc.Nursery) (io.ReadWriteCloser, error) {
+			dials.Add(1)
+			cancel()
+			return nil, wrapped
+		},
+	}
+	cli, err := agent.NewClient(d, 2*time.Second)
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	err = cli.EvictAtEpoch(ctx, key.VaultID, 2)
+	if dials.Load() != 1 {
+		t.Fatalf("expected exactly 1 Dial when ctx cancels during Dial, got %d", dials.Load())
+	}
+	if err == nil {
+		t.Fatal("EvictAtEpoch returned nil when ctx canceled on wrapped ErrNotFound+ECONNRESET, want fail-closed error")
+	}
+	if errors.Is(err, ports.ErrNotFound) {
+		t.Fatalf("EvictAtEpoch error must not match ports.ErrNotFound: %v", err)
+	}
+	if !sys.IsConnResetErr(err) {
+		t.Fatalf("EvictAtEpoch error must preserve conn-reset cause: %v", err)
+	}
+}
+
+func testEvictFailsOnPersistentNetOpErr(t *testing.T) {
+	ctx := context.Background()
+	key := offline.SessionKey{VaultID: testVaultID("evict-non-silent"), Generation: 0, DEKKeyID: "dek-ns"}
+
+	n, err := conc.NewNursery(context.Background())
+	if err != nil {
+		t.Fatalf("NewNursery: %v", err)
+	}
+	defer func() { _ = n.Wait() }()
+	netErr := &net.OpError{Op: "read", Net: "unix", Err: errors.New("persistent peer break")}
+	var dials atomic.Int32
+	d := &scriptedShutdownDialer{
+		nursery: n,
+		dialFn: func(int, context.Context, *conc.Nursery) (io.ReadWriteCloser, error) {
+			dials.Add(1)
+			return &failingReadConn{readErr: netErr}, nil
+		},
+	}
+	cli, _ := agent.NewClient(d, 2*time.Second)
+
+	if err := cli.Evict(ctx, key.VaultID); !errors.Is(err, netErr) {
+		t.Fatalf("Evict on persistent non-timeout net.OpError = %v, want %v (must NEVER silently return nil)", err, netErr)
+	}
+	if dials.Load() < 2 {
+		t.Fatalf("expected Evict to retry with backoff before failing, got dials=%d", dials.Load())
+	}
+	if err := cli.EvictAll(ctx); !errors.Is(err, netErr) {
+		t.Fatalf("EvictAll on persistent non-timeout net.OpError = %v, want %v", err, netErr)
+	}
+	// Fetch and Status MUST still degrade fail-closed to miss / false!
+	if dek, stores, hit, err := cli.Fetch(ctx, key); err != nil || hit || dek != nil || stores != nil {
+		t.Fatalf("Fetch on closing net.OpError = (%v, %v, %v, %v), want fail-closed miss", dek, stores, hit, err)
+	}
+	if unlocked, err := cli.Status(ctx, key); err != nil || unlocked {
+		t.Fatalf("Status on closing net.OpError = (%v, %v), want (false, nil)", unlocked, err)
+	}
+}
+
+func testUnexpectedEOFRetryAndEvictFail(t *testing.T) {
+	ctx := context.Background()
+	key := offline.SessionKey{VaultID: testVaultID("evict-unexpected-eof"), Generation: 0, DEKKeyID: "dek-ueof"}
+
+	n1, _ := conc.NewNursery(context.Background())
+	dRecover := &scriptedShutdownDialer{
+		nursery: n1,
+		dialFn: func(call int, _ context.Context, nu *conc.Nursery) (io.ReadWriteCloser, error) {
+			if call%3 != 0 {
+				return truncatedHeaderPipeConn(nu)
+			}
+			return nil, ports.ErrNotFound
+		},
+	}
+	cliRec, _ := agent.NewClient(dRecover, 2*time.Second)
+	if err := cliRec.Evict(ctx, key.VaultID); err != nil {
+		t.Fatalf("Evict(ErrUnexpectedEOF x2 -> ErrNotFound) = %v, want nil", err)
+	}
+	if err := cliRec.EvictAll(ctx); err != nil {
+		t.Fatalf("EvictAll(ErrUnexpectedEOF x2 -> ErrNotFound) = %v, want nil", err)
+	}
+	_ = n1.Wait()
+
+	n2, _ := conc.NewNursery(context.Background())
+	dPersist := &scriptedShutdownDialer{
+		nursery: n2,
+		dialFn: func(_ int, _ context.Context, nu *conc.Nursery) (io.ReadWriteCloser, error) {
+			return truncatedHeaderPipeConn(nu)
+		},
+	}
+	cliPersist, _ := agent.NewClient(dPersist, 2*time.Second)
+	if err := cliPersist.Evict(ctx, key.VaultID); !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Fatalf("Evict(persistent ErrUnexpectedEOF) = %v, want io.ErrUnexpectedEOF", err)
+	}
+	if _, _, hit, err := cliPersist.Fetch(ctx, key); err != nil || hit {
+		t.Fatalf("Fetch(persistent ErrUnexpectedEOF) = (hit=%v, err=%v), want fail-closed miss", hit, err)
+	}
+	_ = n2.Wait()
+}
+
+func testStoreRetriesECONNRESET(t *testing.T) {
+	ctx := context.Background()
+	clk := newDetClock(time.Date(2026, 12, 15, 16, 0, 0, 0, time.UTC))
+	key := offline.SessionKey{VaultID: testVaultID("store-econnreset"), Generation: 0, DEKKeyID: "dek-rst"}
+	wantDEK := testDEK(0xAB)
+
+	srvLive, _ := agent.NewServer(agent.ServerSpec{Clock: clk})
+	defer func() { _ = srvLive.Close() }()
+	n, _ := conc.NewNursery(context.Background())
+	defer func() { _ = n.Wait() }()
+
+	resetErr := &net.OpError{Op: "dial", Net: "unix", Err: sys.ConnResetErr()}
+	d := &scriptedShutdownDialer{
+		nursery: n,
+		ensureFn: func(call int) error {
+			if call == 1 {
+				return resetErr
+			}
+			return nil
+		},
+		dialFn: func(call int, c context.Context, nu *conc.Nursery) (io.ReadWriteCloser, error) {
+			if call == 1 {
+				return nil, resetErr
+			}
+			return serveOnePipeConn(c, nu, srvLive)
+		},
+	}
+	cli, _ := agent.NewClient(d, 2*time.Second)
+	if err := cli.Store(ctx, key, wantDEK, []string{"offline"}, time.Minute); err != nil {
+		t.Fatalf("Store retrying across ECONNRESET failed: %v", err)
+	}
+	if srvLive.EntryCount() != 1 {
+		t.Fatalf("expected DEK in srvLive after ECONNRESET retry, got count=%d", srvLive.EntryCount())
+	}
+}
+
+func TestAgent_EpochBarrierRejectsDelayedStaleStoreAfterEvictAndNewerStore(t *testing.T) {
+	defer goleak.VerifyNone(t)
+	ctx := context.Background()
+	clk := newDetClock(time.Date(2026, 12, 16, 10, 0, 0, 0, time.UTC))
+
+	srv, err := agent.NewServer(agent.ServerSpec{Clock: clk})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	defer func() { _ = srv.Close() }()
+	dialer := newPipeDialer(t, srv, true)
+	defer dialer.Wait()
+	cli, err := agent.NewClient(dialer, 2*time.Second)
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+
+	// Keep a second vault cached so EvictAtEpoch on vaultA does not auto-exit the daemon.
+	keepKey := offline.SessionKey{VaultID: testVaultID("keep-alive"), Generation: 0, DEKKeyID: "dek-keep", Epoch: 1}
+	if err := cli.Store(ctx, keepKey, testDEK(0x55), []string{"keep"}, time.Minute); err != nil {
+		t.Fatalf("Store(keep): %v", err)
+	}
+
+	vaultA := testVaultID("epoch-vault-a")
+	keyE1 := offline.SessionKey{VaultID: vaultA, Generation: 0, DEKKeyID: "dek-a-e1", Epoch: 1}
+	keyE2 := offline.SessionKey{VaultID: vaultA, Generation: 0, DEKKeyID: "dek-a-e2", Epoch: 2}
+	dek1 := testDEK(0xA1)
+	dek2 := testDEK(0xA2)
+
+	// 1. Seed epoch 1 and verify Fetch matches epoch 1 only.
+	if err := cli.Store(ctx, keyE1, dek1, []string{"offline"}, time.Minute); err != nil {
+		t.Fatalf("Store(keyE1): %v", err)
+	}
+	if _, _, hit, err := cli.Fetch(ctx, keyE2); err != nil || hit {
+		t.Fatalf("Fetch(keyE2) before bump = (hit=%v, err=%v), want miss", hit, err)
+	}
+
+	// 2. Simulate an in-flight buffered opStore(epoch=1) frame written BEFORE EvictAtEpoch(2),
+	//    but delivered to Server.HandleConn AFTER EvictAtEpoch(2) completes!
+	delayedFrame := buildRawStoreFrameV2(keyE1, dek1, []string{"offline"}, time.Minute)
+	if err := cli.EvictAtEpoch(ctx, vaultA, 2); err != nil {
+		t.Fatalf("EvictAtEpoch(2): %v", err)
+	}
+	if srv.EntryCount() != 1 {
+		t.Fatalf("after EvictAtEpoch(vaultA, 2), expected only keep-alive entry (1), got %d", srv.EntryCount())
+	}
+
+	cEnd, sEnd := newPipePair()
+	n, err := conc.NewNursery(context.Background())
+	if err != nil {
+		t.Fatalf("NewNursery: %v", err)
+	}
+	if err := n.Go(func(context.Context) error {
+		srv.HandleConn(ctx, sEnd)
+		return nil
+	}); err != nil {
+		t.Fatalf("Nursery.Go: %v", err)
+	}
+	if _, err := cEnd.Write(delayedFrame); err != nil {
+		t.Fatalf("Write(delayed opStore): %v", err)
+	}
+	resp, err := io.ReadAll(cEnd)
+	_ = cEnd.Close()
+	if err := n.Wait(); err != nil {
+		t.Fatalf("Nursery.Wait: %v", err)
+	}
+	if err != nil || len(resp) != 15 || resp[10] != 4 {
+		t.Fatalf("delayed stale opStore response = (len=%d code=%v err=%v), want statusStale(4)", len(resp), resp, err)
+	}
+	if srv.EntryCount() != 1 {
+		t.Fatalf("delayed stale opStore must NOT resurrect vaultA in RAM, entries=%d", srv.EntryCount())
+	}
+
+	// 3. Direct Client.Store at stale epoch=1 must fail fast (no retries) with ErrVaultLocked+ErrRevisionConflict.
+	var staleDials atomic.Int32
+	nStale, _ := conc.NewNursery(context.Background())
+	dStale := &scriptedShutdownDialer{
+		nursery: nStale,
+		dialFn: func(_ int, c context.Context, nu *conc.Nursery) (io.ReadWriteCloser, error) {
+			staleDials.Add(1)
+			return serveOnePipeConn(c, nu, srv)
+		},
+	}
+	cliStale, _ := agent.NewClient(dStale, 2*time.Second)
+	staleErr := cliStale.Store(ctx, keyE1, dek1, []string{"offline"}, time.Minute)
+	_ = nStale.Wait()
+	if !errors.Is(staleErr, ports.ErrVaultLocked) || !errors.Is(staleErr, ports.ErrRevisionConflict) {
+		t.Fatalf("Client.Store(stale epoch=1) = %v, want ErrVaultLocked+ErrRevisionConflict", staleErr)
+	}
+	if staleDials.Load() != 1 {
+		t.Fatalf("stale epoch rejection must NOT retry, got dials=%d", staleDials.Load())
+	}
+
+	// 4. Storing at epoch=2 succeeds, and a subsequent stale epoch=1 store must NOT overwrite it.
+	if err := cli.Store(ctx, keyE2, dek2, []string{"offline"}, time.Minute); err != nil {
+		t.Fatalf("Store(keyE2): %v", err)
+	}
+	if err := cli.Store(ctx, keyE1, dek1, []string{"offline"}, time.Minute); !errors.Is(err, ports.ErrRevisionConflict) {
+		t.Fatalf("stale Store(epoch=1) over epoch=2 = %v, want ErrRevisionConflict", err)
+	}
+	gotDEK, _, hit, err := cli.Fetch(ctx, keyE2)
+	defer clear(gotDEK)
+	if err != nil || !hit || !bytes.Equal(gotDEK, dek2) {
+		t.Fatalf("Fetch(keyE2) after stale attempt = (hit=%v, err=%v), want dek2 preserved", hit, err)
+	}
+}
+
+func TestAgent_MinEpochBarrierRetentionTTLAndEviction(t *testing.T) {
+	defer goleak.VerifyNone(t)
+	ctx := context.Background()
+	clk := newDetClock(time.Date(2026, 12, 16, 11, 0, 0, 0, time.UTC))
+	ioTimeout := 5 * time.Second
+	srv, err := agent.NewServer(agent.ServerSpec{Clock: clk, IOTimeout: ioTimeout})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	defer func() { _ = srv.Close() }()
+	dialer := newPipeDialer(t, srv, true)
+	defer dialer.Wait()
+	cli, err := agent.NewClient(dialer, 2*time.Second)
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+
+	// Keep one active vault so EvictAtEpoch does not trigger auto-exit.
+	keepID := testVaultID("barrier-keep")
+	if err := cli.Store(ctx, offline.SessionKey{VaultID: keepID, DEKKeyID: "k", Epoch: 1}, testDEK(0x11), []string{"s"}, time.Hour); err != nil {
+		t.Fatalf("Store(keep): %v", err)
+	}
+	// Fill all remaining 255 minEpochs barrier slots with fresh inactive barriers.
+	firstID := testVaultID("barrier-first")
+	if err := cli.EvictAtEpoch(ctx, firstID, 3); err != nil {
+		t.Fatalf("EvictAtEpoch(first): %v", err)
+	}
+	for i := range 254 {
+		var id [32]byte
+		id[0] = 0xEE
+		binary.BigEndian.PutUint32(id[1:5], uint32(i+1))
+		if err := cli.EvictAtEpoch(ctx, id, 2); err != nil {
+			t.Fatalf("EvictAtEpoch(%d): %v", i, err)
+		}
+	}
+	// While all 256 barriers are younger than ioTimeout, adding a 257th barrier must fail closed
+	// rather than evicting firstID's recent barrier.
+	overflowID := testVaultID("barrier-overflow")
+	if err := cli.EvictAtEpoch(ctx, overflowID, 2); err == nil {
+		t.Fatal("257th fresh EvictAtEpoch succeeded, want fail-closed error")
+	}
+	// An active epoch=0 entry holds no reserved barrier slot; EvictAll must fail closed
+	// when bumping its barrier to epoch=1 cannot fit inside the 256 fresh barriers.
+	zeroEpID := testVaultID("barrier-zero-epoch")
+	if err := cli.Store(ctx, offline.SessionKey{VaultID: zeroEpID, DEKKeyID: "z", Epoch: 0}, testDEK(0x33), []string{"s"}, time.Hour); err != nil {
+		t.Fatalf("Store(zeroEp): %v", err)
+	}
+	if err := cli.EvictAll(ctx); err == nil {
+		t.Fatal("EvictAll with full fresh minEpochs for epoch=0 entry succeeded, want fail-closed error")
+	}
+	// Restore keepID so subsequent checks match.
+	if err := cli.Store(ctx, offline.SessionKey{VaultID: keepID, DEKKeyID: "k", Epoch: 2}, testDEK(0x11), []string{"s"}, time.Hour); err != nil {
+		t.Fatalf("Store(keep epoch=2): %v", err)
+	}
+	// firstID's barrier must still block a stale epoch=1 Store.
+	if err := cli.Store(ctx, offline.SessionKey{VaultID: firstID, DEKKeyID: "f", Epoch: 1}, testDEK(0x22), []string{"s"}, time.Minute); !errors.Is(err, ports.ErrRevisionConflict) {
+		t.Fatalf("stale Store(firstID, epoch=1) = %v, want ErrRevisionConflict", err)
+	}
+	// Once clock advances past ioTimeout, the oldest expired inactive barrier is evicted cleanly.
+	clk.Advance(ioTimeout + time.Millisecond)
+	if err := cli.EvictAtEpoch(ctx, overflowID, 2); err != nil {
+		t.Fatalf("EvictAtEpoch(overflow) after ioTimeout = %v, want nil", err)
+	}
+}
+
+func buildRawStoreFrameV2(key offline.SessionKey, dek []byte, stores []string, idleTTL time.Duration) []byte {
+	size := 32 + 8 + 8 + 2 + len(key.DEKKeyID) + 32 + 8 + 2
+	for _, s := range stores {
+		size += 2 + len(s)
+	}
+	buf := make([]byte, size)
+	pos := 0
+	pos += copy(buf[pos:], key.VaultID[:])
+	binary.BigEndian.PutUint64(buf[pos:pos+8], key.Generation)
+	pos += 8
+	binary.BigEndian.PutUint64(buf[pos:pos+8], key.Epoch)
+	pos += 8
+	binary.BigEndian.PutUint16(buf[pos:pos+2], uint16(len(key.DEKKeyID)))
+	pos += 2
+	pos += copy(buf[pos:], key.DEKKeyID)
+	pos += copy(buf[pos:], dek)
+	binary.BigEndian.PutUint64(buf[pos:pos+8], uint64(idleTTL/time.Millisecond))
+	pos += 8
+	binary.BigEndian.PutUint16(buf[pos:pos+2], uint16(len(stores)))
+	pos += 2
+	for _, s := range stores {
+		binary.BigEndian.PutUint16(buf[pos:pos+2], uint16(len(s)))
+		pos += 2
+		pos += copy(buf[pos:], s)
+	}
+	return buildRawFrame(agent.ProtocolMagic, agent.ProtocolVersion, 1, buf)
 }

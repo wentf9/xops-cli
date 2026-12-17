@@ -55,7 +55,7 @@ func (v *Vault) InitWithKeyFile(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	metaBytes, err := encodeVaultMeta(parsedVaultMeta{
+	initMeta := parsedVaultMeta{
 		kdf:        kdfHKDFSHA256,
 		salt:       salt,
 		wrapNonce:  wrapNonce,
@@ -63,20 +63,25 @@ func (v *Vault) InitWithKeyFile(ctx context.Context) error {
 		stores:     v.snapshotStoreNames(),
 		generation: 0,
 		dekKeyID:   dekKeyID,
-	})
+	}
+	metaBytes, err := encodeVaultMeta(initMeta)
 	if err != nil {
 		return err
 	}
-	if err := v.writeMetaExclusive(ctx, metaBytes); err != nil {
+	if err := v.writeMetaExclusiveThen(ctx, metaBytes, func(ports.LockedFile) error {
+		v.mu.Lock()
+		v.aead = dataAEAD
+		v.generation = 0
+		v.dekKeyID = dekKeyID
+		v.itemsDir = initMeta.activeItemsDir()
+		v.metaFingerprint = initMeta.wrapFingerprint()
+		v.explicitlyLocked = false
+		v.touchActivityLocked()
+		v.mu.Unlock()
+		return nil
+	}); err != nil {
 		return err
 	}
-	v.mu.Lock()
-	v.aead = dataAEAD
-	v.generation = 0
-	v.dekKeyID = dekKeyID
-	v.explicitlyLocked = false
-	v.touchActivityLocked()
-	v.mu.Unlock()
 	return nil
 }
 
@@ -87,19 +92,19 @@ func (v *Vault) UnlockWithKeyFile(ctx context.Context) error {
 	if v.UnlockMode() != UnlockModeKeyFile {
 		return errPassphraseKeyFileMix()
 	}
-	_, _, _, err := v.unlockKeyFile(ctx, true)
+	_, _, err := v.unlockKeyFile(ctx, true)
 	return err
 }
 
-func (v *Vault) unlockKeyFile(ctx context.Context, clearExplicitLock bool) (cipher.AEAD, uint64, string, error) {
+func (v *Vault) unlockKeyFile(ctx context.Context, clearExplicitLock bool) (cipher.AEAD, vaultSession, error) {
 	ctx, cancel := v.withUnlockTimeout(ctx)
 	defer cancel()
-	meta, err := v.loadMeta(ctx)
+	meta, epoch, err := v.loadMetaWithEpoch(ctx)
 	if err != nil {
-		return nil, 0, "", err
+		return nil, vaultSession{}, err
 	}
 	if meta.kdf != kdfHKDFSHA256 {
-		return nil, 0, "", errKDFModeMismatch(kdfHKDFSHA256, meta.kdf)
+		return nil, vaultSession{}, errKDFModeMismatch(kdfHKDFSHA256, meta.kdf)
 	}
 	var kekAEAD cipher.AEAD
 	if err := v.withVerifiedKeyFile(func(keyBox *secret.SecretBox) error {
@@ -107,29 +112,38 @@ func (v *Vault) unlockKeyFile(ctx context.Context, clearExplicitLock bool) (ciph
 		kekAEAD, dErr = deriveHKDFKEKAEAD(meta.salt, keyBox)
 		return dErr
 	}); err != nil {
-		return nil, 0, "", err
+		return nil, vaultSession{}, err
 	}
 	dek, err := kekAEAD.Open(nil, meta.wrapNonce, meta.wrappedDEK, []byte(dekAAD))
 	if err != nil {
-		return nil, 0, "", ports.ErrAuthFailed
+		return nil, vaultSession{}, ports.ErrAuthFailed
 	}
 	defer clear(dek)
 	dataAEAD, err := chacha20poly1305.NewX(dek)
 	if err != nil {
-		return nil, 0, "", err
+		return nil, vaultSession{}, err
 	}
-	v.mu.Lock()
-	defer v.mu.Unlock()
-	if !clearExplicitLock && v.explicitlyLocked {
-		return nil, 0, "", ports.ErrVaultLocked
+	sess := meta.session()
+	if err := v.verifyDiskMetaAndEpochUnchangedThen(ctx, meta, epoch, func() error {
+		v.mu.Lock()
+		defer v.mu.Unlock()
+		if !clearExplicitLock && v.explicitlyLocked {
+			return ports.ErrVaultLocked
+		}
+		v.aead = dataAEAD
+		v.generation = sess.gen
+		v.dekKeyID = sess.dekKeyID
+		v.itemsDir = sess.itemsDir
+		v.metaFingerprint = sess.metaFingerprint
+		v.explicitlyLocked = false
+		sess.lockGen = v.lockGen
+		v.storeNames = slices.Clone(meta.stores)
+		v.touchActivityLocked()
+		return nil
+	}); err != nil {
+		return nil, vaultSession{}, err
 	}
-	v.aead = dataAEAD
-	v.generation = meta.generation
-	v.dekKeyID = meta.dekKeyID
-	v.explicitlyLocked = false
-	v.storeNames = slices.Clone(meta.stores)
-	v.touchActivityLocked()
-	return dataAEAD, meta.generation, meta.dekKeyID, nil
+	return dataAEAD, sess, nil
 }
 
 //xops:syncclosure

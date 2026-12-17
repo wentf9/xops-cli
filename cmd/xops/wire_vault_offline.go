@@ -128,6 +128,7 @@ func instantiateOfflineVaultStore(
 		PromptTimeout:  promptTimeout,
 		UnlockTimeout:  unlockTimeout,
 		SessionCache:   resolveOfflineSessionCache(deps, unlockMode, nonInteractive),
+		SessionEvictor: resolveOfflineSessionEvictor(deps),
 	})
 	if err != nil {
 		return nil, "", zeroDir, i18n.Wrap(err, i18n.KeyCmdInitComponentFailed, i18n.Msg("component", i18n.NewMessage(i18n.KeyCmdCompOfflineAEADVault, i18n.BoundStr("name", name))))
@@ -142,6 +143,15 @@ func resolveOfflineSessionCache(
 	nonInteractive bool,
 ) offline.DEKSessionCache {
 	if deps.Mode != runtimeModeCLI || nonInteractive || unlockMode != offline.UnlockModePassphrase {
+		return nil
+	}
+	return deps.SessionCache
+}
+
+// resolveOfflineSessionEvictor 在 CLI 模式下为 non_interactive 与 key_file 离线库提供只写驱逐句柄，
+// 使 Lock/Reencrypt/Rewrap/Restore 能主动清零旧口令代理缓存并推进 epoch 屏障，同时严格禁止读取/写入 DEK，MCP 保持完全隔离。
+func resolveOfflineSessionEvictor(deps vaultWireDeps) offline.DEKSessionEvictor {
+	if deps.Mode != runtimeModeCLI || deps.SessionCache == nil {
 		return nil
 	}
 	return deps.SessionCache

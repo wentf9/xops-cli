@@ -1,6 +1,7 @@
 package offline
 
 import (
+	"bytes"
 	"context"
 	"crypto/cipher"
 	"encoding/hex"
@@ -44,77 +45,83 @@ func (v *Vault) Reencrypt(
 		lockMode = ports.LockShared
 	}
 	var report ports.VaultReencryptReport
-	err = v.withMetaLocked(ctx, md, lockMode, func(root ports.RootHandle) error {
-		var rErr error
-		report, rErr = v.reencryptLocked(ctx, root, md, req, pass)
-		return rErr
+	err = v.withMetaLockedWithFile(ctx, md, lockMode, func(root ports.RootHandle, lf ports.LockedFile) error {
+		var (
+			nextEpoch uint64
+			rErr      error
+		)
+		report, nextEpoch, rErr = v.reencryptLocked(ctx, root, lf, md, req, pass)
+		if rErr != nil {
+			return v.evictAfterMaintErr(ctx, nextEpoch, rErr)
+		}
+		if !req.DryRun() {
+			return v.evictSessionCacheCleanup(ctx, nextEpoch)
+		}
+		return nil
 	})
 	if err != nil {
 		return zero, err
 	}
-	if !req.DryRun() {
-		if err := v.evictSessionCache(ctx); err != nil {
-			return zero, err
-		}
-	}
 	return report, nil
 }
 
-func (v *Vault) reencryptLocked(ctx context.Context, root ports.RootHandle, md pathalg.LocalRootedDest, req ports.VaultReencryptRequest,
+func (v *Vault) reencryptLocked(ctx context.Context, root ports.RootHandle, lf ports.LockedFile, md pathalg.LocalRootedDest, req ports.VaultReencryptRequest,
 	//xops:borrowed
 	pass *secret.SecretBox,
-) (ports.VaultReencryptReport, error) {
+) (ports.VaultReencryptReport, uint64, error) {
 	var zero ports.VaultReencryptReport
 	meta, _, err := readMetaInRootLocked(root, md)
 	if err != nil {
-		return zero, err
+		return zero, 0, err
 	}
 	if err := validateReencryptMeta(meta, req); err != nil {
-		return zero, err
+		return zero, 0, err
 	}
 	kekAEAD, err := v.deriveCurrentKEKAEAD(ctx, meta, pass)
 	if err != nil {
-		return zero, err
+		return zero, 0, err
 	}
 	oldDEK, err := kekAEAD.Open(nil, meta.wrapNonce, meta.wrappedDEK, []byte(dekAAD))
 	if err != nil {
-		return zero, ports.ErrAuthFailed
+		return zero, 0, ports.ErrAuthFailed
 	}
 	defer clear(oldDEK)
 
 	oldAEAD, err := chacha20poly1305.NewX(oldDEK)
 	if err != nil {
-		return zero, err
+		return zero, 0, err
 	}
-	oldDirDest, files, err := listActiveItemFiles(root, meta.generation)
+	oldDirDest, files, err := listActiveItemFiles(root, meta.activeItemsDir())
 	if err != nil {
-		return zero, err
+		return zero, 0, err
 	}
 	if req.DryRun() {
 		if err := verifyItemsDecryptable(root, oldDirDest, files, oldAEAD, meta.generation); err != nil {
-			return zero, err
+			return zero, 0, err
 		}
-		return ports.NewVaultReencryptReport(ports.VaultReencryptReportSpec{
+		rep, repErr := ports.NewVaultReencryptReport(ports.VaultReencryptReportSpec{
 			PreviousGeneration: meta.generation, NewGeneration: meta.generation,
 			DEKKeyID: meta.dekKeyID, ReencryptedItems: uint64(len(files)), DryRun: true,
 		})
+		return rep, 0, repErr
 	}
-	return v.commitReencryptLocked(root, md, meta, kekAEAD, oldAEAD, oldDirDest, files)
+	return v.commitReencryptLocked(root, lf, md, meta, kekAEAD, oldAEAD, oldDirDest, files)
 }
 
 func (v *Vault) commitReencryptLocked(
 	root ports.RootHandle,
+	lf ports.LockedFile,
 	md pathalg.LocalRootedDest,
 	meta parsedVaultMeta,
 	kekAEAD, oldAEAD cipher.AEAD,
 	oldDirDest pathalg.LocalRootedDest,
 	files []string,
-) (ports.VaultReencryptReport, error) {
+) (ports.VaultReencryptReport, uint64, error) {
 	var zero ports.VaultReencryptReport
 	nextGen := meta.generation + 1
 	newDEK, newWrapNonce, newDEKKeyID, stageDir, limits, err := v.prepareReencryptMaterials(root)
 	if err != nil {
-		return zero, err
+		return zero, 0, err
 	}
 	defer clear(newDEK)
 	committed := false
@@ -125,35 +132,44 @@ func (v *Vault) commitReencryptLocked(
 	}()
 	newAEAD, err := chacha20poly1305.NewX(newDEK)
 	if err != nil {
-		return zero, err
+		return zero, 0, err
 	}
 	for _, f := range files {
 		ref, plain, nonce, dErr := v.readDecryptAndNonce(root, oldDirDest, f, limits, oldAEAD, meta.generation)
 		if dErr != nil {
-			return zero, dErr
+			return zero, 0, dErr
 		}
 		ct := newAEAD.Seal(nil, nonce, plain, itemAAD(nextGen, ref))
 		clear(plain)
 		if wErr := writeReencryptedItem(root, stageDir, ref, nonce, ct); wErr != nil {
-			return zero, wErr
+			return zero, 0, wErr
 		}
 	}
 	if err := verifyItemsDecryptable(root, stageDir, files, newAEAD, nextGen); err != nil {
-		return zero, err
+		return zero, 0, err
 	}
 	newWrappedDEK := kekAEAD.Seal(nil, newWrapNonce, newDEK, []byte(dekAAD))
-	if err := commitStagedReencrypt(root, md, stageDir, oldDirDest, meta, nextGen, newDEKKeyID, newWrapNonce, newWrappedDEK); err != nil {
-		return zero, err
+	nextMeta := parsedVaultMeta{
+		kdf: meta.kdf, params: meta.params, salt: meta.salt, wrapNonce: newWrapNonce,
+		wrappedDEK: newWrappedDEK, stores: meta.stores, generation: nextGen, dekKeyID: newDEKKeyID,
+	}
+	nextEpoch, err := bumpSessionEpochLocked(lf)
+	if err != nil {
+		return zero, 0, err
+	}
+	if err := commitStagedReencrypt(root, md, stageDir, oldDirDest, nextMeta); err != nil {
+		return zero, nextEpoch, err
 	}
 	committed = true
 	v.mu.Lock()
-	v.aead, v.generation, v.dekKeyID, v.explicitlyLocked = newAEAD, nextGen, newDEKKeyID, false
+	v.aead, v.generation, v.dekKeyID, v.itemsDir, v.metaFingerprint, v.explicitlyLocked = newAEAD, nextGen, newDEKKeyID, nextMeta.activeItemsDir(), nextMeta.wrapFingerprint(), false
 	v.touchActivityLocked()
 	v.mu.Unlock()
-	return ports.NewVaultReencryptReport(ports.VaultReencryptReportSpec{
+	rep, repErr := ports.NewVaultReencryptReport(ports.VaultReencryptReportSpec{
 		PreviousGeneration: meta.generation, NewGeneration: nextGen,
 		DEKKeyID: newDEKKeyID, ReencryptedItems: uint64(len(files)),
 	})
+	return rep, nextEpoch, repErr
 }
 
 func (v *Vault) prepareReencryptMaterials(root ports.RootHandle) (newDEK, newWrapNonce []byte, newDEKKeyID string, stageDir pathalg.LocalRootedDest, limits ports.ReadLimits, err error) {
@@ -181,19 +197,13 @@ func (v *Vault) prepareReencryptMaterials(root ports.RootHandle) (newDEK, newWra
 func commitStagedReencrypt(
 	root ports.RootHandle,
 	md, stageDir, oldDirDest pathalg.LocalRootedDest,
-	meta parsedVaultMeta,
-	nextGen uint64,
-	newDEKKeyID string,
-	newWrapNonce, newWrappedDEK []byte,
+	nextMeta parsedVaultMeta,
 ) error {
-	nextMetaBytes, err := encodeVaultMeta(parsedVaultMeta{
-		kdf: meta.kdf, params: meta.params, salt: meta.salt, wrapNonce: newWrapNonce,
-		wrappedDEK: newWrappedDEK, stores: meta.stores, generation: nextGen, dekKeyID: newDEKKeyID,
-	})
+	nextMetaBytes, err := encodeVaultMeta(nextMeta)
 	if err != nil {
 		return err
 	}
-	return finalizeReencryptDiskCommit(root, md, stageDir, oldDirDest, nextGen, nextMetaBytes)
+	return finalizeReencryptDiskCommit(root, md, stageDir, oldDirDest, nextMeta.generation, nextMetaBytes)
 }
 
 func (v *Vault) readDecryptAndNonce(
@@ -267,9 +277,9 @@ func (v *Vault) prepareReencryptStageDir(root ports.RootHandle) (pathalg.LocalRo
 	return stageDest, nil
 }
 
-func listActiveItemFiles(root ports.RootHandle, gen uint64) (pathalg.LocalRootedDest, []string, error) {
+func listActiveItemFiles(root ports.RootHandle, activeDir string) (pathalg.LocalRootedDest, []string, error) {
 	var zero pathalg.LocalRootedDest
-	dirDest, err := pathalg.ParseLocalRootedDest(itemsDirNameForGen(gen))
+	dirDest, err := pathalg.ParseLocalRootedDest(activeDir)
 	if err != nil {
 		return zero, nil, err
 	}
@@ -328,7 +338,8 @@ func verifySingleItemDecryptable(root ports.RootHandle, dirDest pathalg.LocalRoo
 }
 
 func finalizeReencryptDiskCommit(root ports.RootHandle, md, stageDir, oldDirDest pathalg.LocalRootedDest, nextGen uint64, nextMetaBytes []byte) error {
-	nextDirDest, err := pathalg.ParseLocalRootedDest(itemsDirNameForGen(nextGen))
+	nextDirName := itemsDirNameForGen(nextGen)
+	nextDirDest, err := pathalg.ParseLocalRootedDest(nextDirName)
 	if err != nil {
 		return err
 	}
@@ -341,9 +352,27 @@ func finalizeReencryptDiskCommit(root ports.RootHandle, md, stageDir, oldDirDest
 		return err
 	}
 	if err := writeAtomicBytes(root, md, nextMetaBytes); err != nil {
-		_, _, _, _ = removeDirTreeInRoot(root, nextDirDest, 0)
+		rollbackReencryptTargetIfUncommitted(root, md, nextDirDest, nextGen, nextDirName, nextMetaBytes)
 		return err
 	}
 	_, _, _, _ = removeDirTreeInRoot(root, oldDirDest, 0)
 	return nil
+}
+
+func rollbackReencryptTargetIfUncommitted(
+	root ports.RootHandle,
+	md, nextDirDest pathalg.LocalRootedDest,
+	nextGen uint64,
+	nextDirName string,
+	nextMetaBytes []byte,
+) {
+	meta, raw, err := readMetaInRootLocked(root, md)
+	if err != nil {
+		// Fail-safe: cannot prove vault.meta.json remained uncommitted; retain nextDirDest.
+		return
+	}
+	if meta.generation == nextGen || meta.activeItemsDir() == nextDirName || bytes.Equal(raw, nextMetaBytes) {
+		return
+	}
+	_, _, _, _ = removeDirTreeInRoot(root, nextDirDest, 0)
 }

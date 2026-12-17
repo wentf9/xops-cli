@@ -3,10 +3,12 @@ package offline
 import (
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/hex"
 	jsonv2 "encoding/json/v2"
 	"slices"
 	"strconv"
+	"strings"
 
 	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
 	"github.com/wentf9/xops-cli/core/domain/pathalg"
@@ -28,6 +30,7 @@ type vaultMetaWire struct {
 	Stores        []string `json:"stores"`
 	Generation    uint64   `json:"generation,omitzero"`
 	DEKKeyID      string   `json:"dek_key_id,omitzero"`
+	ItemsDir      string   `json:"items_dir,omitzero"`
 }
 
 type parsedVaultMeta struct {
@@ -39,6 +42,62 @@ type parsedVaultMeta struct {
 	stores     []string
 	generation uint64
 	dekKeyID   string
+	itemsDir   string
+}
+
+func (m parsedVaultMeta) activeItemsDir() string {
+	if m.itemsDir != "" {
+		return m.itemsDir
+	}
+	return itemsDirNameForGen(m.generation)
+}
+
+func (m parsedVaultMeta) wrapFingerprint() [32]byte {
+	h := sha256.New()
+	_, _ = h.Write([]byte("xops.vault.offline.v2.wrap_fp:"))
+	writeHashLenPrefixed(h, []byte(m.kdf))
+	writeHashLenPrefixed(h, m.salt)
+	writeHashLenPrefixed(h, m.wrapNonce)
+	writeHashLenPrefixed(h, m.wrappedDEK)
+	var sum [32]byte
+	h.Sum(sum[:0])
+	return sum
+}
+
+func (m parsedVaultMeta) sessionCacheDEKKeyID(epoch uint64) string {
+	h := sha256.New()
+	_, _ = h.Write([]byte(dekKeyIDDomainSep))
+	writeHashLenPrefixed(h, []byte(m.dekKeyID))
+	writeHashLenPrefixed(h, []byte(m.activeItemsDir()))
+	fp := m.wrapFingerprint()
+	writeHashLenPrefixed(h, fp[:])
+	var epochBuf [8]byte
+	binary.BigEndian.PutUint64(epochBuf[:], epoch)
+	writeHashLenPrefixed(h, epochBuf[:])
+	return "fp-" + hex.EncodeToString(h.Sum(nil))
+}
+
+func (m parsedVaultMeta) session() vaultSession {
+	return vaultSession{
+		gen:             m.generation,
+		dekKeyID:        m.dekKeyID,
+		itemsDir:        m.activeItemsDir(),
+		metaFingerprint: m.wrapFingerprint(),
+	}
+}
+
+func (m parsedVaultMeta) matchesMetaIdentity(other parsedVaultMeta) bool {
+	return m.generation == other.generation &&
+		m.dekKeyID == other.dekKeyID &&
+		m.activeItemsDir() == other.activeItemsDir() &&
+		m.wrapFingerprint() == other.wrapFingerprint()
+}
+
+func writeHashLenPrefixed(w interface{ Write([]byte) (int, error) }, b []byte) {
+	var lenBuf [8]byte
+	binary.BigEndian.PutUint64(lenBuf[:], uint64(len(b)))
+	_, _ = w.Write(lenBuf[:])
+	_, _ = w.Write(b)
 }
 
 type vaultItemWire struct {
@@ -57,6 +116,9 @@ func encodeVaultMeta(m parsedVaultMeta) ([]byte, error) {
 	if m.dekKeyID != "" && !isValidMetaASCIIToken(m.dekKeyID) {
 		return nil, i18n.EF(ports.ErrInvalidArgument, i18n.KeyHostVaultOfflineCorruptField, i18n.Str("field", "dek_key_id"))
 	}
+	if m.itemsDir != "" && !isValidCustomItemsDirName(m.itemsDir, m.generation) {
+		return nil, i18n.EF(ports.ErrInvalidArgument, i18n.KeyHostVaultOfflineCorruptField, i18n.Str("field", "items_dir"))
+	}
 	wire := vaultMetaWire{
 		FormatVersion: vaultFormatVersion,
 		KDF:           m.kdf,
@@ -66,6 +128,7 @@ func encodeVaultMeta(m parsedVaultMeta) ([]byte, error) {
 		Stores:        slices.Clone(m.stores),
 		Generation:    m.generation,
 		DEKKeyID:      m.dekKeyID,
+		ItemsDir:      m.itemsDir,
 	}
 	switch m.kdf {
 	case kdfArgon2id:
@@ -112,6 +175,9 @@ func decodeVaultMeta(raw []byte) (parsedVaultMeta, error) {
 	if wire.DEKKeyID != "" && !isValidMetaASCIIToken(wire.DEKKeyID) {
 		return parsedVaultMeta{}, i18n.EF(ports.ErrCorruptData, i18n.KeyHostVaultOfflineCorruptField, i18n.Str("field", "dek_key_id"))
 	}
+	if wire.ItemsDir != "" && !isValidCustomItemsDirName(wire.ItemsDir, wire.Generation) {
+		return parsedVaultMeta{}, i18n.EF(ports.ErrCorruptData, i18n.KeyHostVaultOfflineCorruptField, i18n.Str("field", "items_dir"))
+	}
 	stores := slices.Clone(wire.Stores)
 	if len(stores) == 0 {
 		stores = []string{defaultStoreName}
@@ -125,6 +191,7 @@ func decodeVaultMeta(raw []byte) (parsedVaultMeta, error) {
 		stores:     stores,
 		generation: wire.Generation,
 		dekKeyID:   wire.DEKKeyID,
+		itemsDir:   wire.ItemsDir,
 	}, nil
 }
 
@@ -208,11 +275,35 @@ func metaDest() (pathalg.LocalRootedDest, error) {
 	return pathalg.ParseLocalRootedDest(vaultMetaFileName)
 }
 
+const customItemsDirHexLen = 16
+
 func itemsDirNameForGen(gen uint64) string {
 	if gen == 0 {
 		return vaultItemsDirName
 	}
 	return genItemsDirPrefix + strconv.FormatUint(gen, 10)
+}
+
+func itemsDirNameForGenSlot(gen uint64, txHex string) string {
+	return genItemsDirPrefix + strconv.FormatUint(gen, 10) + "-" + txHex
+}
+
+func isValidCustomItemsDirName(raw string, gen uint64) bool {
+	prefix := genItemsDirPrefix + strconv.FormatUint(gen, 10) + "-"
+	if !strings.HasPrefix(raw, prefix) {
+		return false
+	}
+	suffix := raw[len(prefix):]
+	if len(suffix) != customItemsDirHexLen {
+		return false
+	}
+	for i := range len(suffix) {
+		c := suffix[i]
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
+	return true
 }
 
 func itemAAD(gen uint64, ref secret.Ref) []byte {
@@ -231,9 +322,9 @@ func itemFileNameForRef(ref secret.Ref) string {
 	return hex.EncodeToString(h.Sum(nil)) + ".enc"
 }
 
-func itemDestForRefGen(gen uint64, ref secret.Ref) (pathalg.LocalRootedDest, pathalg.LocalRootedDest, error) {
+func itemDestForRefDir(itemsDir string, ref secret.Ref) (pathalg.LocalRootedDest, pathalg.LocalRootedDest, error) {
 	var zero pathalg.LocalRootedDest
-	dir, err := pathalg.ParseLocalRootedDest(itemsDirNameForGen(gen))
+	dir, err := pathalg.ParseLocalRootedDest(itemsDir)
 	if err != nil {
 		return zero, zero, err
 	}

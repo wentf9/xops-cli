@@ -11,7 +11,7 @@ import (
 
 const (
 	ProtocolMagic        = "XOPSVA01"
-	ProtocolVersion      = uint16(1)
+	ProtocolVersion      = uint16(2)
 	MaxFrameBytes        = 4096
 	DefaultSweepInterval = 10 * time.Second
 	DefaultStartupGrace  = 5 * time.Second

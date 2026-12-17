@@ -36,6 +36,7 @@ type Spec struct {
 	PromptTimeout  time.Duration
 	UnlockTimeout  time.Duration
 	SessionCache   DEKSessionCache
+	SessionEvictor DEKSessionEvictor
 }
 
 //xops:opaque
@@ -59,15 +60,27 @@ type Vault struct {
 	promptTimeout  time.Duration
 	unlockTimeout  time.Duration
 	sessionCache   DEKSessionCache
+	sessionEvictor DEKSessionEvictor
 	storeNames     []string
 
 	mu               sync.Mutex
 	aead             cipher.AEAD
 	generation       uint64
 	dekKeyID         string
+	itemsDir         string
+	metaFingerprint  [32]byte
 	lastActive       time.Time
 	explicitlyLocked bool
+	lockGen          uint64
 	valid            bool
+}
+
+type vaultSession struct {
+	gen             uint64
+	dekKeyID        string
+	itemsDir        string
+	metaFingerprint [32]byte
+	lockGen         uint64
 }
 
 func NewVault(spec Spec) (*Vault, error) {
@@ -101,6 +114,7 @@ func NewVault(spec Spec) (*Vault, error) {
 		promptTimeout:  spec.PromptTimeout,
 		unlockTimeout:  spec.UnlockTimeout,
 		sessionCache:   spec.SessionCache,
+		sessionEvictor: spec.SessionEvictor,
 		storeNames:     stores,
 		valid:          true,
 	}, nil
@@ -150,7 +164,7 @@ func (v *Vault) Init(
 		return err
 	}
 	stores := v.snapshotStoreNames()
-	metaBytes, err := encodeVaultMeta(parsedVaultMeta{
+	initMeta := parsedVaultMeta{
 		kdf:        kdfArgon2id,
 		params:     kdfParams,
 		salt:       salt[:],
@@ -159,19 +173,35 @@ func (v *Vault) Init(
 		stores:     stores,
 		generation: 0,
 		dekKeyID:   dekKeyID,
-	})
+	}
+	metaBytes, err := encodeVaultMeta(initMeta)
 	if err != nil {
 		return err
 	}
-	if err := v.writeMetaExclusiveThen(ctx, metaBytes, func() error {
-		return v.storeSessionCache(ctx, 0, dekKeyID, dek, stores)
+	if err := v.writeMetaExclusiveThen(ctx, metaBytes, func(lf ports.LockedFile) error {
+		epoch, eErr := readSessionEpochLocked(lf)
+		if eErr != nil {
+			return eErr
+		}
+		if sErr := v.storeSessionCache(ctx, initMeta, epoch, dek); sErr != nil {
+			// Advance epoch before evicting so a buffered opStore frame cannot resurrect
+			// the failed Init's DEK; on bump failure keep minEpoch=0 without advancing past
+			// the persisted epoch, and preserve bErr alongside cleanup eviction.
+			evictEpoch := uint64(0)
+			nextEpoch, bErr := bumpSessionEpochLocked(lf)
+			if bErr == nil {
+				evictEpoch = nextEpoch
+			}
+			return errors.Join(sErr, bErr, v.evictSessionCacheCleanup(ctx, evictEpoch))
+		}
+		v.mu.Lock()
+		v.aead, v.generation, v.dekKeyID, v.itemsDir, v.metaFingerprint, v.explicitlyLocked = dataAEAD, 0, dekKeyID, initMeta.activeItemsDir(), initMeta.wrapFingerprint(), false
+		v.touchActivityLocked()
+		v.mu.Unlock()
+		return nil
 	}); err != nil {
 		return err
 	}
-	v.mu.Lock()
-	v.aead, v.generation, v.dekKeyID, v.explicitlyLocked = dataAEAD, 0, dekKeyID, false
-	v.touchActivityLocked()
-	v.mu.Unlock()
 	return nil
 }
 
@@ -204,7 +234,7 @@ func (v *Vault) Unlock(
 		if pass != nil {
 			return errPassphraseKeyFileMix()
 		}
-		_, _, _, err := v.unlockKeyFile(ctx, true)
+		_, _, err := v.unlockKeyFile(ctx, true)
 		return err
 	}
 	if err := v.checkControlArgs(ctx, pass, true); err != nil {
@@ -212,7 +242,7 @@ func (v *Vault) Unlock(
 	}
 	ctx, cancel := v.withUnlockTimeout(ctx)
 	defer cancel()
-	meta, err := v.loadMeta(ctx)
+	meta, epoch, err := v.loadMetaWithEpoch(ctx)
 	if err != nil {
 		return err
 	}
@@ -230,18 +260,17 @@ func (v *Vault) Unlock(
 		return ports.ErrAuthFailed
 	}
 	defer clear(dek)
-	dataAEAD, err := chacha20poly1305.NewX(dek)
-	if err != nil {
-		return err
+	return v.verifyAndCachePassphraseUnlock(ctx, meta, epoch, dek)
+}
+
+func (v *Vault) clearSessionLocked(explicit bool) {
+	if v.aead != nil || explicit {
+		v.lockGen++
 	}
-	if err := v.storeSessionCache(ctx, meta.generation, meta.dekKeyID, dek, meta.stores); err != nil {
-		return err
+	v.aead, v.generation, v.dekKeyID, v.itemsDir, v.metaFingerprint, v.lastActive = nil, 0, "", "", [32]byte{}, time.Time{}
+	if explicit {
+		v.explicitlyLocked = true
 	}
-	v.mu.Lock()
-	v.aead, v.generation, v.dekKeyID, v.explicitlyLocked, v.storeNames = dataAEAD, meta.generation, meta.dekKeyID, false, slices.Clone(meta.stores)
-	v.touchActivityLocked()
-	v.mu.Unlock()
-	return nil
 }
 
 func (v *Vault) Lock(ctx context.Context) error {
@@ -250,18 +279,46 @@ func (v *Vault) Lock(ctx context.Context) error {
 	}
 	v.mu.Lock()
 	wasUnlocked := v.aead != nil && !v.isIdleExpiredLocked()
-	v.aead, v.generation, v.dekKeyID, v.lastActive, v.explicitlyLocked = nil, 0, "", time.Time{}, true
+	v.clearSessionLocked(true)
 	v.mu.Unlock()
-	if err := v.evictSessionCache(ctx); err != nil {
+	md, err := metaDest()
+	if err != nil {
 		return err
 	}
-	if wasUnlocked {
+	// Serialize Lock against in-flight verifyAndCachePassphraseUnlock (LockShared) via LockExclusive
+	// on vault.meta.json.lock, advance the monotonic session epoch, and evict Agent before releasing.
+	entered := false
+	lockErr := v.withMetaLockedWithFile(ctx, md, ports.LockExclusive, func(root ports.RootHandle, lf ports.LockedFile) error {
+		entered = true
+		v.mu.Lock()
+		v.clearSessionLocked(true)
+		v.mu.Unlock()
+		nextEpoch, bErr := bumpSessionEpochLocked(lf)
+		if bErr != nil {
+			// Best-effort evict even when bumping the persisted epoch fails so a live Agent
+			// does not retain an un-evicted DEK alongside a corrupted/unwritable lock file.
+			return errors.Join(bErr, v.evictSessionCacheCleanup(ctx, 0))
+		}
+		if evErr := v.evictSessionCacheCleanup(ctx, nextEpoch); evErr != nil {
+			return evErr
+		}
+		if !wasUnlocked {
+			if _, _, rErr := readMetaInRootLocked(root, md); rErr != nil {
+				return rErr
+			}
+		}
 		return nil
+	})
+	if !entered && errors.Is(lockErr, ports.ErrNotFound) {
+		if evErr := v.evictSessionCacheCleanup(ctx, 0); evErr != nil {
+			return evErr
+		}
+		if wasUnlocked {
+			return nil
+		}
+		return lockErr
 	}
-	if _, err := v.loadMeta(ctx); err != nil {
-		return err
-	}
-	return nil
+	return lockErr
 }
 
 func (v *Vault) Status(ctx context.Context) (ports.VaultStatus, error) {
@@ -271,7 +328,7 @@ func (v *Vault) Status(ctx context.Context) (ports.VaultStatus, error) {
 	}
 	v.mu.Lock()
 	if v.aead != nil && v.isIdleExpiredLocked() {
-		v.aead, v.generation, v.dekKeyID, v.lastActive = nil, 0, "", time.Time{}
+		v.clearSessionLocked(false)
 	}
 	unlocked := v.aead != nil
 	stores := slices.Clone(v.storeNames)
@@ -281,7 +338,7 @@ func (v *Vault) Status(ctx context.Context) (ports.VaultStatus, error) {
 	if unlocked {
 		return v.buildVaultStatus(ports.VaultStateUnlocked, stores)
 	}
-	meta, err := v.loadMeta(ctx)
+	meta, epoch, err := v.loadMetaWithEpoch(ctx)
 	if errors.Is(err, ports.ErrNotFound) {
 		return v.buildVaultStatus(ports.VaultStateUninitialized, stores)
 	}
@@ -289,7 +346,7 @@ func (v *Vault) Status(ctx context.Context) (ports.VaultStatus, error) {
 		return zero, err
 	}
 	if !v.nonInteractive && mode == UnlockModePassphrase && !explicitlyLocked && v.sessionCache != nil {
-		cachedUnlocked, cErr := v.statusFromSessionCache(ctx, meta)
+		cachedUnlocked, cErr := v.statusFromSessionCache(ctx, meta, epoch)
 		if cErr != nil {
 			return zero, cErr
 		}
@@ -309,15 +366,15 @@ func (v *Vault) WithSecret(ctx context.Context, ref secret.Ref, fn func(box *sec
 	if fn == nil {
 		return ports.ErrNilCallback
 	}
-	aead, gen, dekKeyID, err := v.currentAEADWithGen(ctx)
+	aead, sess, err := v.currentSession(ctx)
 	if err != nil {
 		return err
 	}
-	raw, err := v.readItemRawChecked(ctx, ref, gen, dekKeyID)
+	raw, err := v.readItemRawChecked(ctx, ref, sess)
 	if err != nil {
 		return err
 	}
-	plain, err := decryptItem(aead, gen, ref, raw)
+	plain, err := decryptItem(aead, sess.gen, ref, raw)
 	if err != nil {
 		return err
 	}
@@ -340,11 +397,11 @@ func (v *Vault) PutAndVerify(
 	if v.readOnly {
 		return errReadOnlyAction("write")
 	}
-	encoded, aead, gen, dekKeyID, err := v.sealItem(ctx, ref, box)
+	encoded, aead, sess, err := v.sealItem(ctx, ref, box)
 	if err != nil {
 		return err
 	}
-	return v.putItemChecked(ctx, ref, gen, dekKeyID, aead, encoded, box)
+	return v.putItemChecked(ctx, ref, sess, aead, encoded, box)
 }
 
 // Delete 仅删除密文条目；严禁删除可复用的 <item>.enc.lock 旁路锁文件，否则 Unix 上会导致多进程 flock 锁不同 inode 破坏互斥。
@@ -355,11 +412,11 @@ func (v *Vault) Delete(ctx context.Context, ref secret.Ref) error {
 	if v.readOnly {
 		return errReadOnlyAction("delete")
 	}
-	_, gen, dekKeyID, err := v.currentAEADWithGen(ctx)
+	_, sess, err := v.currentSession(ctx)
 	if err != nil {
 		return err
 	}
-	return v.deleteItemChecked(ctx, ref, gen, dekKeyID)
+	return v.deleteItemChecked(ctx, ref, sess)
 }
 
 func (v *Vault) sealItem(
@@ -367,62 +424,69 @@ func (v *Vault) sealItem(
 	ref secret.Ref,
 	//xops:borrowed
 	box *secret.SecretBox,
-) ([]byte, cipher.AEAD, uint64, string, error) {
-	aead, gen, dekKeyID, err := v.currentAEADWithGen(ctx)
+) ([]byte, cipher.AEAD, vaultSession, error) {
+	aead, sess, err := v.currentSession(ctx)
 	if err != nil {
-		return nil, nil, 0, "", err
+		return nil, nil, vaultSession{}, err
 	}
 	nonce := make([]byte, vaultNonceBytes)
 	if err := v.fillRandom(nonce); err != nil {
-		return nil, nil, 0, "", err
+		return nil, nil, vaultSession{}, err
 	}
-	aad := itemAAD(gen, ref)
+	aad := itemAAD(sess.gen, ref)
 	var ct []byte
 	err = box.Use(func(plain []byte) error {
 		ct = aead.Seal(nil, nonce, plain, aad)
 		return nil
 	})
 	if err != nil {
-		return nil, nil, 0, "", err
+		return nil, nil, vaultSession{}, err
 	}
 	encoded, err := encodeVaultItem(ref, nonce, ct)
-	return encoded, aead, gen, dekKeyID, err
+	return encoded, aead, sess, err
 }
 
-func (v *Vault) currentAEADWithGen(ctx context.Context) (cipher.AEAD, uint64, string, error) {
+func (v *Vault) currentSession(ctx context.Context) (cipher.AEAD, vaultSession, error) {
 	v.mu.Lock()
 	if v.aead != nil && v.isIdleExpiredLocked() {
-		v.aead, v.generation, v.dekKeyID, v.lastActive = nil, 0, "", time.Time{}
+		v.clearSessionLocked(false)
 	}
 	if v.aead != nil {
 		v.touchActivityLocked()
-		aead, gen, dekID := v.aead, v.generation, v.dekKeyID
+		aead := v.aead
+		sess := vaultSession{
+			gen:             v.generation,
+			dekKeyID:        v.dekKeyID,
+			itemsDir:        v.itemsDir,
+			metaFingerprint: v.metaFingerprint,
+			lockGen:         v.lockGen,
+		}
 		v.mu.Unlock()
-		return aead, gen, dekID, nil
+		return aead, sess, nil
 	}
 	mode := v.unlockMode
 	explicitlyLocked := v.explicitlyLocked
 	v.mu.Unlock()
 
 	if explicitlyLocked {
-		return nil, 0, "", ports.ErrVaultLocked
+		return nil, vaultSession{}, ports.ErrVaultLocked
 	}
 	switch mode {
 	case UnlockModeKeyFile:
-		aead, gen, dekID, err := v.unlockKeyFile(ctx, false)
+		aead, sess, err := v.unlockKeyFile(ctx, false)
 		if err != nil {
 			if errors.Is(err, ports.ErrNotFound) {
-				return nil, 0, "", domi18n.WrapSentinel(ports.ErrVaultLocked, err)
+				return nil, vaultSession{}, domi18n.WrapSentinel(ports.ErrVaultLocked, err)
 			}
-			return nil, 0, "", err
+			return nil, vaultSession{}, err
 		}
-		return aead, gen, dekID, nil
+		return aead, sess, nil
 	case UnlockModePassphrase:
 		if !v.nonInteractive && v.sessionCache != nil {
 			return v.autoUnlockFromSessionCache(ctx)
 		}
-		return nil, 0, "", ports.ErrVaultLocked
+		return nil, vaultSession{}, ports.ErrVaultLocked
 	default:
-		return nil, 0, "", ports.ErrVaultLocked
+		return nil, vaultSession{}, ports.ErrVaultLocked
 	}
 }

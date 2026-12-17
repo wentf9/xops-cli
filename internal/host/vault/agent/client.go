@@ -4,15 +4,57 @@ import (
 	"context"
 	"errors"
 	"io"
+	"io/fs"
 	"sync"
 	"time"
 
+	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
+	"github.com/wentf9/xops-cli/core/osfs"
 	"github.com/wentf9/xops-cli/core/ports"
+	"github.com/wentf9/xops-cli/internal/host/sys"
 	"github.com/wentf9/xops-cli/internal/host/vault/offline"
 	"github.com/wentf9/xops-cli/internal/i18n"
 )
 
-var _ offline.DEKSessionCache = (*Client)(nil)
+func storeRetryBackoff(attempt int) (time.Duration, bool) {
+	switch attempt {
+	case 0:
+		return 2 * time.Millisecond, true
+	case 1:
+		return 5 * time.Millisecond, true
+	case 2:
+		return 10 * time.Millisecond, true
+	case 3:
+		return 20 * time.Millisecond, true
+	case 4:
+		return 40 * time.Millisecond, true
+	default:
+		return 0, false
+	}
+}
+
+func readRetryBackoff(attempt int) (time.Duration, bool) {
+	switch attempt {
+	case 0:
+		return 2 * time.Millisecond, true
+	case 1:
+		return 5 * time.Millisecond, true
+	default:
+		return 0, false
+	}
+}
+
+func closingRetryBackoff(attempt int, degradeOnExhausted bool) (time.Duration, bool) {
+	if degradeOnExhausted {
+		return readRetryBackoff(attempt)
+	}
+	return storeRetryBackoff(attempt)
+}
+
+var (
+	_ offline.DEKSessionCache        = (*Client)(nil)
+	_ offline.DEKSessionEpochEvictor = (*Client)(nil)
+)
 
 //xops:opaque
 //xops:failclosed
@@ -49,22 +91,38 @@ func (c *Client) Store(ctx context.Context, key offline.SessionKey, dek []byte, 
 	}
 	defer clear(reqPayload)
 
-	rw, err := c.dialEnsureStarted(ctx)
-	if err != nil {
-		return err
-	}
-	status, respPayload, err := c.exchange(ctx, rw, opStore, reqPayload)
-	if ctx.Err() == nil && shouldRetryStoreExchange(status, err) {
-		clear(respPayload)
-		rw2, dErr := c.dialEnsureStarted(ctx)
+	var (
+		status      byte
+		respPayload []byte
+	)
+	for attempt := 0; ; attempt++ {
+		rw, dErr := c.dialEnsureStarted(ctx)
 		if dErr != nil {
+			if backoff, ok := storeRetryBackoff(attempt); ok && ctx.Err() == nil && isRetryableStoreDialErr(dErr) {
+				if sErr := waitRetryBackoff(ctx, backoff); sErr != nil {
+					return sErr
+				}
+				continue
+			}
 			return dErr
 		}
-		status, respPayload, err = c.exchange(ctx, rw2, opStore, reqPayload)
+		status, respPayload, err = c.exchange(ctx, rw, opStore, reqPayload)
+		if backoff, ok := storeRetryBackoff(attempt); ok && ctx.Err() == nil && shouldRetryStoreExchange(status, err) {
+			clear(respPayload)
+			respPayload = nil
+			if sErr := waitRetryBackoff(ctx, backoff); sErr != nil {
+				return sErr
+			}
+			continue
+		}
+		break
 	}
 	defer clear(respPayload)
 	if err != nil {
 		return err
+	}
+	if status == statusStale {
+		return domi18n.WrapSentinel(ports.ErrVaultLocked, ports.ErrRevisionConflict)
 	}
 	if status != statusOK {
 		return errAgentBadStatus(status)
@@ -82,6 +140,121 @@ func shouldRetryStoreExchange(status byte, err error) bool {
 	return status == statusError
 }
 
+func isRetryableStoreDialErr(err error) bool {
+	return errors.Is(err, ports.ErrNotFound) ||
+		errors.Is(err, osfs.ErrSlotOccupied) ||
+		sys.IsConnResetErr(err)
+}
+
+func waitRetryBackoff(ctx context.Context, d time.Duration) error {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-t.C:
+		return nil
+	}
+}
+
+type netTimeoutErr interface {
+	error
+	Timeout() bool
+}
+
+// nonNotFoundError prevents fail-closed eviction errors (retry-exhausted or non-retryable,
+// e.g. dial-time ECONNRESET/WSAECONNRESET wrapped by vaultagent.Transport when ctx cancels
+// right after Dial/exchange) from matching ports.ErrNotFound while keeping the original
+// error text and all other wrapped sentinels.
+type nonNotFoundError struct {
+	err error
+}
+
+func (e nonNotFoundError) Error() string { return e.err.Error() }
+
+func (e nonNotFoundError) Is(target error) bool {
+	if target == ports.ErrNotFound {
+		return false
+	}
+	return errors.Is(e.err, target)
+}
+
+func (e nonNotFoundError) As(target any) bool {
+	return errors.As(e.err, target)
+}
+
+func isClosingConnErr(err error) bool {
+	if err == nil || errors.Is(err, ErrProtocol) {
+		return false
+	}
+	if errors.Is(err, ports.ErrNotFound) ||
+		errors.Is(err, ports.ErrClosed) ||
+		errors.Is(err, fs.ErrClosed) ||
+		errors.Is(err, io.EOF) ||
+		errors.Is(err, io.ErrUnexpectedEOF) ||
+		errors.Is(err, io.ErrClosedPipe) ||
+		sys.IsConnResetErr(err) {
+		return true
+	}
+	var te netTimeoutErr
+	return errors.As(err, &te) && !te.Timeout()
+}
+
+func (c *Client) exchangeRead(ctx context.Context, op byte, reqPayload []byte) (byte, []byte, bool, error) {
+	return c.exchangeWithClosingRetry(ctx, op, reqPayload, true)
+}
+
+func (c *Client) exchangeEvict(ctx context.Context, op byte, reqPayload []byte) (byte, []byte, bool, error) {
+	return c.exchangeWithClosingRetry(ctx, op, reqPayload, false)
+}
+
+func (c *Client) exchangeWithClosingRetry(ctx context.Context, op byte, reqPayload []byte, degradeOnExhausted bool) (byte, []byte, bool, error) {
+	for attempt := 0; ; attempt++ {
+		status, respPayload, unavailable, retry, err := c.tryExchangeOnce(ctx, op, reqPayload)
+		if !retry {
+			if !degradeOnExhausted && err != nil && errors.Is(err, ports.ErrNotFound) {
+				return 0, nil, false, nonNotFoundError{err: err}
+			}
+			return status, respPayload, unavailable, err
+		}
+		backoff, ok := closingRetryBackoff(attempt, degradeOnExhausted)
+		if !ok {
+			if degradeOnExhausted {
+				return 0, nil, true, nil
+			}
+			if errors.Is(err, ports.ErrNotFound) {
+				return 0, nil, false, nonNotFoundError{err: err}
+			}
+			return 0, nil, false, err
+		}
+		if sErr := waitRetryBackoff(ctx, backoff); sErr != nil {
+			return 0, nil, false, sErr
+		}
+	}
+}
+
+func (c *Client) tryExchangeOnce(ctx context.Context, op byte, reqPayload []byte) (status byte, respPayload []byte, unavailable, retry bool, err error) {
+	rw, err := c.dialer.Dial(ctx)
+	if err != nil {
+		// Check transient connection reset BEFORE ports.ErrNotFound because vaultagent.Transport
+		// wraps ECONNRESET/WSAECONNRESET in ports.ErrNotFound for EnsureStarted spawning; EvictAtEpoch
+		// must retry and fail closed on reset instead of treating the daemon as absent.
+		if sys.IsConnResetErr(err) {
+			return 0, nil, false, ctx.Err() == nil, err
+		}
+		if errors.Is(err, ports.ErrNotFound) {
+			return 0, nil, true, false, nil
+		}
+		return 0, nil, false, false, err
+	}
+	status, respPayload, err = c.exchange(ctx, rw, op, reqPayload)
+	if err == nil {
+		return status, respPayload, false, false, nil
+	}
+	clear(respPayload)
+	return 0, nil, false, ctx.Err() == nil && isClosingConnErr(err), err
+}
+
 func (c *Client) Fetch(ctx context.Context, key offline.SessionKey) ([]byte, []string, bool, error) {
 	if err := c.checkArgs(ctx); err != nil {
 		return nil, nil, false, err
@@ -92,17 +265,13 @@ func (c *Client) Fetch(ctx context.Context, key offline.SessionKey) ([]byte, []s
 	}
 	defer clear(reqPayload)
 
-	rw, err := c.dialer.Dial(ctx)
-	if errors.Is(err, ports.ErrNotFound) {
-		return nil, nil, false, nil
-	}
-	if err != nil {
-		return nil, nil, false, err
-	}
-	status, respPayload, err := c.exchange(ctx, rw, opFetch, reqPayload)
+	status, respPayload, unavailable, err := c.exchangeRead(ctx, opFetch, reqPayload)
 	defer clear(respPayload)
 	if err != nil {
 		return nil, nil, false, err
+	}
+	if unavailable {
+		return nil, nil, false, nil
 	}
 	switch status {
 	case statusMiss:
@@ -131,17 +300,13 @@ func (c *Client) Status(ctx context.Context, key offline.SessionKey) (bool, erro
 	}
 	defer clear(reqPayload)
 
-	rw, err := c.dialer.Dial(ctx)
-	if errors.Is(err, ports.ErrNotFound) {
-		return false, nil
-	}
-	if err != nil {
-		return false, err
-	}
-	status, respPayload, err := c.exchange(ctx, rw, opStatus, reqPayload)
+	status, respPayload, unavailable, err := c.exchangeRead(ctx, opStatus, reqPayload)
 	defer clear(respPayload)
 	if err != nil {
 		return false, err
+	}
+	if unavailable {
+		return false, nil
 	}
 	if len(respPayload) != 0 {
 		return false, ErrProtocol
@@ -157,22 +322,22 @@ func (c *Client) Status(ctx context.Context, key offline.SessionKey) (bool, erro
 }
 
 func (c *Client) Evict(ctx context.Context, vaultID [32]byte) error {
+	return c.EvictAtEpoch(ctx, vaultID, 0)
+}
+
+func (c *Client) EvictAtEpoch(ctx context.Context, vaultID [32]byte, minEpoch uint64) error {
 	if err := c.checkArgs(ctx); err != nil {
 		return err
 	}
-	rw, err := c.dialer.Dial(ctx)
-	if errors.Is(err, ports.ErrNotFound) {
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-	reqPayload := encodeVaultIDReq(vaultID)
+	reqPayload := encodeEvictReq(vaultID, minEpoch)
 	defer clear(reqPayload)
-	status, respPayload, err := c.exchange(ctx, rw, opEvict, reqPayload)
+	status, respPayload, unavailable, err := c.exchangeEvict(ctx, opEvict, reqPayload)
 	defer clear(respPayload)
 	if err != nil {
 		return err
+	}
+	if unavailable {
+		return nil
 	}
 	if status != statusOK {
 		return errAgentBadStatus(status)
@@ -187,17 +352,13 @@ func (c *Client) EvictAll(ctx context.Context) error {
 	if err := c.checkArgs(ctx); err != nil {
 		return err
 	}
-	rw, err := c.dialer.Dial(ctx)
-	if errors.Is(err, ports.ErrNotFound) {
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-	status, respPayload, err := c.exchange(ctx, rw, opEvictAll, nil)
+	status, respPayload, unavailable, err := c.exchangeEvict(ctx, opEvictAll, nil)
 	defer clear(respPayload)
 	if err != nil {
 		return err
+	}
+	if unavailable {
+		return nil
 	}
 	if status != statusOK {
 		return errAgentBadStatus(status)
@@ -220,6 +381,9 @@ func (c *Client) Ping(ctx context.Context) error {
 	defer clear(respPayload)
 	if err != nil {
 		return err
+	}
+	if status == statusStale {
+		return domi18n.WrapSentinel(ports.ErrVaultLocked, ports.ErrRevisionConflict)
 	}
 	if status != statusOK {
 		return errAgentBadStatus(status)

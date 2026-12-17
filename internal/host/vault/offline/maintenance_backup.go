@@ -4,13 +4,14 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io/fs"
 	"slices"
-	"time"
 
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
 	"github.com/wentf9/xops-cli/core/domain/pathalg"
 	"github.com/wentf9/xops-cli/core/osfs"
 	"github.com/wentf9/xops-cli/core/ports"
+	"github.com/wentf9/xops-cli/internal/host/sys"
 	"github.com/wentf9/xops-cli/internal/i18n"
 )
 
@@ -66,9 +67,6 @@ func (v *Vault) Restore(ctx context.Context, req ports.VaultRestoreRequest) (por
 	if err != nil {
 		return zero, err
 	}
-	if err := v.evictSessionCache(ctx); err != nil {
-		return zero, err
-	}
 	return ports.NewVaultRestoreReport(ports.VaultRestoreReportSpec{
 		SourceDir: req.SourceDir(), Generation: snap.meta.generation,
 		RestoredItems: restoredItems, VerifiedFiles: verifiedFiles,
@@ -77,7 +75,7 @@ func (v *Vault) Restore(ctx context.Context, req ports.VaultRestoreRequest) (por
 
 func (v *Vault) lockForRestore(meta parsedVaultMeta, updateMetaState bool) {
 	v.mu.Lock()
-	v.aead, v.generation, v.dekKeyID, v.lastActive, v.explicitlyLocked = nil, 0, "", time.Time{}, true
+	v.clearSessionLocked(true)
 	if updateMetaState {
 		v.storeNames = slices.Clone(meta.stores)
 		if meta.kdf == kdfArgon2id {
@@ -102,18 +100,61 @@ func (v *Vault) readVerifiedSnapshotLocked(ctx context.Context, srcDir pathalg.L
 		} else if sErr != nil {
 			return sErr
 		}
-		if !useExclusiveLock {
-			var rErr error
-			snap, rErr = collectVerifiedSnapshotInRoot(root, md)
-			return rErr
+		if useExclusiveLock {
+			return osfs.WithSidecarLock(ctx, root, md, ports.LockExclusive, vaultFilePerm, func(ports.LockedFile) error {
+				var rErr error
+				snap, rErr = collectVerifiedSnapshotInRoot(root, md)
+				return rErr
+			})
 		}
-		return osfs.WithSidecarLock(ctx, root, md, ports.LockExclusive, vaultFilePerm, func(ports.LockedFile) error {
-			var rErr error
-			snap, rErr = collectVerifiedSnapshotInRoot(root, md)
-			return rErr
-		})
+		var rErr error
+		snap, rErr = readSnapshotWithSharedSidecarLock(ctx, root, md)
+		return rErr
 	})
 	return snap, err
+}
+
+func readSnapshotWithSharedSidecarLock(ctx context.Context, root ports.RootHandle, md pathalg.LocalRootedDest) (verifiedVaultSnapshot, error) {
+	lockDest, err := osfs.SidecarLockDest(md)
+	if err != nil {
+		return verifiedVaultSnapshot{}, err
+	}
+	var snap verifiedVaultSnapshot
+	// Prefer read-only open when the sidecar lock file already exists so read-only backup directories still acquire a shared lock.
+	entered := false
+	err = root.WithLockedFile(ctx, lockDest, ports.LockShared, false, 0, func(ports.LockedFile) error {
+		entered = true
+		var rErr error
+		snap, rErr = collectVerifiedSnapshotInRoot(root, md)
+		return rErr
+	})
+	if entered || err == nil {
+		return snap, err
+	}
+	if sys.IsReadOnlyFSErr(err) {
+		// Exotic read-only mount where locking an existing sidecar file returns EROFS/ERROR_WRITE_PROTECT;
+		// no concurrent local writer can mutate a read-only filesystem.
+		return collectVerifiedSnapshotInRoot(root, md)
+	}
+	if !errors.Is(err, ports.ErrNotFound) {
+		return snap, err
+	}
+	entered = false
+	err = osfs.WithSidecarLock(ctx, root, md, ports.LockShared, vaultFilePerm, func(ports.LockedFile) error {
+		entered = true
+		var rErr error
+		snap, rErr = collectVerifiedSnapshotInRoot(root, md)
+		return rErr
+	})
+	if !entered && isReadOnlySidecarLockErr(err) {
+		// Source directory is read-only and has no sidecar lock file; no concurrent local writer can mutate it.
+		return collectVerifiedSnapshotInRoot(root, md)
+	}
+	return snap, err
+}
+
+func isReadOnlySidecarLockErr(err error) bool {
+	return err != nil && (errors.Is(err, ports.ErrPermissionDenied) || errors.Is(err, fs.ErrPermission) || sys.IsReadOnlyFSErr(err))
 }
 
 func collectVerifiedSnapshotInRoot(root ports.RootHandle, md pathalg.LocalRootedDest) (verifiedVaultSnapshot, error) {
@@ -121,7 +162,7 @@ func collectVerifiedSnapshotInRoot(root ports.RootHandle, md pathalg.LocalRooted
 	if err != nil {
 		return verifiedVaultSnapshot{}, err
 	}
-	dirDest, files, err := listActiveItemFiles(root, meta.generation)
+	dirDest, files, err := listActiveItemFiles(root, meta.activeItemsDir())
 	if err != nil {
 		return verifiedVaultSnapshot{}, err
 	}
@@ -156,7 +197,7 @@ func (v *Vault) writeVerifiedSnapshot(ctx context.Context, dstDir pathalg.LocalD
 	if err != nil {
 		return 0, 0, err
 	}
-	txID, err := v.generateDEKKeyID()
+	txHex, err := v.generateTxHex()
 	if err != nil {
 		return 0, 0, err
 	}
@@ -165,28 +206,47 @@ func (v *Vault) writeVerifiedSnapshot(ctx context.Context, dstDir pathalg.LocalD
 	}
 	var copiedItems, verifiedFiles uint64
 	err = v.fs.WithRoot(dstDir, func(root ports.RootHandle) error {
-		return osfs.WithSidecarLock(ctx, root, md, ports.LockExclusive, vaultFilePerm, func(ports.LockedFile) error {
-			var wErr error
-			copiedItems, verifiedFiles, wErr = v.writeVerifiedSnapshotUnderLock(root, md, snap, txID, allowOverwrite, isRestore)
-			return wErr
+		return osfs.WithSidecarLock(ctx, root, md, ports.LockExclusive, vaultFilePerm, func(lf ports.LockedFile) error {
+			var (
+				nextEpoch uint64
+				wErr      error
+			)
+			copiedItems, verifiedFiles, nextEpoch, wErr = v.writeVerifiedSnapshotUnderLock(root, lf, md, snap, txHex, allowOverwrite, isRestore)
+			if wErr != nil {
+				if isRestore {
+					return v.evictAfterMaintErr(ctx, nextEpoch, wErr)
+				}
+				return wErr
+			}
+			if isRestore {
+				return v.evictSessionCacheCleanup(ctx, nextEpoch)
+			}
+			return nil
 		})
 	})
 	return copiedItems, verifiedFiles, err
 }
 
-func (v *Vault) writeVerifiedSnapshotUnderLock(root ports.RootHandle, md pathalg.LocalRootedDest, snap verifiedVaultSnapshot, txID string, allowOverwrite, isRestore bool) (uint64, uint64, error) {
+func (v *Vault) writeVerifiedSnapshotUnderLock(
+	root ports.RootHandle,
+	lf ports.LockedFile,
+	md pathalg.LocalRootedDest,
+	snap verifiedVaultSnapshot,
+	txHex string,
+	allowOverwrite, isRestore bool,
+) (uint64, uint64, uint64, error) {
 	if err := checkSnapshotOverwriteGuard(root, md, allowOverwrite); err != nil {
-		return 0, 0, err
+		return 0, 0, 0, err
 	}
 	if isRestore {
 		v.lockForRestore(snap.meta, false)
 		defer v.lockForRestore(snap.meta, false)
 	}
-	copiedItems, verifiedFiles, wErr := writeSnapshotFilesAtomicLocked(root, md, snap, txID)
+	copiedItems, verifiedFiles, nextEpoch, wErr := writeSnapshotFilesAtomicLocked(root, lf, md, snap, txHex, isRestore)
 	if wErr == nil && isRestore {
 		v.lockForRestore(snap.meta, true)
 	}
-	return copiedItems, verifiedFiles, wErr
+	return copiedItems, verifiedFiles, nextEpoch, wErr
 }
 
 func checkSnapshotOverwriteGuard(root ports.RootHandle, md pathalg.LocalRootedDest, allowOverwrite bool) error {
@@ -201,44 +261,141 @@ func checkSnapshotOverwriteGuard(root ports.RootHandle, md pathalg.LocalRootedDe
 	return nil
 }
 
-func writeSnapshotFilesAtomicLocked(root ports.RootHandle, md pathalg.LocalRootedDest, snap verifiedVaultSnapshot, txID string) (uint64, uint64, error) {
-	activeDir := itemsDirNameForGen(snap.meta.generation)
-	dirDest, err := pathalg.ParseLocalRootedDest(activeDir)
+func writeSnapshotFilesAtomicLocked(root ports.RootHandle, lf ports.LockedFile, md pathalg.LocalRootedDest, snap verifiedVaultSnapshot, txHex string, isRestore bool) (uint64, uint64, uint64, error) {
+	activeDir, itemsDirField, dirDest, err := chooseSnapshotTargetDir(root, md, snap.meta.generation, txHex)
 	if err != nil {
-		return 0, 0, err
+		return 0, 0, 0, err
 	}
-	stageDest, err := pathalg.ParseLocalRootedDest(restoreStagePrefix + "stage-" + txID)
+	metaBytes, err := snapshotMetaBytesForTarget(snap, itemsDirField)
 	if err != nil {
-		return 0, 0, err
+		return 0, 0, 0, err
 	}
-	oldDest, err := pathalg.ParseLocalRootedDest(restoreStagePrefix + "old-" + txID)
+	metaLimits, err := ports.NewReadLimits(vaultMetaMaxBytes)
 	if err != nil {
-		return 0, 0, err
+		return 0, 0, 0, err
+	}
+	stageDest, err := pathalg.ParseLocalRootedDest(restoreStagePrefix + "stage-" + txHex)
+	if err != nil {
+		return 0, 0, 0, err
+	}
+	if _, sErr := root.Lstat(stageDest); sErr == nil {
+		return 0, 0, 0, ports.ErrAlreadyExists
+	} else if !errors.Is(sErr, ports.ErrNotFound) {
+		return 0, 0, 0, sErr
 	}
 	copiedItems, verifiedFiles, err := stageVerifiedSnapshotItems(root, stageDest, snap.items)
 	if err != nil {
 		_, _, _, _ = removeDirTreeInRoot(root, stageDest, 0)
-		return copiedItems, verifiedFiles, err
+		return copiedItems, verifiedFiles, 0, err
 	}
-	movedOld, err := swapActiveDirForSnapshot(root, dirDest, stageDest, oldDest)
-	if err != nil {
+	if err := root.Rename(stageDest, dirDest); err != nil {
 		_, _, _, _ = removeDirTreeInRoot(root, stageDest, 0)
-		return copiedItems, verifiedFiles, err
+		return copiedItems, verifiedFiles, 0, err
 	}
-	metaLimits, err := ports.NewReadLimits(vaultMetaMaxBytes)
-	if err != nil {
-		rollbackSnapshotDirSwap(root, dirDest, stageDest, oldDest, movedOld)
-		return copiedItems, verifiedFiles, err
+	var nextEpoch uint64
+	if isRestore {
+		nextEpoch, err = bumpSessionEpochLocked(lf)
+		if err != nil {
+			_, _, _, _ = removeDirTreeInRoot(root, dirDest, 0)
+			return copiedItems, verifiedFiles, 0, err
+		}
 	}
-	if err := writeAndVerifyRawBytes(root, md, snap.metaRaw, metaLimits); err != nil {
-		rollbackSnapshotDirSwap(root, dirDest, stageDest, oldDest, movedOld)
-		return copiedItems, verifiedFiles, err
-	}
-	if movedOld {
-		_, _, _, _ = removeDirTreeInRoot(root, oldDest, 0)
+	if err := commitAndVerifySnapshotMeta(root, md, dirDest, activeDir, metaBytes, metaLimits); err != nil {
+		return copiedItems, verifiedFiles, nextEpoch, err
 	}
 	cleanInactiveItemDirsBestEffort(root, activeDir)
-	return copiedItems, verifiedFiles + 1, nil
+	return copiedItems, verifiedFiles + 1, nextEpoch, nil
+}
+
+func chooseSnapshotTargetDir(root ports.RootHandle, md pathalg.LocalRootedDest, snapGen uint64, txHex string) (activeDir, itemsDirField string, dirDest pathalg.LocalRootedDest, err error) {
+	defaultDir := itemsDirNameForGen(snapGen)
+	defaultDest, err := pathalg.ParseLocalRootedDest(defaultDir)
+	if err != nil {
+		return "", "", dirDest, err
+	}
+	canUseDefault, err := canUseDefaultSnapshotDir(root, md, defaultDir, defaultDest)
+	if err != nil {
+		return "", "", dirDest, err
+	}
+	if canUseDefault {
+		return defaultDir, "", defaultDest, nil
+	}
+	slotDir := itemsDirNameForGenSlot(snapGen, txHex)
+	slotDest, err := pathalg.ParseLocalRootedDest(slotDir)
+	if err != nil {
+		return "", "", dirDest, err
+	}
+	if _, sErr := root.Lstat(slotDest); sErr == nil {
+		return "", "", dirDest, ports.ErrAlreadyExists
+	} else if !errors.Is(sErr, ports.ErrNotFound) {
+		return "", "", dirDest, sErr
+	}
+	return slotDir, slotDir, slotDest, nil
+}
+
+func canUseDefaultSnapshotDir(root ports.RootHandle, md pathalg.LocalRootedDest, defaultDir string, defaultDest pathalg.LocalRootedDest) (bool, error) {
+	if _, sErr := root.Lstat(defaultDest); sErr == nil {
+		return false, nil
+	} else if !errors.Is(sErr, ports.ErrNotFound) {
+		return false, sErr
+	}
+	if _, mErr := root.Lstat(md); errors.Is(mErr, ports.ErrNotFound) {
+		return true, nil
+	} else if mErr != nil {
+		return false, mErr
+	}
+	curMeta, _, err := readMetaInRootLocked(root, md)
+	if err != nil {
+		return false, nil
+	}
+	return curMeta.activeItemsDir() != defaultDir, nil
+}
+
+func snapshotMetaBytesForTarget(snap verifiedVaultSnapshot, targetItemsDirField string) ([]byte, error) {
+	if snap.meta.itemsDir == targetItemsDirField {
+		return snap.metaRaw, nil
+	}
+	metaToWrite := snap.meta
+	metaToWrite.itemsDir = targetItemsDirField
+	return encodeVaultMeta(metaToWrite)
+}
+
+func commitAndVerifySnapshotMeta(
+	root ports.RootHandle,
+	md, dirDest pathalg.LocalRootedDest,
+	activeDir string,
+	metaBytes []byte,
+	metaLimits ports.ReadLimits,
+) error {
+	if err := writeAtomicBytes(root, md, metaBytes); err != nil {
+		rollbackStagedTargetIfUncommitted(root, md, dirDest, activeDir, metaBytes)
+		return err
+	}
+	got, err := root.ReadAllBounded(md, metaLimits)
+	if err != nil {
+		return err
+	}
+	if !bytes.Equal(got, metaBytes) {
+		return ports.ErrCorruptData
+	}
+	return nil
+}
+
+func rollbackStagedTargetIfUncommitted(root ports.RootHandle, md, dirDest pathalg.LocalRootedDest, activeDir string, targetMetaBytes []byte) {
+	meta, raw, err := readMetaInRootLocked(root, md)
+	if errors.Is(err, ports.ErrNotFound) {
+		// No vault.meta.json exists on disk (e.g., brand-new Clone failed before meta commit); proven uncommitted.
+		_, _, _, _ = removeDirTreeInRoot(root, dirDest, 0)
+		return
+	}
+	if err != nil {
+		// Fail-safe: cannot prove vault.meta.json remained uncommitted; retain dirDest.
+		return
+	}
+	if meta.activeItemsDir() == activeDir || bytes.Equal(raw, targetMetaBytes) {
+		return
+	}
+	_, _, _, _ = removeDirTreeInRoot(root, dirDest, 0)
 }
 
 func stageVerifiedSnapshotItems(root ports.RootHandle, stageDest pathalg.LocalRootedDest, items []verifiedVaultSnapshotItem) (uint64, uint64, error) {
@@ -262,33 +419,6 @@ func stageVerifiedSnapshotItems(root ports.RootHandle, stageDest pathalg.LocalRo
 		verifiedFiles++
 	}
 	return copiedItems, verifiedFiles, nil
-}
-
-func swapActiveDirForSnapshot(root ports.RootHandle, dirDest, stageDest, oldDest pathalg.LocalRootedDest) (bool, error) {
-	movedOld := false
-	if _, sErr := root.Lstat(dirDest); sErr == nil {
-		if rErr := root.Rename(dirDest, oldDest); rErr != nil {
-			return false, rErr
-		}
-		movedOld = true
-	} else if !errors.Is(sErr, ports.ErrNotFound) {
-		return false, sErr
-	}
-	if err := root.Rename(stageDest, dirDest); err != nil {
-		if movedOld {
-			_ = root.Rename(oldDest, dirDest)
-		}
-		return false, err
-	}
-	return movedOld, nil
-}
-
-func rollbackSnapshotDirSwap(root ports.RootHandle, dirDest, stageDest, oldDest pathalg.LocalRootedDest, movedOld bool) {
-	_ = root.Rename(dirDest, stageDest)
-	if movedOld {
-		_ = root.Rename(oldDest, dirDest)
-	}
-	_, _, _, _ = removeDirTreeInRoot(root, stageDest, 0)
 }
 
 func writeAndVerifyRawBytes(root ports.RootHandle, dest pathalg.LocalRootedDest, want []byte, limits ports.ReadLimits) error {

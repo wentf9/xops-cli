@@ -43,6 +43,7 @@ const (
 	statusOK      byte = 1
 	statusMiss    byte = 2
 	statusError   byte = 3
+	statusStale   byte = 4
 )
 
 type storeRequest struct {
@@ -128,7 +129,7 @@ func encodeStoreReq(key offline.SessionKey, dek []byte, stores []string, idleTTL
 	if err != nil {
 		return nil, err
 	}
-	size := vaultIDBytes + 8 + 2 + len(key.DEKKeyID) + dekBytes + 8 + storesEncodedSize(stores)
+	size := vaultIDBytes + 8 + 8 + 2 + len(key.DEKKeyID) + dekBytes + 8 + storesEncodedSize(stores)
 	if size > maxPayloadBytes {
 		return nil, i18n.EF(ports.ErrInvalidArgument, i18n.KeyHostSizeExceedsLimit, i18n.Str("field", "store_request"), i18n.Int("max", maxPayloadBytes))
 	}
@@ -136,6 +137,8 @@ func encodeStoreReq(key offline.SessionKey, dek []byte, stores []string, idleTTL
 	pos := 0
 	pos += copy(buf[pos:], key.VaultID[:])
 	binary.BigEndian.PutUint64(buf[pos:pos+8], key.Generation)
+	pos += 8
+	binary.BigEndian.PutUint64(buf[pos:pos+8], key.Epoch)
 	pos += 8
 	pos = putString(buf, pos, key.DEKKeyID)
 	pos += copy(buf[pos:], dek)
@@ -148,12 +151,14 @@ func encodeStoreReq(key offline.SessionKey, dek []byte, stores []string, idleTTL
 func decodeStoreReq(payload []byte) (storeRequest, error) {
 	var req storeRequest
 	pos := 0
-	if len(payload) < vaultIDBytes+8+2 {
+	if len(payload) < vaultIDBytes+8+8+2 {
 		return req, ErrProtocol
 	}
 	copy(req.key.VaultID[:], payload[pos:pos+vaultIDBytes])
 	pos += vaultIDBytes
 	req.key.Generation = binary.BigEndian.Uint64(payload[pos : pos+8])
+	pos += 8
+	req.key.Epoch = binary.BigEndian.Uint64(payload[pos : pos+8])
 	pos += 8
 	dekKeyID, nextPos, err := readString(payload, pos, maxDEKKeyIDBytes, true)
 	if err != nil {
@@ -187,7 +192,7 @@ func encodeKeyReq(key offline.SessionKey) ([]byte, error) {
 	if err := validateDEKKeyID(key.DEKKeyID); err != nil {
 		return nil, err
 	}
-	size := vaultIDBytes + 8 + 2 + len(key.DEKKeyID)
+	size := vaultIDBytes + 8 + 8 + 2 + len(key.DEKKeyID)
 	if size > maxPayloadBytes {
 		return nil, i18n.EF(ports.ErrInvalidArgument, i18n.KeyHostSizeExceedsLimit, i18n.Str("field", "key_request"), i18n.Int("max", maxPayloadBytes))
 	}
@@ -196,19 +201,23 @@ func encodeKeyReq(key offline.SessionKey) ([]byte, error) {
 	pos += copy(buf[pos:], key.VaultID[:])
 	binary.BigEndian.PutUint64(buf[pos:pos+8], key.Generation)
 	pos += 8
+	binary.BigEndian.PutUint64(buf[pos:pos+8], key.Epoch)
+	pos += 8
 	putString(buf, pos, key.DEKKeyID)
 	return buf, nil
 }
 
 func decodeKeyReq(payload []byte) (offline.SessionKey, error) {
 	var key offline.SessionKey
-	if len(payload) < vaultIDBytes+8+2 {
+	if len(payload) < vaultIDBytes+8+8+2 {
 		return key, ErrProtocol
 	}
 	pos := 0
 	copy(key.VaultID[:], payload[pos:pos+vaultIDBytes])
 	pos += vaultIDBytes
 	key.Generation = binary.BigEndian.Uint64(payload[pos : pos+8])
+	pos += 8
+	key.Epoch = binary.BigEndian.Uint64(payload[pos : pos+8])
 	pos += 8
 	dekKeyID, endPos, err := readString(payload, pos, maxDEKKeyIDBytes, true)
 	if err != nil || endPos != len(payload) {
@@ -249,19 +258,29 @@ func decodeFetchResp(payload []byte) ([]byte, []string, error) {
 	return dek, stores, nil
 }
 
-func encodeVaultIDReq(vaultID [vaultIDBytes]byte) []byte {
-	buf := make([]byte, vaultIDBytes)
-	copy(buf, vaultID[:])
+func encodeEvictReq(vaultID [vaultIDBytes]byte, minEpoch uint64) []byte {
+	if minEpoch == 0 {
+		buf := make([]byte, vaultIDBytes)
+		copy(buf, vaultID[:])
+		return buf
+	}
+	buf := make([]byte, vaultIDBytes+8)
+	copy(buf[:vaultIDBytes], vaultID[:])
+	binary.BigEndian.PutUint64(buf[vaultIDBytes:], minEpoch)
 	return buf
 }
 
-func decodeVaultIDReq(payload []byte) ([vaultIDBytes]byte, error) {
+func decodeEvictReq(payload []byte) ([vaultIDBytes]byte, uint64, error) {
 	var id [vaultIDBytes]byte
-	if len(payload) != vaultIDBytes {
-		return id, ErrProtocol
+	if len(payload) == vaultIDBytes {
+		copy(id[:], payload)
+		return id, 0, nil
 	}
-	copy(id[:], payload)
-	return id, nil
+	if len(payload) == vaultIDBytes+8 {
+		copy(id[:], payload[:vaultIDBytes])
+		return id, binary.BigEndian.Uint64(payload[vaultIDBytes:]), nil
+	}
+	return id, 0, ErrProtocol
 }
 
 func validateDEKKeyID(id string) error {
