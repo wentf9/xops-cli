@@ -20,9 +20,9 @@ import (
 var replaceDirectiveRE = regexp.MustCompile(`(?m)^\s*replace(?:\s|\()`)
 
 type options struct {
-	stage, pkg, dstSeeds               string
-	crossOS                            []string
-	verbose, skipLint, goworkOff, test bool
+	stage, pkg, dstSeeds, tlaJar               string
+	crossOS, formalModules                     []string
+	verbose, skipLint, goworkOff, test, reqTLC bool
 }
 
 type verifyRunner struct {
@@ -79,10 +79,13 @@ func runMain(args []string) error {
 func parseOptions(args []string) (options, error) {
 	fs := flag.NewFlagSet("verify", flag.ContinueOnError)
 	var opts options
-	var crossOSRaw string
-	fs.StringVar(&opts.stage, "stage", "all", "执行阶段: xopsvet|core|root|e2e|cross|dst|all")
+	var crossOSRaw, formalModulesRaw string
+	fs.StringVar(&opts.stage, "stage", "all", "执行阶段: xopsvet|core|root|e2e|cross|dst|formal|all")
 	fs.StringVar(&opts.pkg, "pkg", "./...", "传递给 core/root/e2e go test 的包匹配模式")
 	fs.StringVar(&crossOSRaw, "cross-os", "windows,darwin,freebsd", "传递给 --stage=cross 的目标平台子集（逗号分隔）: windows|darwin|freebsd")
+	fs.StringVar(&formalModulesRaw, "formal-module", "", "传递给 --stage=formal 的 TLA+ 模块子集（逗号分隔，空表示全量）")
+	fs.StringVar(&opts.tlaJar, "tla-jar", strings.TrimSpace(os.Getenv("TLA2TOOLS_JAR")), "传递给 --stage=formal 的 tla2tools.jar 路径（默认自动探测 ~/.cache/tlaplus/tla2tools.jar）")
+	fs.BoolVar(&opts.reqTLC, "require-tlc", false, "在 --stage=formal 中要求必须找到 tla2tools.jar 并执行 TLC 模型检验")
 	fs.BoolVar(&opts.verbose, "verbose", false, "向 go test 透传 -v 输出详细用例日志")
 	fs.BoolVar(&opts.skipLint, "skip-lint", false, "跳过 golangci-lint（适配外部 lint Action 或无 lint Runner）")
 	fs.BoolVar(&opts.goworkOff, "gowork-off", false, "对根 CLI 模块也强制 GOWORK=off（正式发版锁 core/v1.x.y Tag 验收）")
@@ -102,6 +105,11 @@ func parseOptions(args []string) (options, error) {
 		return options{}, err
 	}
 	opts.crossOS = crossOS
+	formalMods, err := parseFormalModules(formalModulesRaw)
+	if err != nil {
+		return options{}, err
+	}
+	opts.formalModules = formalMods
 	if strings.TrimSpace(opts.pkg) == "" {
 		opts.pkg = "./..."
 	}
@@ -112,10 +120,27 @@ func parseOptions(args []string) (options, error) {
 }
 
 func validateStage(stage string) error {
-	if valid := []string{"xopsvet", "core", "root", "e2e", "cross", "dst", "all"}; !slices.Contains(valid, stage) {
+	if valid := []string{"xopsvet", "core", "root", "e2e", "cross", "dst", "formal", "all"}; !slices.Contains(valid, stage) {
 		return fmt.Errorf("未知 --stage=%q，合法值: %s", stage, strings.Join(valid, "|"))
 	}
 	return nil
+}
+
+func parseFormalModules(raw string) ([]string, error) {
+	if strings.TrimSpace(raw) == "" {
+		return nil, nil
+	}
+	var mods []string
+	for part := range strings.SplitSeq(raw, ",") {
+		name := strings.TrimSpace(part)
+		if name == "" {
+			return nil, fmt.Errorf("无效 --formal-module=%q（存在空项）", raw)
+		}
+		if !slices.Contains(mods, name) {
+			mods = append(mods, name)
+		}
+	}
+	return mods, nil
 }
 
 func parseCrossOS(raw string) ([]string, error) {
@@ -268,6 +293,8 @@ func (r *verifyRunner) executeStage() error {
 		return r.runCrossStage()
 	case "dst":
 		return r.runDSTStage()
+	case "formal":
+		return r.runFormalStage()
 	case "all":
 		if err := r.runXopsvetStage(); err != nil {
 			return err
@@ -495,6 +522,52 @@ func (r *verifyRunner) runDSTStage() error {
 	return runCmd(filepath.Join(r.repoRoot, "core"), buildEnv(true, "XOPS_DST_SEEDS="+r.opts.dstSeeds), "go", slices.Insert(base, len(base)-1, "-run", "^TestDST_")...)
 }
 
+func (r *verifyRunner) runFormalStage() error {
+	tlaDir := filepath.Join(r.repoRoot, "specs", "tla")
+	auditScript := filepath.Join(tlaDir, "audit_spec.py")
+	if !pathExists(auditScript) {
+		fmt.Println("[verify] skip formal: specs/tla/audit_spec.py 尚不存在")
+		return nil
+	}
+	fmt.Println("[verify] === Stage: formal (TLA+ static audit, manifest gate & TLC verification) ===")
+	env := buildEnv(false)
+	if err := runCmd(r.repoRoot, env, "python3", "-m", "unittest", "discover", "-s", "specs/tla", "-p", "test_*.py", "-v"); err != nil {
+		return err
+	}
+	if err := runCmd(r.repoRoot, env, "python3", "./specs/tla/audit_spec.py"); err != nil {
+		return err
+	}
+	tlaJar := resolveTLA2ToolsJar(r.opts.tlaJar)
+	if tlaJar == "" {
+		if r.opts.reqTLC {
+			return errors.New("未找到 tla2tools.jar（请设置 TLA2TOOLS_JAR 或 --tla-jar，或放置到 ~/.cache/tlaplus/tla2tools.jar）")
+		}
+		fmt.Println("[verify] WARN: 未找到 tla2tools.jar，跳过 TLC 运行（加 --require-tlc 可设为强门禁）；静态审计与单元测试已通过")
+		return nil
+	}
+	args := []string{"./specs/tla/check.sh", "--with-hazards", "--skip-audit"}
+	for _, mod := range r.opts.formalModules {
+		args = append(args, "--module", mod)
+	}
+	return runCmd(r.repoRoot, buildEnv(false, "TLA2TOOLS_JAR="+tlaJar), "bash", args...)
+}
+
+func resolveTLA2ToolsJar(explicit string) string {
+	if s := strings.TrimSpace(explicit); s != "" {
+		if pathExists(s) {
+			return s
+		}
+		return ""
+	}
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		cand := filepath.Join(home, ".cache", "tlaplus", "tla2tools.jar")
+		if pathExists(cand) {
+			return cand
+		}
+	}
+	return ""
+}
+
 func goTestArgs(verbose bool, pkg string) []string {
 	return goTestWithTagsArgs(verbose, "", pkg)
 }
@@ -623,6 +696,8 @@ func runInternalSelfTest(repoRoot string) error {
 	_, exErr := parseOptions([]string{"--stage=all", "extra-arg"})
 	emOpt, emErr := parseOptions([]string{"--dst-seeds="})
 	e2eOpt, e2eErr := parseOptions([]string{"--stage=e2e"})
+	fmOpt, fmErr := parseOptions([]string{"--stage=formal", "--require-tlc", "--formal-module=DualActor,MCPElicitation,DualActor"})
+	_, badFmErr := parseOptions([]string{"--stage=formal", "--formal-module=DualActor,"})
 	fbOpt, fbErr := parseOptions([]string{"--stage=cross", "--cross-os=freebsd"})
 	dmOpt, dmErr := parseOptions([]string{"--cross-os=darwin, freebsd, darwin"})
 	_, badOS := parseOptions([]string{"--cross-os=plan9"})
@@ -644,6 +719,8 @@ func runInternalSelfTest(repoRoot string) error {
 		slices.Contains(cEnv, "GOWORK=off") && slices.Contains(cEnv, "CGO_ENABLED=0"),
 		exErr != nil, emErr == nil && emOpt.dstSeeds == "10000" && slices.Equal(emOpt.crossOS, []string{"windows", "darwin", "freebsd"}),
 		e2eErr == nil && e2eOpt.stage == "e2e" && resolveE2EStagePkg("./...") == "./cmd/..." && resolveE2EStagePkg("./cmd/xops") == "./cmd/xops",
+		fmErr == nil && fmOpt.stage == "formal" && fmOpt.reqTLC && slices.Equal(fmOpt.formalModules, []string{"DualActor", "MCPElicitation"}),
+		badFmErr != nil,
 		slices.Equal(goTestWithTagsArgs(false, "e2e", "./cmd/..."), []string{"test", "-tags=e2e", "-race", "-shuffle=on", "-count=1", "./cmd/..."}),
 		fbErr == nil && slices.Equal(fbOpt.crossOS, []string{"freebsd"}),
 		dmErr == nil && slices.Equal(dmOpt.crossOS, []string{"darwin", "freebsd"}),
