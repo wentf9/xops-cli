@@ -90,6 +90,7 @@ const repoLinkTargets = [
   'README_en.md',
   ...activeDevDocs,
   ...collectMarkdownFiles('skills'),
+  ...collectMarkdownFiles('.agents/skills'),
 ];
 checkRelativeLinks(repoLinkTargets);
 

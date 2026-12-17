@@ -4,7 +4,8 @@ bin/
 GEMINI.md
 skills-lock.json
 .agent/
-.agents/
+.agents/*
+!.agents/skills/
 .gemini/
 temp_tests/
 coverage.out
