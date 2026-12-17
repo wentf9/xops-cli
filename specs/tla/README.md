@@ -163,8 +163,8 @@ python3 specs/tla/audit_spec.py --preflight --diff-base origin/master
 # 查看全部模块实时行数/变量/动作数（对照存量棘轮与新规约目标）
 python3 specs/tla/audit_spec.py --metrics
 
-# 仅跑静态语义审计与单元测试（无需 Java，耗时 < 0.1s，已在 CI detect 阶段全量强制执行；
-# 纯 Go 变更 PR 不在 CI 重跑未修改的 TLC，而是通过 detect 的 --preflight 输出 contract/assumption 影响清单）
+# 仅跑静态语义审计与单元测试（无需 Java，耗时 < 0.3s，已在 CI detect 阶段全量强制执行；
+# TLC 模型检验仅在本地运行，不放入 GitHub Actions CI；PR 上通过 detect 的 --preflight 输出 contract/assumption 影响清单）
 python3 -m unittest discover -s specs/tla -p "test_*.py" -v
 python3 specs/tla/audit_spec.py
 

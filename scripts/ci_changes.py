@@ -3,9 +3,8 @@
 
 from __future__ import annotations
 
-import json
 import os
-from pathlib import Path, PurePosixPath
+from pathlib import PurePosixPath
 import re
 import subprocess
 import sys
@@ -78,85 +77,9 @@ CROSS_PLATFORM_EXACT = {
     "scripts/test_ci_changes.py",
 }
 
-FORMAL_EXACT = {
-    ".github/workflows/ci.yml",
-    "scripts/ci/verify.go",
-    "scripts/ci_changes.py",
-    "scripts/test_ci_changes.py",
-    "specs/tla/check.sh",
-    "specs/tla/audit_spec.py",
-    "specs/tla/manifest.json",
-    "specs/tla/test_audit_spec.py",
-}
-
 PLATFORM_GO_RE = re.compile(
     r"_(windows|darwin|unix|linux|freebsd|bsd|posix|nonwindows|other|platform|amd64|arm64)(_test)?\.go$"
 )
-
-
-def load_formal_spec_to_module(manifest_path: Path | None = None) -> dict[str, str]:
-    """Map each registered `specs/tla/*.{tla,cfg}` path to its module name from manifest.json."""
-    if manifest_path is None:
-        manifest_path = Path(__file__).resolve().parent.parent / "specs" / "tla" / "manifest.json"
-    try:
-        data = json.loads(manifest_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return {}
-    mapping: dict[str, str] = {}
-    for mod in data.get("modules", []):
-        mname = mod.get("name", "")
-        if not mname:
-            continue
-        spec = mod.get("spec")
-        if spec:
-            mapping[f"specs/tla/{spec}"] = mname
-        for entry in mod.get("nominal_configs", []):
-            cfg = entry.get("cfg")
-            if cfg:
-                mapping[f"specs/tla/{cfg}"] = mname
-        for entry in mod.get("hazard_configs", []):
-            cfg = entry.get("cfg")
-            if cfg:
-                mapping[f"specs/tla/{cfg}"] = mname
-    return mapping
-
-
-def select_formal_modules(
-    changed_files: list[str],
-    fallback: bool,
-    spec_to_module: dict[str, str] | None = None,
-) -> tuple[bool, str]:
-    """Return (run_tlc, formal_modules_csv). Empty CSV with run_tlc=True runs all modules.
-
-    TLC does not execute Go code: pure Go edits (including contract_sources and
-    assumption_sources) are surfaced via `audit_spec.py --preflight` in the detect
-    job rather than re-running TLC on unchanged `.tla` specs. Only `.tla`/`.cfg`
-    edits, formal tooling/CI workflow changes, or fallback trigger the TLC job.
-    """
-    if fallback:
-        return True, ""
-    if spec_to_module is None:
-        spec_to_module = load_formal_spec_to_module()
-    modules: set[str] = set()
-    for raw in changed_files:
-        path = normalize_path(raw)
-        if not path or is_docs_only_file(path):
-            continue
-        if path in FORMAL_EXACT:
-            return True, ""
-        if path.startswith("specs/tla/"):
-            if path.endswith(".md"):
-                # Audited by `audit_spec.py` (TLA-08, TLA-14) in detect without running TLC.
-                continue
-            owner = spec_to_module.get(path)
-            if owner:
-                modules.add(owner)
-            else:
-                # Unregistered non-markdown file under specs/tla/: conservatively run full.
-                return True, ""
-    if modules:
-        return True, ",".join(sorted(modules))
-    return False, ""
 
 def normalize_path(path: str) -> str:
     cleaned = path.strip().replace("\\", "/")
@@ -198,12 +121,6 @@ def is_cross_platform_file(path: str) -> bool:
         if PLATFORM_GO_RE.search(basename):
             return True
     return False
-
-def is_formal_file(path: str, spec_to_module: dict[str, str] | None = None) -> bool:
-    """Return True when changing `path` requires running the TLC formal job."""
-    run_tlc, _ = select_formal_modules([path], fallback=False, spec_to_module=spec_to_module)
-    return run_tlc
-
 
 def is_zero_sha(sha: str) -> bool:
     s = sha.strip()
@@ -293,24 +210,21 @@ def classify_changes(
     fallback: bool,
     event_name: str,
     is_draft: bool,
-    spec_to_module: dict[str, str] | None = None,
 ) -> dict[str, bool]:
-    """Classify changes into code, core, cross_platform, and formal."""
+    """Classify changes into code, core, and cross_platform."""
     if fallback:
         code = True
         core = True
-        formal = True
         if event_name == "pull_request" and is_draft:
             cross_platform = False
         elif event_name != "pull_request":
             cross_platform = code
         else:
             cross_platform = True
-        return {"code": code, "core": core, "cross_platform": cross_platform, "formal": formal}
+        return {"code": code, "core": core, "cross_platform": cross_platform}
 
     code = any(not is_docs_only_file(p) for p in changed_files)
     core = any(is_core_file(p) for p in changed_files)
-    formal, _ = select_formal_modules(changed_files, fallback=False, spec_to_module=spec_to_module)
 
     if event_name == "pull_request" and is_draft:
         cross_platform = False
@@ -319,7 +233,7 @@ def classify_changes(
     else:
         cross_platform = any(is_cross_platform_file(p) for p in changed_files)
 
-    return {"code": code, "core": core, "cross_platform": cross_platform, "formal": formal}
+    return {"code": code, "core": core, "cross_platform": cross_platform}
 
 def main() -> None:
     event_name = os.environ.get("GITHUB_EVENT_NAME", "").strip()
@@ -343,7 +257,6 @@ def main() -> None:
         event_name=event_name,
         is_draft=is_draft,
     )
-    _, formal_modules = select_formal_modules(changed_files=changed_files, fallback=fallback)
 
     sys.stderr.write(
         f"[ci_changes] event={event_name!r} draft={is_draft} fallback={fallback} "
@@ -353,16 +266,12 @@ def main() -> None:
         sample = changed_files[:5]
         sys.stderr.write(f"[ci_changes] sample files: {sample}\n")
     sys.stderr.write(
-        f"[ci_changes] classification: code={result['code']} core={result['core']} "
-        f"cross_platform={result['cross_platform']} formal={result['formal']} "
-        f"formal_modules={formal_modules!r}\n"
+        f"[ci_changes] classification: code={result['code']} core={result['core']} cross_platform={result['cross_platform']}\n"
     )
 
     sys.stdout.write(f"code={'true' if result['code'] else 'false'}\n")
     sys.stdout.write(f"core={'true' if result['core'] else 'false'}\n")
     sys.stdout.write(f"cross_platform={'true' if result['cross_platform'] else 'false'}\n")
-    sys.stdout.write(f"formal={'true' if result['formal'] else 'false'}\n")
-    sys.stdout.write(f"formal_modules={formal_modules}\n")
     sys.stdout.flush()
 
 if __name__ == "__main__":

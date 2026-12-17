@@ -49,7 +49,7 @@ class TestCIChangesClassification(unittest.TestCase):
                 )
                 self.assertEqual(
                     result,
-                    {"code": False, "core": False, "cross_platform": False, "formal": False},
+                    {"code": False, "core": False, "cross_platform": False},
                 )
 
     def test_draft_pr_with_core_osfs(self):
@@ -63,16 +63,16 @@ class TestCIChangesClassification(unittest.TestCase):
         )
         self.assertEqual(
             result,
-            {"code": True, "core": True, "cross_platform": False, "formal": False},
+            {"code": True, "core": True, "cross_platform": False},
         )
 
     def test_ready_pr_core_pure_math_and_scripts(self):
         """Case 3: Ready PR changing non-cross-platform script or pure domain logic."""
         cases = [
-            ("docs_check_script", ["scripts/docs/check-locales.mjs"], {"code": True, "core": False, "cross_platform": False, "formal": False}),
-            ("core_pure_domain", ["core/domain/algebraic/duration.go"], {"code": True, "core": True, "cross_platform": False, "formal": False}),
-            ("release_only_workflow", [".github/workflows/release.yml"], {"code": True, "core": False, "cross_platform": False, "formal": False}),
-            ("linux_only_repo_builder", ["scripts/release/build-linux-repos.sh"], {"code": True, "core": False, "cross_platform": False, "formal": False}),
+            ("docs_check_script", ["scripts/docs/check-locales.mjs"], {"code": True, "core": False, "cross_platform": False}),
+            ("core_pure_domain", ["core/domain/algebraic/duration.go"], {"code": True, "core": True, "cross_platform": False}),
+            ("release_only_workflow", [".github/workflows/release.yml"], {"code": True, "core": False, "cross_platform": False}),
+            ("linux_only_repo_builder", ["scripts/release/build-linux-repos.sh"], {"code": True, "core": False, "cross_platform": False}),
         ]
         for case_name, files, expected in cases:
             with self.subTest(case=case_name):
@@ -87,13 +87,13 @@ class TestCIChangesClassification(unittest.TestCase):
     def test_ready_pr_cross_platform_paths(self):
         """Case 4: Ready PR changing cross-platform paths -> cross_platform=true."""
         paths_to_verify = [
-            ("core/osfs/root.go", True, True, True, False),
-            ("internal/host/sys/pty.go", True, False, True, False),
-            ("internal/entry/cli/root.go", True, False, True, False),
-            ("Makefile", True, False, True, False),
-            ("go.mod", True, True, True, False),
+            ("core/osfs/root.go", True, True, True),
+            ("internal/host/sys/pty.go", True, False, True),
+            ("internal/entry/cli/root.go", True, False, True),
+            ("Makefile", True, False, True),
+            ("go.mod", True, True, True),
         ]
-        for path, exp_code, exp_core, exp_cross, exp_formal in paths_to_verify:
+        for path, exp_code, exp_core, exp_cross in paths_to_verify:
             with self.subTest(path=path):
                 result = ci_changes.classify_changes(
                     changed_files=[path],
@@ -103,50 +103,50 @@ class TestCIChangesClassification(unittest.TestCase):
                 )
                 self.assertEqual(
                     result,
-                    {"code": exp_code, "core": exp_core, "cross_platform": exp_cross, "formal": exp_formal},
+                    {"code": exp_code, "core": exp_core, "cross_platform": exp_cross},
                 )
 
         additional_paths = [
-            ("core/domain/pathalg/local_dir.go", True, True, True, False),
-            ("core/ports/fs.go", True, True, True, False),
-            ("core/conc/nursery.go", True, True, True, False),
-            ("core/internal/foundation/actor/dual_actor.go", True, True, True, False),
-            ("core/internal/sshnet/dial/dialer.go", True, True, True, False),
-            ("core/internal/pool/actor.go", True, True, True, False),
-            ("core/internal/gate/gate.go", True, True, True, False),
-            ("core/internal/usecase/credential/internal/creddoctor/inspect.go", True, True, True, False),
-            ("core/internal/usecase/observability/emitter.go", True, True, True, False),
-            ("tools/xopsvet/cmd/xopsvet/main.go", True, True, True, False),
-            ("internal/migrate/legacyvault/reader.go", True, False, True, False),
-            ("internal/migrate/transform/plan.go", True, False, True, False),
-            ("cmd/xops/main.go", True, False, True, False),
-            ("cmd/xops-migrate/main.go", True, False, True, False),
-            ("go.work", True, True, True, False),
-            ("go.work.sum", True, True, True, False),
-            ("go.sum", True, True, True, False),
-            ("core/go.mod", True, True, True, False),
-            ("core/go.sum", True, True, True, False),
-            ("tools/xopsvet/go.mod", True, True, True, False),
-            ("tools/xopsvet/go.sum", True, True, True, False),
-            (".golangci.yml", True, True, True, False),
-            ("scripts/ci/verify.go", True, True, True, True),
-            ("scripts/gen/i18n/gen.go", True, True, True, False),
-            ("scripts/release/package.go", True, False, True, False),
-            ("scripts/release/distgen.go", True, False, True, False),
-            ("install.sh", True, False, True, False),
-            ("install.ps1", True, False, True, False),
-            (".github/workflows/ci.yml", True, True, True, True),
-            ("scripts/ci_changes.py", True, True, True, True),
-            ("scripts/test_ci_changes.py", True, True, True, True),
-            ("core/internal/mcpruntime/journal_windows.go", True, True, True, False),
-            ("core/conc/nursery_windows_test.go", True, True, True, False),
-            (".gitattributes", True, False, True, False),
-            ("core/engine/engine.go", True, True, True, False),
-            ("core/domain/secret/mem_linux.go", True, True, True, False),
-            ("core/domain/secret/mem_freebsd.go", True, True, True, False),
-            ("core/domain/secret/mem_arm64.go", True, True, True, False),
+            ("core/domain/pathalg/local_dir.go", True, True, True),
+            ("core/ports/fs.go", True, True, True),
+            ("core/conc/nursery.go", True, True, True),
+            ("core/internal/foundation/actor/dual_actor.go", True, True, True),
+            ("core/internal/sshnet/dial/dialer.go", True, True, True),
+            ("core/internal/pool/actor.go", True, True, True),
+            ("core/internal/gate/gate.go", True, True, True),
+            ("core/internal/usecase/credential/internal/creddoctor/inspect.go", True, True, True),
+            ("core/internal/usecase/observability/emitter.go", True, True, True),
+            ("tools/xopsvet/cmd/xopsvet/main.go", True, True, True),
+            ("internal/migrate/legacyvault/reader.go", True, False, True),
+            ("internal/migrate/transform/plan.go", True, False, True),
+            ("cmd/xops/main.go", True, False, True),
+            ("cmd/xops-migrate/main.go", True, False, True),
+            ("go.work", True, True, True),
+            ("go.work.sum", True, True, True),
+            ("go.sum", True, True, True),
+            ("core/go.mod", True, True, True),
+            ("core/go.sum", True, True, True),
+            ("tools/xopsvet/go.mod", True, True, True),
+            ("tools/xopsvet/go.sum", True, True, True),
+            (".golangci.yml", True, True, True),
+            ("scripts/ci/verify.go", True, True, True),
+            ("scripts/gen/i18n/gen.go", True, True, True),
+            ("scripts/release/package.go", True, False, True),
+            ("scripts/release/distgen.go", True, False, True),
+            ("install.sh", True, False, True),
+            ("install.ps1", True, False, True),
+            (".github/workflows/ci.yml", True, True, True),
+            ("scripts/ci_changes.py", True, True, True),
+            ("scripts/test_ci_changes.py", True, True, True),
+            ("core/internal/mcpruntime/journal_windows.go", True, True, True),
+            ("core/conc/nursery_windows_test.go", True, True, True),
+            (".gitattributes", True, False, True),
+            ("core/engine/engine.go", True, True, True),
+            ("core/domain/secret/mem_linux.go", True, True, True),
+            ("core/domain/secret/mem_freebsd.go", True, True, True),
+            ("core/domain/secret/mem_arm64.go", True, True, True),
         ]
-        for path, exp_code, exp_core, exp_cross, exp_formal in additional_paths:
+        for path, exp_code, exp_core, exp_cross in additional_paths:
             with self.subTest(path=path):
                 result = ci_changes.classify_changes(
                     changed_files=[path],
@@ -156,42 +156,7 @@ class TestCIChangesClassification(unittest.TestCase):
                 )
                 self.assertEqual(
                     result,
-                    {"code": exp_code, "core": exp_core, "cross_platform": exp_cross, "formal": exp_formal},
-                )
-
-    def test_formal_classification_and_module_selection(self):
-        """Only specs/tla/*.{tla,cfg} and formal tooling trigger TLC; Go-only and README edits skip TLC."""
-        cases = [
-            (["specs/tla/DualActor.tla"], True, "DualActor"),
-            (["specs/tla/DualActor_Check3Hazard.cfg"], True, "DualActor"),
-            (["specs/tla/DualActor.tla", "specs/tla/ConnectionPool.cfg"], True, "ConnectionPool,DualActor"),
-            (["specs/tla/manifest.json"], True, ""),
-            (["specs/tla/check.sh"], True, ""),
-            (["specs/tla/audit_spec.py"], True, ""),
-            (["specs/tla/test_audit_spec.py"], True, ""),
-            (["specs/tla/UnregisteredNew.tla"], True, ""),
-            (["specs/tla/README.md"], False, ""),
-            (["docs/development/formal-abstraction-layering.md"], False, ""),
-            (["core/internal/pool/slotmap.go"], False, ""),
-            (["core/internal/pool/slotmap_test.go"], False, ""),
-            (["internal/host/vault/offline/vault.go"], False, ""),
-            (["internal/host/sys/color_console.go"], False, ""),
-            (["core/internal/mcpruntime/tools/tool_exec.go"], False, ""),
-            (["internal/host/store/journal_store.go"], False, ""),
-            (["cmd/xops/wire_vault_offline.go"], False, ""),
-        ]
-        for files, exp_formal, exp_modules in cases:
-            with self.subTest(files=files):
-                res = ci_changes.classify_changes(
-                    changed_files=files,
-                    fallback=False,
-                    event_name="pull_request",
-                    is_draft=False,
-                )
-                self.assertEqual(res["formal"], exp_formal, f"formal mismatch for {files}")
-                self.assertEqual(
-                    ci_changes.select_formal_modules(files, fallback=False),
-                    (exp_formal, exp_modules),
+                    {"code": exp_code, "core": exp_core, "cross_platform": exp_cross},
                 )
 
     def test_push_to_master(self):
@@ -205,7 +170,7 @@ class TestCIChangesClassification(unittest.TestCase):
             )
             self.assertEqual(
                 res_code,
-                {"code": True, "core": False, "cross_platform": True, "formal": False},
+                {"code": True, "core": False, "cross_platform": True},
             )
 
         with self.subTest(case="docs_only_push"):
@@ -217,7 +182,7 @@ class TestCIChangesClassification(unittest.TestCase):
             )
             self.assertEqual(
                 res_docs,
-                {"code": False, "core": False, "cross_platform": False, "formal": False},
+                {"code": False, "core": False, "cross_platform": False},
             )
 
         with self.subTest(case="initial_push_zero_sha_fallback"):
@@ -234,7 +199,7 @@ class TestCIChangesClassification(unittest.TestCase):
             )
             self.assertEqual(
                 res_initial,
-                {"code": True, "core": True, "cross_platform": True, "formal": True},
+                {"code": True, "core": True, "cross_platform": True},
             )
 
     def test_workflow_dispatch(self):
@@ -252,7 +217,7 @@ class TestCIChangesClassification(unittest.TestCase):
                 )
                 self.assertEqual(
                     result,
-                    {"code": True, "core": True, "cross_platform": True, "formal": True},
+                    {"code": True, "core": True, "cross_platform": True},
                 )
 
     def test_empty_diff_handling(self):
@@ -265,11 +230,11 @@ class TestCIChangesClassification(unittest.TestCase):
                 if event_name == "push":
                     fallback = True
             res_push = ci_changes.classify_changes(files, fallback, event_name, is_draft=False)
-            self.assertEqual(res_push, {"code": True, "core": True, "cross_platform": True, "formal": True})
+            self.assertEqual(res_push, {"code": True, "core": True, "cross_platform": True})
 
         with self.subTest(case="pr_empty_diff_all_false"):
             res_pr = ci_changes.classify_changes([], False, "pull_request", is_draft=False)
-            self.assertEqual(res_pr, {"code": False, "core": False, "cross_platform": False, "formal": False})
+            self.assertEqual(res_pr, {"code": False, "core": False, "cross_platform": False})
 
     def test_path_normalization(self):
         """Test Windows backslashes and leading ./ normalization."""
@@ -343,7 +308,7 @@ class TestGitIntegrationAndFailSafe(unittest.TestCase):
                 event_name="pull_request",
                 is_draft=False,
             )
-            self.assertEqual(res, {"code": True, "core": False, "cross_platform": False, "formal": False})
+            self.assertEqual(res, {"code": True, "core": False, "cross_platform": False})
 
     def test_non_merge_pr_commit_diff(self):
         """Test PR branch diff when HEAD is not a merge commit."""
@@ -390,7 +355,7 @@ class TestGitIntegrationAndFailSafe(unittest.TestCase):
                     event_name="pull_request",
                     is_draft=False,
                 )
-                self.assertEqual(res_ready, {"code": True, "core": True, "cross_platform": True, "formal": True})
+                self.assertEqual(res_ready, {"code": True, "core": True, "cross_platform": True})
 
             with self.subTest(case="non_repo_pr_draft_cross_platform_false"):
                 res_draft = ci_changes.classify_changes(
@@ -399,7 +364,7 @@ class TestGitIntegrationAndFailSafe(unittest.TestCase):
                     event_name="pull_request",
                     is_draft=True,
                 )
-                self.assertEqual(res_draft, {"code": True, "core": True, "cross_platform": False, "formal": True})
+                self.assertEqual(res_draft, {"code": True, "core": True, "cross_platform": False})
 
             with self.subTest(case="non_repo_push_fallback"):
                 files_push, fallback_push = ci_changes.get_changed_files(
@@ -414,10 +379,10 @@ class TestGitIntegrationAndFailSafe(unittest.TestCase):
                     event_name="push",
                     is_draft=False,
                 )
-                self.assertEqual(res_push, {"code": True, "core": True, "cross_platform": True, "formal": True})
+                self.assertEqual(res_push, {"code": True, "core": True, "cross_platform": True})
 
     def test_cli_execution_and_stdout_format(self):
-        """Test CLI execution produces exactly 5 lines of key=value on stdout."""
+        """Test CLI execution produces exactly 3 lines of key=value on stdout."""
         script_path = SCRIPTS_DIR / "ci_changes.py"
 
         with self.subTest(case="workflow_dispatch_cli"):
@@ -432,7 +397,7 @@ class TestGitIntegrationAndFailSafe(unittest.TestCase):
             )
             self.assertEqual(
                 proc.stdout.splitlines(),
-                ["code=true", "core=true", "cross_platform=true", "formal=true", "formal_modules="],
+                ["code=true", "core=true", "cross_platform=true"],
             )
             self.assertIn("[ci_changes]", proc.stderr)
 
@@ -450,7 +415,7 @@ class TestGitIntegrationAndFailSafe(unittest.TestCase):
             )
             self.assertEqual(
                 proc_draft.stdout.splitlines(),
-                ["code=true", "core=true", "cross_platform=false", "formal=true", "formal_modules="],
+                ["code=true", "core=true", "cross_platform=false"],
             )
 
 class TestReleaseArchiveParity(unittest.TestCase):

@@ -92,14 +92,12 @@ flowchart TD
 - **`refinement_contract`**：声明 `abstract_summary`、`protocol_seams`、`out_of_scope`。
 - **`delegated_to_go`**：显式登记刻意不放进 `.tla` 的实现细节、负责层级 `owner_layer`（`xopsvet | unit | synctest | dst | e2e | design`）与参考路径 `refs`（由 `TLA-03` 校验存在）。
 
-### 4.2 诚实分层 CI 触发
+### 4.2 CI 静态审计与本地 TLC 执行
 
-TLC **不执行 Go 代码**；对未改动的 `.tla` 重复运行全量 TLC 既无法捕获 Go 侧 bug，又会拖慢日常 PR。因此 CI 采用分层触发：
+TLC **不执行 Go 代码**，且穷举模型检验在 GitHub Actions 4 核托管 Runner 上耗时过长（全量串行约 80 分钟，仅 `ConnectionPool` 单模块即约 44 分钟）。因此 CI 仅保留轻量纯 Python 静态审计，TLC 模型检验统一在本地执行：
 
-- **`detect` job（每次 PR/push 必跑，`< 0.1s`）**：运行 `audit_spec.py`（全量 `TLA-01..TLA-15`，含 `go_fix_refs` / `go_test_refs` / `delegated_to_go[].refs` 存在性校验）；PR 上额外运行 `audit_spec.py --preflight --diff-base <base>`，将 `spec` / `tooling` / `contract` / `assumption` 影响清单输出到日志与 Job Summary，供作者与评审者核对是否属于 `Contract-Changing`。
-- **`formal` TLC job**：仅在 `specs/tla/*.{tla,cfg}`、`specs/tla/{check.sh,audit_spec.py,manifest.json,test_audit_spec.py}`、CI 形式化入口脚本（`ci.yml` / `verify.go` / `ci_changes.py` / `test_ci_changes.py`）变更，或 `workflow_dispatch` / fallback 时运行。
-  - 仅修改 `specs/tla/README.md` **不**触发 TLC（已由 `detect` 的 `TLA-08` 与 `TLA-14` 覆盖）。
-  - 仅修改部分模块的 `.tla`/`.cfg` 时，通过 `formal_modules` 向 `verify.go --stage=formal --require-tlc --formal-module=...` 传入受影响模块；工具链/`manifest.json` 变更或 `workflow_dispatch` 跑全量。
+- **`detect` job（每次 PR/push 必跑，`< 0.3s`，无需 Java）**：运行 `test_audit_spec.py`、`audit_spec.py`（全量 `TLA-01..TLA-15`，含 `go_fix_refs` / `go_test_refs` / `delegated_to_go[].refs` 存在性校验）与 `bash -n specs/tla/check.sh`；PR 上额外运行 `audit_spec.py --preflight --diff-base <base>`，将 `spec` / `tooling` / `contract` / `assumption` 影响清单输出到日志与 Job Summary，供作者与评审者核对是否属于 `Contract-Changing`。
+- **本地 TLC 模型检验（不放入 CI）**：修改 `.tla`/`.cfg` 后，在本地运行 `go run ./scripts/ci/verify.go --stage=formal --require-tlc --formal-module=<Mod>`；修改 `manifest.json` / `check.sh` / `audit_spec.py` 后在本地运行全量 `go run ./scripts/ci/verify.go --stage=formal --require-tlc`（仅修改 `specs/tla/README.md` 无需重跑 TLC）。
 
 ### 4.3 复杂度棘轮（`TLA-10`）
 
