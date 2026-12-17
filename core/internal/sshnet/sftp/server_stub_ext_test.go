@@ -108,18 +108,23 @@ type stubSFTPServerOpts struct {
 	statVFSReplyPktType     byte
 	statVFSStatus           uint32
 	statVFSStatusOK         bool
+	failRemoveStatus        uint32
+	failSecondRenameStatus  uint32
+	failAfterApplyHardlink  bool
+	failAfterApplyRename    bool
 }
 
 type stubSFTPServer struct {
-	opts      stubSFTPServerOpts
-	mu        sync.Mutex
-	nextIno   uint64
-	nextHnd   uint64
-	nodes     map[string]*memSFTPNode
-	handles   map[string]*memSFTPHandle
-	reqSeen   int
-	truncOp   bool
-	openPaths []string
+	opts       stubSFTPServerOpts
+	mu         sync.Mutex
+	nextIno    uint64
+	nextHnd    uint64
+	nodes      map[string]*memSFTPNode
+	handles    map[string]*memSFTPHandle
+	reqSeen    int
+	renameSeen int
+	truncOp    bool
+	openPaths  []string
 }
 
 func newStubSFTPServer(opts stubSFTPServerOpts) *stubSFTPServer {
@@ -569,6 +574,9 @@ func (s *stubSFTPServer) handleMkdir(reqID uint32, body []byte) (byte, []byte) {
 }
 
 func (s *stubSFTPServer) handleRemove(reqID uint32, body []byte) (byte, []byte) {
+	if s.opts.failRemoveStatus != 0 {
+		return buildStatusPkt(reqID, s.opts.failRemoveStatus, "injected remove failure")
+	}
 	p, _, ok := readTestStr(body)
 	if !ok {
 		return buildStatusPkt(reqID, fxFailure, "bad path")
@@ -608,6 +616,10 @@ func (s *stubSFTPServer) handleRmdir(reqID uint32, body []byte) (byte, []byte) {
 }
 
 func (s *stubSFTPServer) handleRename(reqID uint32, body []byte, allowOverwrite bool) (byte, []byte) {
+	s.renameSeen++
+	if !allowOverwrite && s.opts.failSecondRenameStatus != 0 && s.renameSeen >= 2 {
+		return buildStatusPkt(reqID, s.opts.failSecondRenameStatus, "injected second rename failure")
+	}
 	oldRaw, rest, ok := readTestStr(body)
 	if !ok {
 		return buildStatusPkt(reqID, fxFailure, "bad old")
@@ -627,6 +639,9 @@ func (s *stubSFTPServer) handleRename(reqID uint32, body []byte, allowOverwrite 
 	}
 	delete(s.nodes, oldC)
 	s.nodes[newC] = src
+	if s.opts.failAfterApplyRename {
+		return buildStatusPkt(reqID, fxFailure, "post-apply rename failure")
+	}
 	return buildStatusPkt(reqID, fxOK, "")
 }
 
@@ -657,6 +672,9 @@ func (s *stubSFTPServer) handleExtended(reqID uint32, body []byte) (byte, []byte
 			return buildStatusPkt(reqID, fxFailure, "exists")
 		}
 		s.nodes[newC] = src
+		if s.opts.failAfterApplyHardlink {
+			return buildStatusPkt(reqID, fxFailure, "post-apply hardlink failure")
+		}
 		return buildStatusPkt(reqID, fxOK, "")
 	case "fsync@openssh.com":
 		return buildStatusPkt(reqID, fxOK, "")

@@ -136,7 +136,9 @@ func (c *Client) stageTempFile(ctx context.Context, target pathalg.RemotePath, i
 	if err := c.fsetstatPerm(ctx, handle, perm); err != nil {
 		return cleanup(err)
 	}
-	c.tryFsyncHandle(ctx, handle)
+	if err := c.tryFsyncHandle(ctx, handle); err != nil {
+		return cleanup(err)
+	}
 	if err := c.expectStatusOK(ctx, fxpClose, appendWireBytes(nil, handle)); err != nil {
 		_ = c.removeQuiet(ctx, tmpPath)
 		return algebraic.Zero[pathalg.RemotePath](), err
@@ -178,7 +180,7 @@ func (c *Client) writeAllToHandle(ctx context.Context, handle []byte, r io.Reade
 
 func (c *Client) commitStagedFile(ctx context.Context, tmpPath, destPath pathalg.RemotePath, noClobber bool, expectedOpt algebraic.Option[ports.RemoteFileAnchor]) error {
 	if noClobber {
-		return c.commitNoClobber(ctx, tmpPath, destPath)
+		return c.commitNoClobber(ctx, tmpPath, destPath, algebraic.Zero[ports.RemoteFileAnchor]())
 	}
 	if expected, ok := expectedOpt.Get(); ok {
 		if err := c.verifyRemoteAnchorByFstat(ctx, destPath, expected); err != nil {
@@ -188,9 +190,16 @@ func (c *Client) commitStagedFile(ctx context.Context, tmpPath, destPath pathalg
 	return c.atomicRenameOverwrite(ctx, tmpPath, destPath)
 }
 
-func (c *Client) commitNoClobber(ctx context.Context, src, dst pathalg.RemotePath) error {
+func (c *Client) commitNoClobber(ctx context.Context, src, dst pathalg.RemotePath, srcBefore ports.RemoteFileAnchor) error {
+	if !srcBefore.IsValid() {
+		st, err := c.Lstat(ctx, src)
+		if err != nil {
+			return err
+		}
+		srcBefore = st.Anchor()
+	}
 	if c.hasHardlink {
-		if handled, err := c.tryHardlinkNoClobber(ctx, src, dst); handled {
+		if handled, err := c.tryHardlinkNoClobber(ctx, src, dst, srcBefore); handled {
 			return err
 		}
 	}
@@ -209,16 +218,48 @@ func (c *Client) commitNoClobber(ctx context.Context, src, dst pathalg.RemotePat
 	}
 	body := appendWireString(appendWireString(nil, srcWire), dstWire)
 	if err := c.expectStatusOK(ctx, fxpRename, body); err != nil {
-		if _, lErr := c.Lstat(ctx, dst); lErr == nil {
-			return ports.ErrAlreadyExists
-		}
-		return err
+		return c.classifyNoClobberRenameErr(ctx, src, dst, srcBefore, err)
 	}
 	return nil
 }
 
+// classifyNoClobberRenameErr maps SFTP v3 FX_FAILURE to ErrAlreadyExists only when
+// pre-rename src, post-failure src, and post-failure dst all expose (dev,ino) anchors
+// proving src is still the original entry and distinct from dst; otherwise it fails
+// closed by returning the opaque err (whose Unwrap() is nil for FX_FAILURE) so callers
+// cannot treat a possibly-applied rename as deterministically not applied.
+func (c *Client) classifyNoClobberRenameErr(
+	ctx context.Context,
+	src, dst pathalg.RemotePath,
+	srcBefore ports.RemoteFileAnchor,
+	err error,
+) error {
+	if !isSFTPStatusCode(err, fxFailure) {
+		return err
+	}
+	dstStat, lErr := c.Lstat(ctx, dst)
+	if lErr != nil {
+		return err
+	}
+	srcStat, sErr := c.Lstat(ctx, src)
+	if sErr != nil {
+		return err
+	}
+	if isDistinctNoClobberConflict(srcBefore, srcStat.Anchor(), dstStat.Anchor()) {
+		return ports.ErrAlreadyExists
+	}
+	return err
+}
+
+func isDistinctNoClobberConflict(srcBefore, srcAfter, dstAfter ports.RemoteFileAnchor) bool {
+	if !srcBefore.HasDevIno() || !srcAfter.HasDevIno() || !dstAfter.HasDevIno() {
+		return false
+	}
+	return srcAfter.Matches(srcBefore) && !dstAfter.Matches(srcBefore) && !srcAfter.Matches(dstAfter)
+}
+
 // tryHardlinkNoClobber 在 FUSE/VFAT/NFS 拒绝 link(2) 且目标不存在时返回 handled=false，平滑回退 SFTP v3 RENAME。
-func (c *Client) tryHardlinkNoClobber(ctx context.Context, src, dst pathalg.RemotePath) (bool, error) {
+func (c *Client) tryHardlinkNoClobber(ctx context.Context, src, dst pathalg.RemotePath, srcBefore ports.RemoteFileAnchor) (bool, error) {
 	_, srcWire, err := c.resolveWirePath(ctx, src)
 	if err != nil {
 		return true, err
@@ -230,12 +271,29 @@ func (c *Client) tryHardlinkNoClobber(ctx context.Context, src, dst pathalg.Remo
 	body := appendWireString(appendWireString(appendWireString(nil, extHardlink), srcWire), dstWire)
 	err = c.expectStatusOK(ctx, fxpExtended, body)
 	if err == nil {
-		return true, c.removeQuiet(ctx, src)
+		// extHardlink 成功即表明 dst 已原子落盘提交；清理源暂存路径仅为 best-effort，
+		// 绝不可将 removeQuiet 失败作为提交失败返回（否则会被误判为 DurabilityNotApplied）。
+		_ = c.removeQuiet(ctx, src)
+		return true, nil
 	}
-	if _, lErr := c.Lstat(ctx, dst); lErr == nil {
-		return true, ports.ErrAlreadyExists
-	} else if errors.Is(lErr, ports.ErrNotFound) && (isSFTPStatusCode(err, fxOpUnsupported) || isSFTPStatusCode(err, fxFailure)) {
-		return false, nil
+	if isSFTPStatusCode(err, fxFailure) {
+		if dstStat, lErr := c.Lstat(ctx, dst); lErr == nil {
+			// Guard against post-apply failure: only map FX_FAILURE to ErrAlreadyExists when
+			// pre-op src, post-op src, and post-op dst all expose (dev,ino) anchors proving
+			// src is still the original file and distinct from dst; otherwise fail closed with
+			// the opaque FX_FAILURE so callers cannot treat an applied hardlink as NotApplied.
+			if srcStat, sErr := c.Lstat(ctx, src); sErr == nil &&
+				isDistinctNoClobberConflict(srcBefore, srcStat.Anchor(), dstStat.Anchor()) {
+				return true, ports.ErrAlreadyExists
+			}
+			return true, err
+		} else if errors.Is(lErr, ports.ErrNotFound) {
+			return false, nil
+		}
+	} else if isSFTPStatusCode(err, fxOpUnsupported) {
+		if _, lErr := c.Lstat(ctx, dst); errors.Is(lErr, ports.ErrNotFound) {
+			return false, nil
+		}
 	}
 	return true, err
 }
@@ -253,16 +311,38 @@ func (c *Client) atomicRenameOverwrite(ctx context.Context, src, dst pathalg.Rem
 		body := appendWireString(appendWireString(appendWireString(nil, extPosixRename), srcWire), dstWire)
 		return c.expectStatusOK(ctx, fxpExtended, body)
 	}
+	// Legacy SFTP v3 without posix-rename@openssh.com has no atomic overwrite rename;
+	// fallback Remove(dst)+fxpRename is non-atomic on crash/disconnect, so any post-Remove
+	// failure is masked via opaquePostRemoveRenameErr to force DurabilityOutcomeUnknown.
 	body := appendWireString(appendWireString(nil, srcWire), dstWire)
 	if err := c.expectStatusOK(ctx, fxpRename, body); err != nil {
 		if isSFTPStatusCode(err, fxFailure) {
 			if rErr := c.Remove(ctx, dst); rErr == nil {
-				return c.expectStatusOK(ctx, fxpRename, body)
+				if retryErr := c.expectStatusOK(ctx, fxpRename, body); retryErr != nil {
+					return opaquePostRemoveRenameErr(retryErr)
+				}
+				return nil
 			}
 		}
 		return err
 	}
 	return nil
+}
+
+// opaquePostRemoveRenameErr 在旧目标已被 Remove 删除后发生的二次 RENAME 失败场景下，
+// 屏蔽可被上层误分类为干净 NotApplied 的确定性哨兵，强制以无哨兵 FX_FAILURE 上报。
+func opaquePostRemoveRenameErr(err error) error {
+	if errors.Is(err, ports.ErrPermissionDenied) ||
+		errors.Is(err, ports.ErrNotFound) ||
+		errors.Is(err, ports.ErrInvalidArgument) ||
+		errors.Is(err, ports.ErrAlreadyExists) ||
+		errors.Is(err, ports.ErrRemoteIsDir) ||
+		errors.Is(err, ports.ErrNotRegularFile) ||
+		errors.Is(err, ports.ErrSymlinkRejected) ||
+		errors.Is(err, ports.ErrRemoteAnchorMismatch) {
+		return &sftpStatusError{code: fxFailure, msg: err.Error()}
+	}
+	return err
 }
 
 func (c *Client) WriteChunk(ctx context.Context, p pathalg.RemotePath, offset int64, r io.Reader, length int64) error {
@@ -287,12 +367,27 @@ func (c *Client) WriteChunk(ctx context.Context, p pathalg.RemotePath, offset in
 	if err != nil {
 		return err
 	}
-	defer c.closeHandle(ctx, handle)
+	closed := false
+	defer func() {
+		if !closed {
+			c.closeHandle(ctx, handle)
+		}
+	}()
 
 	if err := c.verifyTempHandleRegular(ctx, handle); err != nil {
 		return err
 	}
-	return c.streamWriteChunk(ctx, handle, uint64(offset), r, length)
+	if err := c.streamWriteChunk(ctx, handle, uint64(offset), r, length); err != nil {
+		return err
+	}
+	if err := c.tryFsyncHandle(ctx, handle); err != nil {
+		return err
+	}
+	closeErr := c.expectStatusOK(ctx, fxpClose, appendWireBytes(nil, handle))
+	if closeErr == nil || ctx.Err() == nil {
+		closed = true
+	}
+	return closeErr
 }
 
 func (c *Client) verifyWriteChunkTarget(ctx context.Context, p pathalg.RemotePath) error {
@@ -343,12 +438,19 @@ func (c *Client) fsetstatPerm(ctx context.Context, handle []byte, perm fs.FileMo
 	return c.expectStatusOK(ctx, fxpFsetstat, body)
 }
 
-func (c *Client) tryFsyncHandle(ctx context.Context, handle []byte) {
+// tryFsyncHandle invokes fsync@openssh.com when advertised by the server.
+// FX_OP_UNSUPPORTED (e.g. remote mount lacking fsync) is tolerated as best-effort,
+// while I/O, permission, or transport errors are surfaced fail-closed.
+func (c *Client) tryFsyncHandle(ctx context.Context, handle []byte) error {
 	if !c.hasFsync {
-		return
+		return nil
 	}
 	body := appendWireBytes(appendWireString(nil, extFsync), handle)
-	_ = c.expectStatusOK(ctx, fxpExtended, body)
+	if err := c.expectStatusOK(ctx, fxpExtended, body); err != nil &&
+		!isSFTPStatusCode(err, fxOpUnsupported) && !errors.Is(err, ports.ErrUnsupported) {
+		return err
+	}
+	return nil
 }
 
 func (c *Client) removeQuiet(parentCtx context.Context, p pathalg.RemotePath) error {

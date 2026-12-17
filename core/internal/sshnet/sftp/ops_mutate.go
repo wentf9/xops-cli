@@ -58,14 +58,11 @@ func (c *Client) checkRenameArgs(ctx context.Context, oldPath, newPath pathalg.R
 
 func (c *Client) renameNoClobber(ctx context.Context, oldPath, newPath pathalg.RemotePath, oldWire, newWire string, srcStat ports.RemoteFileStat) error {
 	if srcStat.IsRegular() {
-		return c.commitNoClobber(ctx, oldPath, newPath)
+		return c.commitNoClobber(ctx, oldPath, newPath, srcStat.Anchor())
 	}
 	body := appendWireString(appendWireString(nil, oldWire), newWire)
 	if rErr := c.expectStatusOK(ctx, fxpRename, body); rErr != nil {
-		if _, lErr := c.Lstat(ctx, newPath); lErr == nil {
-			return ports.ErrAlreadyExists
-		}
-		return rErr
+		return c.classifyNoClobberRenameErr(ctx, oldPath, newPath, srcStat.Anchor(), rErr)
 	}
 	return nil
 }
