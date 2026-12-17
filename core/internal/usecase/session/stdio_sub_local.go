@@ -181,8 +181,8 @@ func (s *Service) runAuthorizedLocalCommand(authCtx context.Context, req LocalCo
 	if err != nil {
 		return algebraic.Zero[ports.ProcessResult](), err
 	}
-	if s.cfg.Gate.MatchesBlockedCommands(finalCheckTexts) {
-		return algebraic.Zero[ports.ProcessResult](), domi18n.WrapS(gate.ErrAuthorizationDenied, ErrInvalidRequest, domi18n.KeyUCSessLocalCmdBlocked)
+	if bErr := checkLocalBlockedCommands(authCtx, s.cfg.Gate, finalCheckTexts); bErr != nil {
+		return algebraic.Zero[ports.ProcessResult](), bErr
 	}
 	maxOut := req.MaxOutputBytes
 	if maxOut.IsNone() {

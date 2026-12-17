@@ -102,11 +102,17 @@ func (g *Gate) runBaselineSubAudit(
 		auditCommand: spec.AuditCommand,
 		commandTexts: spec.CommandTexts,
 	}
-	if len(spec.CommandTexts) > 0 && g.MatchesBlockedCommands(spec.CommandTexts) {
+	if err := g.haltedErr(); err != nil {
+		return err
+	}
+	if len(spec.CommandTexts) > 0 && g.policy.MatchesBlockedCommands(spec.CommandTexts) {
 		return g.recordDeniedAudit(ctx, baseline.TraceID(), rawReq, &policyRejection{
 			err: ErrAuthorizationDenied, decision: security.DecisionKindDeny, risk: baseline.Risk(),
 			binding: spec.Binding, errorCode: blockedCommandDenyCode, reason: blockedCommandDenyReason,
 		})
+	}
+	if err := g.haltedErr(); err != nil {
+		return err
 	}
 	subOpID, err := trace.NewOpIDFrom(g.entropy)
 	if err != nil {
@@ -199,18 +205,40 @@ func (g *Gate) executeSubAuditScope(parentCtx, subCtx context.Context, permit is
 	return g.finalizeAudit(parentCtx, permit, runErr)
 }
 
+type operationRetainer interface {
+	RetainOperation(opID security.OperationID)
+}
+
 func (g *Gate) stageAndAuthorize(
 	ctx context.Context,
 	traceID security.TraceID,
 	req rawGateRequest,
 	approved approvalOutcome,
 ) (issuedPermit, error) {
-	startedAt := g.clock.Now().UTC().Round(0)
+	startedMono := g.clock.Now()
+	startedAt := startedMono.UTC().Round(0)
 	if !isValidRFC3339Time(startedAt) {
 		return issuedPermit{}, domi18n.EF(ErrInvalidConfig, domi18n.KeyGateInvalidClockTime)
 	}
+	if !approved.isApprovalActive(g.clock, startedAt) {
+		return issuedPermit{}, g.recordExpiredApprovalDenied(ctx, traceID, req, approved)
+	}
 	if err := g.sink.StageOperation(ctx, approved.opID); err != nil {
 		return issuedPermit{}, domi18n.WrapSentinel(ErrAuditStageFailed, err)
+	}
+	authMono := g.clock.Now()
+	authAt := authMono.UTC().Round(0)
+	if !isValidRFC3339Time(authAt) {
+		_ = g.sink.UnstageOperation(context.WithoutCancel(ctx), approved.opID)
+		return issuedPermit{}, domi18n.EF(ErrInvalidConfig, domi18n.KeyGateInvalidClockTime)
+	}
+	if !approved.isApprovalActive(g.clock, authAt) {
+		unstageErr := g.sink.UnstageOperation(context.WithoutCancel(ctx), approved.opID)
+		denErr := g.recordExpiredApprovalDenied(ctx, traceID, req, approved)
+		if unstageErr != nil {
+			return issuedPermit{}, errors.Join(denErr, domi18n.WrapSentinel(ErrAuditUnstageFailed, unstageErr))
+		}
+		return issuedPermit{}, denErr
 	}
 	decision := approvalDecisionKind(approved.approvedViaChg)
 	auditSum, auditCmd := g.formatAuditTexts(approved.binding, req)
@@ -223,7 +251,7 @@ func (g *Gate) stageAndAuthorize(
 		Risk:        approved.risk,
 		Decision:    decision,
 		Binding:     approved.binding,
-		Timestamp:   startedAt,
+		Timestamp:   authAt,
 		Reason:      approved.reason,
 		Summary:     auditSum,
 		Command:     auditCmd,
@@ -241,7 +269,19 @@ func (g *Gate) stageAndAuthorize(
 		return issuedPermit{}, preErr
 	}
 	g.authorizedCount.Add(1)
-	return g.registerIssuedPermit(ctx, traceID, req, approved, decision, startedAt, auditSum, auditCmd)
+	return g.registerIssuedPermit(ctx, traceID, req, approved, decision, authAt, authMono, auditSum, auditCmd)
+}
+
+func (g *Gate) recordExpiredApprovalDenied(
+	ctx context.Context,
+	traceID security.TraceID,
+	req rawGateRequest,
+	approved approvalOutcome,
+) error {
+	return g.recordDeniedAudit(ctx, traceID, req, needApprovalRejectionWithReason(
+		ErrApprovalExpired, approved.opID, approved.binding, approved.risk,
+		"approval_expired", "approval expired",
+	))
 }
 
 func (g *Gate) formatAuditTexts(binding security.OperationBinding, req rawGateRequest) (string, string) {
@@ -256,23 +296,25 @@ func (g *Gate) registerIssuedPermit(
 	approved approvalOutcome,
 	decision security.DecisionKind,
 	startedAt time.Time,
+	startedMono time.Time,
 	auditSum, auditCmd string,
 ) (issuedPermit, error) {
 	revoked := &atomic.Bool{}
 	permit := issuedPermit{
-		traceID:   traceID,
-		opID:      approved.opID,
-		binding:   approved.binding,
-		profile:   g.profile,
-		risk:      approved.risk,
-		decision:  decision,
-		startedAt: startedAt,
-		summary:   auditSum,
-		command:   auditCmd,
-		revoked:   revoked,
-		recorder:  &outcomeRecorder{},
-		opStream:  req.opStream,
-		valid:     true,
+		traceID:     traceID,
+		opID:        approved.opID,
+		binding:     approved.binding,
+		profile:     g.profile,
+		risk:        approved.risk,
+		decision:    decision,
+		startedAt:   startedAt,
+		startedMono: startedMono,
+		summary:     auditSum,
+		command:     auditCmd,
+		revoked:     revoked,
+		recorder:    &outcomeRecorder{},
+		opStream:    req.opStream,
+		valid:       true,
 	}
 
 	g.mu.Lock()
@@ -306,6 +348,9 @@ func (g *Gate) finalizeAudit(ctx context.Context, permit issuedPermit, runErr er
 	auditCtx := context.WithoutCancel(ctx)
 	finalEntry, buildErr := g.buildFinalizedAuditEntry(permit, runErr)
 	if buildErr != nil {
+		if r, ok := g.sink.(operationRetainer); ok {
+			r.RetainOperation(permit.opID)
+		}
 		return g.handlePostWriteFailure(permit.opID, runErr, buildErr)
 	}
 	if writeErr := g.sink.Record(auditCtx, finalEntry); writeErr != nil {
@@ -328,11 +373,15 @@ func (g *Gate) buildFinalizedAuditEntry(permit issuedPermit, runErr error) (port
 	if !isValidRFC3339Time(now) {
 		return algebraic.Zero[ports.AuditEntry](), domi18n.EF(ErrInvalidConfig, domi18n.KeyGateInvalidClockTime)
 	}
-	elapsed := g.clock.Since(permit.startedAt)
+	elapsedBase := permit.startedMono
+	if elapsedBase.IsZero() {
+		elapsedBase = permit.startedAt
+	}
+	elapsed := g.clock.Since(elapsedBase)
 	if elapsed < 0 {
 		elapsed = 0
 	}
-	effOutcome := selectEffectiveOutcome(permit.recorder.load(), extractErrorOutcome(runErr))
+	effOutcome := selectEffectiveOutcome(permit.recorder.sealAndLoad(), extractErrorOutcome(runErr))
 	auditOutcome, errCode, reason := classifyFinalAuditOutcome(effOutcome, runErr)
 	return ports.NewAuditEntry(ports.AuditEntrySpec{
 		ProcessID:   g.procID,
@@ -367,7 +416,9 @@ func (g *Gate) handlePostWriteFailure(opID security.OperationID, runErr, writeEr
 }
 
 func (g *Gate) recordDeniedAudit(ctx context.Context, traceID security.TraceID, req rawGateRequest, rej *policyRejection) error {
-	g.deniedCount.Add(1)
+	if err := g.haltedErr(); err != nil {
+		return err
+	}
 	opID := rej.opID
 	if !opID.IsValid() {
 		genID, err := security.NewOperationIDFrom(g.entropy)
@@ -399,7 +450,17 @@ func (g *Gate) recordDeniedAudit(ctx context.Context, traceID security.TraceID, 
 	if err != nil {
 		return errors.Join(rej.err, domi18n.WrapSentinel(ErrAuditPreWriteFailed, err))
 	}
-	if writeErr := g.sink.Record(context.WithoutCancel(ctx), entry); writeErr != nil {
+	g.deniedWriteMu.RLock()
+	if err := g.haltedErr(); err != nil {
+		g.deniedWriteMu.RUnlock()
+		return err
+	}
+	writeErr := g.sink.Record(context.WithoutCancel(ctx), entry)
+	if writeErr == nil {
+		g.deniedCount.Add(1)
+	}
+	g.deniedWriteMu.RUnlock()
+	if writeErr != nil {
 		if errors.Is(writeErr, ports.ErrAuditPostWrite) && g.profile.HaltsOnAuditPostWriteError() {
 			g.triggerHalt(algebraic.Some(opID), "audit_denied_post_write_failed", writeErr)
 		}
@@ -438,6 +499,7 @@ func extractErrorOutcome(err error) execution.ExecutionOutcome {
 type outcomeRecorder struct {
 	mu      sync.Mutex
 	outcome execution.ExecutionOutcome
+	sealed  bool
 }
 
 func (r *outcomeRecorder) record(out execution.ExecutionOutcome) error {
@@ -446,18 +508,27 @@ func (r *outcomeRecorder) record(out execution.ExecutionOutcome) error {
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.outcome != nil && r.outcome.Kind() == execution.OutcomeKindUnknown {
+	if r.sealed {
 		return nil
+	}
+	if r.outcome != nil {
+		if r.outcome.Kind() == execution.OutcomeKindUnknown {
+			return nil
+		}
+		if outcomeSeverityRank(out) < outcomeSeverityRank(r.outcome) {
+			return nil
+		}
 	}
 	r.outcome = out
 	return nil
 }
 
-func (r *outcomeRecorder) load() execution.ExecutionOutcome {
+func (r *outcomeRecorder) sealAndLoad() execution.ExecutionOutcome {
 	if r == nil {
 		return nil
 	}
 	r.mu.Lock()
+	r.sealed = true
 	out := r.outcome
 	r.mu.Unlock()
 	return out

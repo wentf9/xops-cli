@@ -172,20 +172,21 @@ func (r GateRequest[C]) CommandTexts() []string {
 }
 
 type issuedPermit struct {
-	traceID   security.TraceID
-	opID      security.OperationID
-	binding   security.OperationBinding
-	profile   PolicyProfileKind
-	risk      security.RiskLevel
-	decision  security.DecisionKind
-	startedAt time.Time
-	summary   string
-	command   string
-	handleSeq uint64
-	revoked   *atomic.Bool
-	recorder  *outcomeRecorder
-	opStream  *events.OperationStream
-	valid     bool
+	traceID     security.TraceID
+	opID        security.OperationID
+	binding     security.OperationBinding
+	profile     PolicyProfileKind
+	risk        security.RiskLevel
+	decision    security.DecisionKind
+	startedAt   time.Time
+	startedMono time.Time
+	summary     string
+	command     string
+	handleSeq   uint64
+	revoked     *atomic.Bool
+	recorder    *outcomeRecorder
+	opStream    *events.OperationStream
+	valid       bool
 }
 
 func (p issuedPermit) revoke() {

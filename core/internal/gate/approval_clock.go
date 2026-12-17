@@ -20,12 +20,13 @@ func (g *Gate) runInteractiveApproval(
 	st fsm.ApprovalState,
 	env security.ApprovalEnvelope,
 	dig security.Digest,
+	win approvalWindow,
 	approver ports.ApprovalPort,
 ) (approvalOutcome, *policyRejection) {
 	now := g.clock.Now().UTC().Round(0)
 	exp, okE := env.ExpiresAt()
-	if !okE || !env.IsActiveAt(now) {
-		g.recordSingleUseEnvelope(dig, env, true)
+	if !okE || !win.isActive(g.clock, env, now) {
+		_ = g.recordSingleUseEnvelope(dig, env, win, true)
 		return approvalOutcome{}, needApprovalRejectionWithReason(
 			ErrApprovalExpired, opID, st.ActiveBinding(), st.EffectiveRisk(),
 			"approval_expired", "approval expired",
@@ -41,23 +42,31 @@ func (g *Gate) runInteractiveApproval(
 		Reason:            st.Reason(),
 	})
 	if err != nil {
-		g.recordSingleUseEnvelope(dig, env, true)
+		_ = g.recordSingleUseEnvelope(dig, env, win, true)
 		return approvalOutcome{}, denyRejection(
 			domi18n.WrapSentinel(ErrApprovalInvalidated, err), opID, st.ActiveBinding(), st.EffectiveRisk(), "approval_prompt_invalid",
 		)
 	}
-	resp, pErr, expiredByTimer, promptCause := g.promptApprovalWithTTL(ctx, approver, promptReq, exp.Sub(now))
+	remaining := min(win.remaining(g.clock), exp.Sub(now))
+	resp, pErr, expiredByTimer, promptCause := g.promptApprovalWithTTL(ctx, approver, promptReq, remaining)
 	nowAfter := g.clock.Now().UTC().Round(0)
 	haltedErr := g.haltedErr()
-	approvedValid := haltedErr == nil && pErr == nil && resp.IsValid() && resp.Approved() && env.IsActiveAt(nowAfter) && dig.Equal(resp.EnvelopeDigest())
-	replayed := g.recordSingleUseEnvelope(dig, env, !approvedValid)
+	activeAfter := !expiredByTimer && win.isActive(g.clock, env, nowAfter)
+	approvedValid := haltedErr == nil && pErr == nil && resp.IsValid() && resp.Approved() && activeAfter && dig.Equal(resp.EnvelopeDigest())
+	replayStatus := g.recordSingleUseEnvelope(dig, env, win, !approvedValid)
 	if haltedErr != nil {
 		return approvalOutcome{}, denyRejection(haltedErr, opID, st.ActiveBinding(), st.EffectiveRisk(), "gate_halted")
 	}
-	if replayed {
+	if replayStatus == replayStatusReplayed {
 		return approvalOutcome{}, denyRejection(ErrApprovalReplayed, opID, st.ActiveBinding(), st.EffectiveRisk(), "approval_replayed")
 	}
-	return g.resolveApprovalPromptOutcome(ctx, traceID, opID, req, st, env, dig, resp, pErr, expiredByTimer, promptCause, nowAfter)
+	if replayStatus == replayStatusCapacityFull {
+		return approvalOutcome{}, needApprovalRejectionWithReason(
+			ErrPendingLimitExceeded, opID, st.ActiveBinding(), st.EffectiveRisk(),
+			"approval_replay_table_full", "approval replay history capacity exceeded",
+		)
+	}
+	return g.resolveApprovalPromptOutcome(ctx, traceID, opID, req, st, env, dig, win, resp, pErr, expiredByTimer, activeAfter, promptCause)
 }
 
 func (g *Gate) promptApprovalWithTTL(
@@ -111,22 +120,23 @@ func (g *Gate) resolveApprovalPromptOutcome(
 	st fsm.ApprovalState,
 	env security.ApprovalEnvelope,
 	dig security.Digest,
+	win approvalWindow,
 	resp ports.ApprovalDecisionResponse,
 	pErr error,
 	expiredByTimer bool,
+	activeAfter bool,
 	promptCause error,
-	nowAfter time.Time,
 ) (approvalOutcome, *policyRejection) {
 	if errors.Is(promptCause, ErrGateHalted) {
 		return approvalOutcome{}, denyRejection(firstHaltedErr(pErr, promptCause), opID, st.ActiveBinding(), st.EffectiveRisk(), "gate_halted")
 	}
-	if pErr == nil && resp.Approved() && env.IsActiveAt(nowAfter) {
-		return g.finalizeApprovedResponse(ctx, traceID, opID, req, st, env, dig, resp)
+	if pErr == nil && resp.Approved() && activeAfter {
+		return g.finalizeApprovedResponse(ctx, traceID, opID, req, st, env, dig, win, resp)
 	}
 	if pErr != nil {
-		return approvalOutcome{}, classifyApprovalPromptError(opID, st, env, pErr, expiredByTimer, promptCause, nowAfter)
+		return approvalOutcome{}, classifyApprovalPromptError(opID, st, pErr, expiredByTimer, activeAfter, promptCause)
 	}
-	return g.classifyNonApprovedResponse(ctx, traceID, opID, req, st, env, resp, expiredByTimer, nowAfter)
+	return g.classifyNonApprovedResponse(ctx, traceID, opID, req, st, env, win, resp, expiredByTimer, activeAfter)
 }
 
 func (g *Gate) finalizeApprovedResponse(
@@ -137,6 +147,7 @@ func (g *Gate) finalizeApprovedResponse(
 	st fsm.ApprovalState,
 	env security.ApprovalEnvelope,
 	dig security.Digest,
+	win approvalWindow,
 	resp ports.ApprovalDecisionResponse,
 ) (approvalOutcome, *policyRejection) {
 	verifyBinding := st.ActiveBinding()
@@ -147,23 +158,22 @@ func (g *Gate) finalizeApprovedResponse(
 			return approvalOutcome{}, rej
 		}
 	}
-	return g.verifyTokenWithFSM(ctx, traceID, opID, req, st, env, verifyBinding, resp, formatApprovalReason(resp))
+	return g.verifyTokenWithFSM(ctx, traceID, opID, req, st, env, win, verifyBinding, resp, formatApprovalReason(resp))
 }
 
 func classifyApprovalPromptError(
 	opID security.OperationID,
 	st fsm.ApprovalState,
-	env security.ApprovalEnvelope,
 	pErr error,
 	expiredByTimer bool,
+	activeAfter bool,
 	promptCause error,
-	nowAfter time.Time,
 ) *policyRejection {
 	binding, risk := st.ActiveBinding(), st.EffectiveRisk()
 	switch {
 	case errors.Is(pErr, ErrGateHalted) || errors.Is(promptCause, ErrGateHalted):
 		return denyRejection(firstHaltedErr(pErr, promptCause), opID, binding, risk, "gate_halted")
-	case expiredByTimer || !env.IsActiveAt(nowAfter) || errors.Is(pErr, context.DeadlineExceeded):
+	case expiredByTimer || !activeAfter || errors.Is(pErr, context.DeadlineExceeded):
 		return needApprovalRejectionWithReason(ErrApprovalExpired, opID, binding, risk, "approval_expired", "approval expired")
 	case errors.Is(pErr, ErrPendingLimitExceeded):
 		return needApprovalRejectionWithReason(pErr, opID, binding, risk, "approval_queue_full", pErr.Error())
@@ -195,18 +205,19 @@ func (g *Gate) classifyNonApprovedResponse(
 	req rawGateRequest,
 	st fsm.ApprovalState,
 	env security.ApprovalEnvelope,
+	win approvalWindow,
 	resp ports.ApprovalDecisionResponse,
 	expiredByTimer bool,
-	nowAfter time.Time,
+	activeAfter bool,
 ) (approvalOutcome, *policyRejection) {
 	binding, risk := st.ActiveBinding(), st.EffectiveRisk()
 	if !resp.IsValid() {
 		return approvalOutcome{}, needApprovalRejectionWithReason(ErrApprovalMismatch, opID, binding, risk, "approval_mismatch", "invalid approval response")
 	}
-	if expiredByTimer || !env.IsActiveAt(nowAfter) {
+	if expiredByTimer || !activeAfter {
 		return approvalOutcome{}, needApprovalRejectionWithReason(ErrApprovalExpired, opID, binding, risk, "approval_expired", "approval expired")
 	}
-	return g.verifyTokenWithFSM(ctx, traceID, opID, req, st, env, binding, resp, "")
+	return g.verifyTokenWithFSM(ctx, traceID, opID, req, st, env, win, binding, resp, "")
 }
 
 func formatApprovalReason(resp ports.ApprovalDecisionResponse) string {

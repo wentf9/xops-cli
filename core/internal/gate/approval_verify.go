@@ -53,12 +53,20 @@ func (g *Gate) verifyTokenWithFSM(
 	req rawGateRequest,
 	st fsm.ApprovalState,
 	env security.ApprovalEnvelope,
+	win approvalWindow,
 	verifyBinding security.OperationBinding,
 	resp ports.ApprovalDecisionResponse,
 	successReason string,
 ) (approvalOutcome, *policyRejection) {
 	now := g.clock.Now().UTC().Round(0)
-	verifyIn, err := fsm.ApprovalInputVerifyToken(resp.EnvelopeDigest(), verifyBinding, now, resp.Approved())
+	active := win.isActive(g.clock, env, now)
+	verifyNow := now
+	if !active && env.IsActiveAt(now) {
+		if exp, ok := env.ExpiresAt(); ok {
+			verifyNow = exp
+		}
+	}
+	verifyIn, err := fsm.ApprovalInputVerifyToken(resp.EnvelopeDigest(), verifyBinding, verifyNow, resp.Approved())
 	if err != nil {
 		return approvalOutcome{}, denyRejection(domi18n.WrapSentinel(ErrApprovalMismatch, err), opID, verifyBinding, st.EffectiveRisk(), "approval_verify_input_invalid")
 	}
@@ -74,6 +82,7 @@ func (g *Gate) verifyTokenWithFSM(
 		return approvalOutcome{
 			opID: opID, binding: finalState.ActiveBinding(), risk: finalState.EffectiveRisk(),
 			approvedViaChg: true, reason: successReason,
+			approvalEnv: env, approvalWin: win, hasApprovalWin: true,
 		}, nil
 	case fsm.ApprovalPhaseDenied:
 		if resp.Canceled() {
@@ -82,7 +91,7 @@ func (g *Gate) verifyTokenWithFSM(
 		}
 		return approvalOutcome{}, needApprovalRejectionWithReason(ErrApprovalRejected, opID, verifyBinding, st.EffectiveRisk(), "approval_rejected", "approval rejected by operator")
 	case fsm.ApprovalPhaseTokenInvalidated:
-		if !env.IsActiveAt(now) {
+		if !active {
 			return approvalOutcome{}, needApprovalRejectionWithReason(ErrApprovalExpired, opID, verifyBinding, st.EffectiveRisk(), "approval_expired", "approval expired")
 		}
 		err := reasonErrorForSentinel(ErrApprovalMismatch, finalState.Reason(), domi18n.KeyGateReasonTokenInvalidated)
@@ -119,11 +128,20 @@ func (g *Gate) runCanonicalizeProbe(ctx context.Context, req rawGateRequest) (se
 	return snap, res.Binding, nil
 }
 
-func (g *Gate) recordSingleUseEnvelope(dig security.Digest, env security.ApprovalEnvelope, invalidated bool) bool {
+type replayRecordStatus uint8
+
+const (
+	replayStatusRecorded replayRecordStatus = iota
+	replayStatusReplayed
+	replayStatusCapacityFull
+)
+
+func (g *Gate) recordSingleUseEnvelope(dig security.Digest, env security.ApprovalEnvelope, win approvalWindow, invalidated bool) replayRecordStatus {
 	exp, okE := env.ExpiresAt()
 	nonce, okN := env.Nonce()
 	if !okE || !okN {
-		return false
+		// Fail closed if an envelope lacks expiry or nonce instead of treating it as recorded.
+		return replayStatusReplayed
 	}
 	kind := consumedKindUsed
 	if invalidated {
@@ -133,55 +151,29 @@ func (g *Gate) recordSingleUseEnvelope(dig security.Digest, env security.Approva
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if _, seenDig := g.consumedDig[dig]; seenDig {
-		return true
+		return replayStatusReplayed
 	}
 	if _, seenNonce := g.consumedNonce[nonce]; seenNonce {
-		return true
+		return replayStatusReplayed
 	}
-	g.recordConsumedLocked(dig, nonce, exp, kind, now)
-	return false
+	return g.recordConsumedLocked(dig, nonce, exp, win, kind, now)
 }
 
-func (g *Gate) recordConsumedLocked(dig security.Digest, nonce [16]byte, exp time.Time, kind uint8, now time.Time) {
-	if _, exists := g.consumedDig[dig]; exists {
-		g.consumedDig[dig] = consumedRecord{expiresAt: exp, kind: kind}
-		g.consumedNonce[nonce] = exp
-		return
-	}
+func (g *Gate) recordConsumedLocked(dig security.Digest, nonce [16]byte, exp time.Time, win approvalWindow, kind uint8, now time.Time) replayRecordStatus {
 	if len(g.consumedDig) >= g.policy.maxReplayHistory {
-		if !g.earliestConsumedExp.IsZero() && !now.Before(g.earliestConsumedExp) {
-			g.pruneExpiredConsumedLocked(now)
-		}
-		for len(g.consumedDig) >= g.policy.maxReplayHistory && g.consumedHead < len(g.consumedOrder) {
-			g.evictOldestConsumedLocked()
+		g.pruneExpiredConsumedLocked(now)
+		// Never evict unexpired active nonces; fail closed when replay table is full.
+		if len(g.consumedDig) >= g.policy.maxReplayHistory {
+			return replayStatusCapacityFull
 		}
 	}
 	g.consumedDig[dig] = consumedRecord{expiresAt: exp, kind: kind}
 	g.consumedNonce[nonce] = exp
-	g.consumedOrder = append(g.consumedOrder, consumedEntry{dig: dig, nonce: nonce, expiresAt: exp})
+	g.consumedOrder = append(g.consumedOrder, consumedEntry{dig: dig, nonce: nonce, expiresAt: exp, window: win})
 	if g.earliestConsumedExp.IsZero() || exp.Before(g.earliestConsumedExp) {
 		g.earliestConsumedExp = exp
 	}
-}
-
-func (g *Gate) evictOldestConsumedLocked() {
-	front := g.consumedOrder[g.consumedHead]
-	g.consumedOrder[g.consumedHead] = consumedEntry{}
-	g.consumedHead++
-	delete(g.consumedDig, front.dig)
-	delete(g.consumedNonce, front.nonce)
-	if g.consumedHead >= len(g.consumedOrder) {
-		g.consumedOrder = g.consumedOrder[:0]
-		g.consumedHead = 0
-		g.earliestConsumedExp = time.Time{}
-		return
-	}
-	if g.consumedHead*2 >= len(g.consumedOrder) {
-		rem := copy(g.consumedOrder, g.consumedOrder[g.consumedHead:])
-		clear(g.consumedOrder[rem:])
-		g.consumedOrder = g.consumedOrder[:rem]
-		g.consumedHead = 0
-	}
+	return replayStatusRecorded
 }
 
 func (g *Gate) pruneExpiredConsumedLocked(now time.Time) {
@@ -189,7 +181,7 @@ func (g *Gate) pruneExpiredConsumedLocked(now time.Time) {
 	var minExp time.Time
 	for i := g.consumedHead; i < len(g.consumedOrder); i++ {
 		e := g.consumedOrder[i]
-		if !now.Before(e.expiresAt) {
+		if e.window.isExpired(g.clock, e.expiresAt, now) {
 			delete(g.consumedDig, e.dig)
 			delete(g.consumedNonce, e.nonce)
 			continue

@@ -2,6 +2,7 @@ package gate
 
 import (
 	"context"
+	"errors"
 	"runtime/debug"
 	"sync/atomic"
 
@@ -27,12 +28,16 @@ type Authorized[C security.Capability] struct {
 	revoked  *atomic.Bool
 }
 
-func (a Authorized[C]) IsValid() bool {
+func (a Authorized[C]) hasValidMeta() bool {
 	capKind := security.CapabilityKindOf[C]()
-	return a.valid && a.revoked != nil && !a.revoked.Load() &&
+	return a.valid && a.revoked != nil &&
 		capKind.IsValid() && a.traceID.IsValid() && a.opID.IsValid() &&
 		a.binding.IsValid() && a.binding.Capability() == capKind &&
 		a.profile.IsValid() && a.risk.IsValid()
+}
+
+func (a Authorized[C]) IsValid() bool {
+	return a.hasValidMeta() && !a.revoked.Load()
 }
 
 func (a Authorized[C]) IsZero() bool { return !a.valid || a.revoked == nil }
@@ -46,7 +51,7 @@ func (a Authorized[C]) Validate() error {
 	if a.revoked.Load() {
 		return ErrPermitRevoked
 	}
-	if !a.IsValid() {
+	if !a.hasValidMeta() {
 		return ErrInvalidPermit
 	}
 	return nil
@@ -161,6 +166,9 @@ func (a Authorized[C]) Baseline() AuthorizedBaseline {
 
 func (a Authorized[C]) ReportOutcome(outcome execution.ExecutionOutcome) error {
 	if err := a.Validate(); err != nil {
+		if errors.Is(err, ErrPermitRevoked) && a.hasValidMeta() && outcome != nil && outcome.IsValid() && outcome.Kind() == execution.OutcomeKindUnknown {
+			_ = a.recorder.record(outcome)
+		}
 		return err
 	}
 	return a.recorder.record(outcome)

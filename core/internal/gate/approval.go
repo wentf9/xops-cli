@@ -21,10 +21,48 @@ type consumedRecord struct {
 	kind      uint8
 }
 
+type approvalWindow struct {
+	issuedMono time.Time
+	ttl        time.Duration
+}
+
+func (w approvalWindow) remaining(clk ports.Clock) time.Duration {
+	if w.ttl <= 0 || w.issuedMono.IsZero() {
+		return 0
+	}
+	elapsed := clk.Since(w.issuedMono)
+	if elapsed < 0 || elapsed >= w.ttl {
+		return 0
+	}
+	return w.ttl - elapsed
+}
+
+func (w approvalWindow) isActive(clk ports.Clock, env security.ApprovalEnvelope, wallNow time.Time) bool {
+	if w.ttl <= 0 || w.issuedMono.IsZero() {
+		return false
+	}
+	elapsed := clk.Since(w.issuedMono)
+	if elapsed < 0 || elapsed >= w.ttl {
+		return false
+	}
+	return env.IsActiveAt(wallNow)
+}
+
+func (w approvalWindow) isExpired(clk ports.Clock, wallExp, wallNow time.Time) bool {
+	if wallNow.Before(wallExp) {
+		return false
+	}
+	if w.issuedMono.IsZero() || w.ttl <= 0 {
+		return true
+	}
+	return clk.Since(w.issuedMono) >= w.ttl
+}
+
 type consumedEntry struct {
 	dig       security.Digest
 	nonce     [16]byte
 	expiresAt time.Time
+	window    approvalWindow
 }
 
 type approvalOutcome struct {
@@ -33,6 +71,16 @@ type approvalOutcome struct {
 	risk           security.RiskLevel
 	approvedViaChg bool
 	reason         string
+	approvalEnv    security.ApprovalEnvelope
+	approvalWin    approvalWindow
+	hasApprovalWin bool
+}
+
+func (a approvalOutcome) isApprovalActive(clk ports.Clock, wallNow time.Time) bool {
+	if !a.hasApprovalWin {
+		return true
+	}
+	return a.approvalWin.isActive(clk, a.approvalEnv, wallNow)
 }
 
 type policyRejection struct {
@@ -198,11 +246,11 @@ func (g *Gate) handleChallengePending(
 			"approval_channel_unavailable", "approval channel unavailable",
 		)
 	}
-	env, issuedState, dig, err := g.mintAndIssueChallenge(ctx, traceID, opID, req, st)
+	env, issuedState, dig, win, err := g.mintAndIssueChallenge(ctx, traceID, opID, req, st)
 	if err != nil {
 		return approvalOutcome{}, denyRejection(err, opID, st.ActiveBinding(), st.EffectiveRisk(), "challenge_mint_failed")
 	}
-	return g.runInteractiveApproval(ctx, traceID, opID, req, issuedState, env, dig, approver)
+	return g.runInteractiveApproval(ctx, traceID, opID, req, issuedState, env, dig, win, approver)
 }
 
 func (g *Gate) mintAndIssueChallenge(
@@ -211,21 +259,24 @@ func (g *Gate) mintAndIssueChallenge(
 	opID security.OperationID,
 	req rawGateRequest,
 	st fsm.ApprovalState,
-) (security.ApprovalEnvelope, fsm.ApprovalState, security.Digest, error) {
+) (security.ApprovalEnvelope, fsm.ApprovalState, security.Digest, approvalWindow, error) {
 	zEnv, zSt, zDig := algebraic.Zero[security.ApprovalEnvelope](), algebraic.Zero[fsm.ApprovalState](), algebraic.Zero[security.Digest]()
-	now := g.clock.Now().UTC().Round(0)
+	var zWin approvalWindow
+	issuedRaw := g.clock.Now()
+	now := issuedRaw.UTC().Round(0)
 	if !isValidRFC3339Time(now) {
-		return zEnv, zSt, zDig, domi18n.EF(ErrInvalidConfig, domi18n.KeyGateInvalidClockTime)
+		return zEnv, zSt, zDig, zWin, domi18n.EF(ErrInvalidConfig, domi18n.KeyGateInvalidClockTime)
 	}
 	nonce, err := security.NewApprovalNonceFrom(g.entropy)
 	if err != nil {
-		return zEnv, zSt, zDig, domi18n.WrapSentinel(ErrApprovalRequired, err)
+		return zEnv, zSt, zDig, zWin, domi18n.WrapSentinel(ErrApprovalRequired, err)
 	}
 	effRisk := st.EffectiveRisk()
 	needDec, err := security.NewDecisionNeedApproval(effRisk, sanitizeReason(st.Reason(), "approval required"))
 	if err != nil {
-		return zEnv, zSt, zDig, err
+		return zEnv, zSt, zDig, zWin, err
 	}
+	ttl := g.policy.ApprovalTTL()
 	env, err := security.NewApprovalEnvelope(security.ApprovalEnvelopeSpec{
 		OperationID:  opID,
 		Binding:      st.ActiveBinding(),
@@ -233,29 +284,29 @@ func (g *Gate) mintAndIssueChallenge(
 		Decision:     needDec,
 		ScopeSummary: req.scopeSummary,
 		IssuedAt:     now,
-		TTL:          g.policy.ApprovalTTL(),
+		TTL:          ttl,
 		Nonce:        nonce,
 		PolicyDigest: algebraic.Some(g.policy.Digest()),
 	})
 	if err != nil {
-		return zEnv, zSt, zDig, err
+		return zEnv, zSt, zDig, zWin, err
 	}
 	issueIn, err := fsm.ApprovalInputIssueChallenge(env)
 	if err != nil {
-		return zEnv, zSt, zDig, err
+		return zEnv, zSt, zDig, zWin, err
 	}
 	prev := st.Phase()
 	next, _, evs, err := fsm.TransitionApproval(st, issueIn)
 	if err != nil {
-		return zEnv, zSt, zDig, err
+		return zEnv, zSt, zDig, zWin, err
 	}
 	dig, ok := next.EnvelopeDigest().Get()
 	if !ok {
-		return zEnv, zSt, zDig, ErrApprovalInvalidated
+		return zEnv, zSt, zDig, zWin, ErrApprovalInvalidated
 	}
 	g.emitApprovalEvents(ctx, req.opStream, traceID, opID, prev, next, evs)
 	g.emitChallengeEvent(ctx, req.opStream, traceID, opID, env, next.Phase(), next.Escalated(), next.Reason())
-	return env, next, dig, nil
+	return env, next, dig, approvalWindow{issuedMono: issuedRaw, ttl: ttl.Std()}, nil
 }
 
 func (g *Gate) effectiveApprovalThreshold(binding security.OperationBinding) security.RiskLevel {

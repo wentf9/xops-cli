@@ -41,8 +41,8 @@ func (s *Service) ExecLocalCommandInShell(ctx context.Context, req LocalShellCom
 	var res ports.ProcessResult
 	_, _, gateErr := runAuthorized[security.CapExecute](ctx, s, algebraic.Zero[plan.PlanDigest](), nodeID, "local_shell_command", gateReq, req.OperationStream, false,
 		func(authCtx context.Context, _ security.OperationBinding, _ *sessplan.OperationEmitter) (execution.ExecutionOutcome, error) {
-			if s.cfg.Gate.MatchesBlockedCommands(lcPlan.CheckTexts) {
-				return nil, domi18n.WrapS(gate.ErrAuthorizationDenied, ErrInvalidRequest, domi18n.KeyUCSessLocalCmdBlocked)
+			if bErr := checkLocalBlockedCommands(authCtx, s.cfg.Gate, lcPlan.CheckTexts); bErr != nil {
+				return nil, bErr
 			}
 			procSpec, sErr := sessplan.BuildLocalShellProcessSpec(lcPlan, req.Timeout, req.MaxOutputBytes)
 			if sErr != nil {
@@ -109,8 +109,8 @@ func (s *Service) runAuthorizedInteractiveLocal(
 	var status execution.ExitStatus
 	_, _, gateErr := runAuthorized[security.CapExecute](ctx, s, algebraic.Zero[plan.PlanDigest](), p.NodeID, p.Action, p.GateReq, stream, false,
 		func(authCtx context.Context, _ security.OperationBinding, _ *sessplan.OperationEmitter) (execution.ExecutionOutcome, error) {
-			if s.cfg.Gate.MatchesBlockedCommands(p.CheckTexts) {
-				return nil, domi18n.WrapS(gate.ErrAuthorizationDenied, ErrInvalidRequest, domi18n.KeyUCSessLocalCmdBlocked)
+			if bErr := checkLocalBlockedCommands(authCtx, s.cfg.Gate, p.CheckTexts); bErr != nil {
+				return nil, bErr
 			}
 			st, rErr := s.cfg.Process.RunInteractive(authCtx, p.ProcSpec, ioCfg)
 			if rErr != nil {
@@ -127,4 +127,22 @@ func (s *Service) runAuthorizedInteractiveLocal(
 		return nil, gateErr
 	}
 	return status, nil
+}
+
+// checkLocalBlockedCommands checks the immutable policy directly and inspects Gate.IsHalted()
+// explicitly so a concurrent Gate.Halt() is never misclassified as ErrAuthorizationDenied (SG-22).
+func checkLocalBlockedCommands(authCtx context.Context, g gate.Authorizer, texts []string) error {
+	if g == nil {
+		return gate.ErrNilAuthorizer
+	}
+	if g.IsHalted() {
+		if err := authCtx.Err(); err != nil {
+			return err
+		}
+		return gate.ErrGateHalted
+	}
+	if g.Policy().MatchesBlockedCommands(texts) {
+		return domi18n.WrapS(gate.ErrAuthorizationDenied, ErrInvalidRequest, domi18n.KeyUCSessLocalCmdBlocked)
+	}
+	return nil
 }

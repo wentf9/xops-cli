@@ -172,20 +172,35 @@ func ensureAuditPostWriteError(opID security.OperationID, writeErr error) error 
 	return pw
 }
 
+func outcomeSeverityRank(out execution.ExecutionOutcome) int {
+	if out == nil || !out.IsValid() {
+		return 0
+	}
+	switch v := out.(type) {
+	case *execution.OutcomeUnknown:
+		return 4
+	case *execution.OutcomeCompleted:
+		if !v.Succeeded() {
+			return 3
+		}
+		return 1
+	case *execution.OutcomeNotStarted:
+		return 2
+	default:
+		return 2
+	}
+}
+
 func selectEffectiveOutcome(recorded, fromErr execution.ExecutionOutcome) execution.ExecutionOutcome {
-	if fromErr != nil && fromErr.IsValid() && fromErr.Kind() == execution.OutcomeKindUnknown {
+	recRank := outcomeSeverityRank(recorded)
+	errRank := outcomeSeverityRank(fromErr)
+	if errRank == 0 && recRank == 0 {
+		return nil
+	}
+	if errRank >= recRank {
 		return fromErr
 	}
-	if recorded != nil && recorded.IsValid() && recorded.Kind() == execution.OutcomeKindUnknown {
-		return recorded
-	}
-	if fromErr != nil && fromErr.IsValid() {
-		return fromErr
-	}
-	if recorded != nil && recorded.IsValid() {
-		return recorded
-	}
-	return nil
+	return recorded
 }
 
 func classifyFinalAuditOutcome(out execution.ExecutionOutcome, runErr error) (ports.AuditOutcome, string, string) {
@@ -229,13 +244,16 @@ func classifyCompletedOutcome(v *execution.OutcomeCompleted, runErr error) (port
 	if v.Succeeded() && runErr == nil {
 		return ports.AuditOutcomeSucceeded, "", "operation completed"
 	}
+	if !v.Succeeded() {
+		if runErr != nil && !isContextCancelErr(runErr) {
+			return ports.AuditOutcomeFailed, "operation_failed", sanitizeReason(runErr.Error(), "operation failed")
+		}
+		return ports.AuditOutcomeFailed, "non_zero_exit", "operation completed with non-zero status"
+	}
 	if isContextCancelErr(runErr) {
 		return ports.AuditOutcomeCanceled, "context_canceled", sanitizeReason(runErr.Error(), "context canceled")
 	}
-	if runErr != nil {
-		return ports.AuditOutcomeFailed, "operation_failed", sanitizeReason(runErr.Error(), "operation failed")
-	}
-	return ports.AuditOutcomeFailed, "non_zero_exit", "operation completed with non-zero status"
+	return ports.AuditOutcomeFailed, "operation_failed", sanitizeReason(runErr.Error(), "operation failed")
 }
 
 func classifyNotStartedOutcome(v *execution.OutcomeNotStarted, runErr error) (ports.AuditOutcome, string, string) {

@@ -74,6 +74,7 @@ type Gate struct {
 	procID     ports.ProcessInstanceID
 
 	mu                  sync.Mutex
+	deniedWriteMu       sync.RWMutex
 	initialized         bool
 	halted              bool
 	haltInfo            HaltInfo
@@ -116,7 +117,7 @@ func NewGate(cfg GateConfig) (*Gate, error) {
 	if cfg.SystemBus != nil && cfg.SystemBus.IsClosed() {
 		return nil, domi18n.EF(ErrInvalidConfig, domi18n.KeyCommonComponentClosed, domi18n.Str("component", "SystemBus"))
 	}
-	return &Gate{
+	g := &Gate{
 		profile:       cfg.Profile,
 		policy:        cfg.Policy,
 		sink:          cfg.AuditSink,
@@ -131,7 +132,17 @@ func NewGate(cfg GateConfig) (*Gate, error) {
 		activeHandles: make(map[uint64]*atomic.Bool),
 		consumedDig:   make(map[security.Digest]consumedRecord),
 		consumedNonce: make(map[[16]byte]time.Time),
-	}, nil
+	}
+	if reg, ok := cfg.AuditSink.(dirtyCloseHookRegistrar); ok {
+		reg.RegisterBeforeDirtyClose(func() {
+			g.triggerHalt(algebraic.None[security.OperationID](), "audit_sink_closed_with_active_ops", ports.ErrClosed)
+		})
+	}
+	return g, nil
+}
+
+type dirtyCloseHookRegistrar interface {
+	RegisterBeforeDirtyClose(fn func())
 }
 
 func (g *Gate) IsHalted() bool { return g.isHalted() }
@@ -212,6 +223,7 @@ func (g *Gate) triggerHalt(opID algebraic.Option[security.OperationID], reason s
 	now := g.clock.Now().UTC().Round(0)
 	cleanReason := sanitizeReason(reason, "gate_halted")
 
+	g.deniedWriteMu.Lock()
 	g.mu.Lock()
 	if !g.halted {
 		g.halted = true
@@ -229,6 +241,7 @@ func (g *Gate) triggerHalt(opID algebraic.Option[security.OperationID], reason s
 	}
 	info := g.haltInfo
 	g.mu.Unlock()
+	g.deniedWriteMu.Unlock()
 
 	if g.onHalt != nil {
 		g.haltOnce.Do(func() {
@@ -267,6 +280,9 @@ func (g *Gate) ReconcileCrashedAudits(ctx context.Context) (ports.CrashReconcile
 	report, err := g.reconciler.ReconcileCrashedAudits(ctx, now)
 	if err != nil {
 		g.emitDiagnostic(algebraic.None[security.OperationID](), events.SeverityError, "audit_reconcile_failed", err.Error(), nil)
+		if report.IsValid() {
+			return report, err
+		}
 		return zRep, err
 	}
 	if !report.IsValid() {

@@ -232,11 +232,27 @@ func TestReplayHistoryStrictlyBoundedInSingleTTLAndExpiredChurn(t *testing.T) {
 	bind := mustBinding(t, security.CapabilityExecute, "terminal_exec", "run", "web-01")
 	req := mustNewRequest(t, GateRequestSpec[security.CapExecute]{Binding: bind, Risk: security.RiskModerate})
 
-	t.Run("single_ttl_burst_bounded", func(t *testing.T) {
-		for range 10 {
-			requireNoErr(t, WithAuthorized(context.Background(), g, req, noopRun[security.CapExecute]), "单 TTL 消费")
+	t.Run("single_ttl_burst_bounded_fail_closed_without_evicting_unexpired", func(t *testing.T) {
+		for range 3 {
+			requireNoErr(t, WithAuthorized(context.Background(), g, req, noopRun[security.CapExecute]), "单 TTL 容量内消费")
 			assertReplayTableBounded(t, g, 3)
 		}
+		g.mu.Lock()
+		firstEntry := g.consumedOrder[g.consumedHead]
+		g.mu.Unlock()
+		for range 7 {
+			err := WithAuthorized(context.Background(), g, req, func(context.Context, Authorized[security.CapExecute]) error {
+				t.Fatal("未过期防重放表已满时不得放行")
+				return nil
+			})
+			requireErrIs(t, err, ErrPendingLimitExceeded, "未过期防重放表满须 fail-closed 拒绝")
+			assertReplayTableBounded(t, g, 3)
+		}
+		g.mu.Lock()
+		_, stillHasDig := g.consumedDig[firstEntry.dig]
+		_, stillHasNonce := g.consumedNonce[firstEntry.nonce]
+		g.mu.Unlock()
+		requireTrue(t, stillHasDig && stillHasNonce, "防重放表满载拒绝时绝不得淘汰未过期活性 nonce")
 	})
 	t.Run("cross_ttl_expiry_churn_bounded", func(t *testing.T) {
 		for range 6 {

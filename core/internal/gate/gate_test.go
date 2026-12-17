@@ -400,6 +400,10 @@ func TestReconcileCrashedAuditsFastAndSlowPaths(t *testing.T) {
 	rep3, err := g.ReconcileCrashedAudits(context.Background())
 	requireNoErr(t, err, "Reconcile(idempotent)")
 	requireTrue(t, rep3.DeadLocksClaimed() == 0 && len(rep3.AbortedOperations()) == 0 && rec.auditScanCount == 1, "二次对账必须幂等零扫描")
+
+	g.Halt("test_halt", ports.ErrAuditPostWrite)
+	_, err = g.ReconcileCrashedAudits(context.Background())
+	requireErrIs(t, err, ErrGateHalted, "已熔断后调用 ReconcileCrashedAudits 必须返回 ErrGateHalted")
 }
 
 func TestConcurrentWithAuthorizedAndHaltStress(t *testing.T) {
