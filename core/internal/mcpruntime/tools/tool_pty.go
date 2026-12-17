@@ -135,7 +135,7 @@ func (r *Registry) ptyOpen(
 		_ = r.ptyOps.ClosePTY(context.WithoutCancel(ctx), h)
 		return protocol.CallToolResult{}, r.handleClosedOrHalted(mErr)
 	}
-	tok, regErr := r.registerPTYHandle(h, meta)
+	tok, regErr := r.registerPTYHandle(ctx, h, meta)
 	if regErr != nil {
 		_ = r.ptyOps.ClosePTY(context.WithoutCancel(ctx), h)
 		return protocol.CallToolResult{}, r.handleClosedOrHalted(regErr)
@@ -143,10 +143,10 @@ func (r *Registry) ptyOpen(
 	return wirecodec.EncodePTYOpenResult(h, tok, resolved.NodeID())
 }
 
-func (r *Registry) registerPTYHandle(h plan.ManagedHandle[plan.KindPTY], meta toolutil.PTYMeta) (string, error) {
+func (r *Registry) registerPTYHandle(ctx context.Context, h plan.ManagedHandle[plan.KindPTY], meta toolutil.PTYMeta) (string, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if err := r.closedOrHaltedErrLocked(); err != nil {
+	if err := r.closedOrHaltedErrLocked(ctx); err != nil {
 		return "", err
 	}
 	tok, evKey, evicted := toolutil.StoreHandleMapWithEvict(r.ptyHandles, r.maxHandles, h)
@@ -160,7 +160,7 @@ func (r *Registry) registerPTYHandle(h plan.ManagedHandle[plan.KindPTY], meta to
 
 func (r *Registry) ptyList(ctx context.Context) (protocol.CallToolResult, error) {
 	r.mu.Lock()
-	if err := r.closedOrHaltedErrLocked(); err != nil {
+	if err := r.closedOrHaltedErrLocked(ctx); err != nil {
 		r.mu.Unlock()
 		return protocol.CallToolResult{}, r.handleClosedOrHalted(err)
 	}

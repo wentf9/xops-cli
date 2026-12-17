@@ -11,12 +11,14 @@ import (
 
 	"github.com/wentf9/xops-cli/core/conc"
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
+	"github.com/wentf9/xops-cli/core/domain/execution"
 	"github.com/wentf9/xops-cli/core/domain/fsm"
 	"github.com/wentf9/xops-cli/core/domain/pathalg"
 	"github.com/wentf9/xops-cli/core/domain/plan"
 	"github.com/wentf9/xops-cli/core/domain/security"
 	"github.com/wentf9/xops-cli/core/events"
 	"github.com/wentf9/xops-cli/core/internal/gate"
+	"github.com/wentf9/xops-cli/core/internal/mcpruntime/internal/session"
 	"github.com/wentf9/xops-cli/core/internal/mcpruntime/protocol"
 	"github.com/wentf9/xops-cli/core/internal/mcpruntime/tools/internal/toolutil"
 	"github.com/wentf9/xops-cli/core/internal/mcpruntime/tools/internal/wirecodec"
@@ -93,15 +95,27 @@ type RegistryConfig struct {
 	MaxHandles     int
 }
 
+type execRunner interface {
+	Exec(ctx context.Context, req ucsess.ExecRequest) (execution.ExecutionOutcome, error)
+	ExecWithSpill(ctx context.Context, req ucsess.ExecRequest, spec ucsess.RemoteSpillSpec) (ucsess.ExecSpillResult, error)
+	ExecPrivileged(ctx context.Context, req ucsess.PrivilegeExecRequest) (execution.ExecutionOutcome, error)
+	ExecPrivilegedWithSpill(ctx context.Context, req ucsess.PrivilegeExecRequest, spec ucsess.RemoteSpillSpec) (ucsess.ExecSpillResult, error)
+}
+
+type batchRunner interface {
+	BatchExec(ctx context.Context, req ucauto.BatchExecRequest) (ucauto.BatchExecReport, error)
+}
+
 //xops:opaque
 //xops:failclosed
 type Registry struct {
 	gate          gate.Authorizer
 	inventory     *ucinv.Service
 	session       *ucsess.Service
+	execOps       execRunner
 	ptyOps        wirecodec.PTYBackend
 	transfer      *uctrans.Service
-	automation    *ucauto.Service
+	batchOps      batchRunner
 	observability *ucobs.Service
 	guiOps        wirecodec.GUISessionBackend
 	scopedFS      ports.ScopedRootFS
@@ -124,6 +138,7 @@ type Registry struct {
 	tunnelIdem    *toolutil.HandleIdemTable
 	guiIdem       *toolutil.HandleIdemTable
 	ttlNursery    *conc.Nursery
+	drainingTTLs  []*conc.Nursery
 	closed        bool
 	httpActive    atomic.Bool
 	artifactSeq   atomic.Uint64
@@ -152,13 +167,22 @@ func NewRegistry(cfg RegistryConfig) (*Registry, error) {
 	if cfg.Inventory != nil {
 		inv = cfg.Inventory.ForMCPSandbox()
 	}
+	var execOps execRunner
+	if cfg.Session != nil {
+		execOps = cfg.Session
+	}
+	var batchOps batchRunner
+	if cfg.Automation != nil {
+		batchOps = cfg.Automation
+	}
 	return &Registry{
 		gate:          cfg.Gate,
 		inventory:     inv,
 		session:       cfg.Session,
+		execOps:       execOps,
 		ptyOps:        wirecodec.NewSessionPTYBackend(cfg.Session),
 		transfer:      cfg.Transfer,
-		automation:    cfg.Automation,
+		batchOps:      batchOps,
 		observability: cfg.Observability,
 		guiOps:        wirecodec.NewObsGUISessionBackend(cfg.Observability),
 		scopedFS:      cfg.ScopedFS,
@@ -206,7 +230,15 @@ func (r *Registry) CallToolWithMeta(ctx context.Context, name string, rawArgs js
 	}
 	if r.gate.IsHalted() {
 		r.ClearTrackedHandles()
-		return protocol.CallToolResult{}, protocol.CodeGateHalted, gate.ErrGateHalted
+		if isPureClientCancelCause(context.Cause(ctx)) {
+			cancelErr := session.ClientCancelledErr()
+			errRes, code, encErr := protocol.NewToolErrorResult(cancelErr)
+			if encErr != nil {
+				return protocol.CallToolResult{}, protocol.CodeInternalError, encErr
+			}
+			return errRes, code, cancelErr
+		}
+		return protocol.CallToolResult{}, protocol.CodeGateHalted, gateHaltedOrClientCancelErr(ctx)
 	}
 	var (
 		res protocol.CallToolResult
@@ -230,13 +262,13 @@ func (r *Registry) CallToolWithMeta(ctx context.Context, name string, rawArgs js
 	default:
 		err = fmt.Errorf("%w: unknown MCP tool %s", protocol.ErrToolNotFound, name)
 	}
-	if err == nil && r.gate.IsHalted() {
-		err = gate.ErrGateHalted
+	if r.gate.IsHalted() {
+		r.ClearTrackedHandles()
+		if shouldUpgradeToolErrToGateHalted(err, context.Cause(ctx)) {
+			err = gateHaltedOrClientCancelErr(ctx)
+		}
 	}
 	if err != nil {
-		if r.gate.IsHalted() {
-			r.ClearTrackedHandles()
-		}
 		errRes, code, encErr := protocol.NewToolErrorResult(err)
 		if encErr != nil {
 			return protocol.CallToolResult{}, protocol.CodeInternalError, encErr
@@ -244,4 +276,25 @@ func (r *Registry) CallToolWithMeta(ctx context.Context, name string, rawArgs js
 		return errRes, code, err
 	}
 	return res, 0, nil
+}
+
+func isPureClientCancelCause(ctxCause error) bool {
+	return session.IsPureClientCancelCause(ctxCause)
+}
+
+func gateHaltedOrClientCancelErr(ctx context.Context) error {
+	return session.GateHaltedOrClientCancelErr(ctx)
+}
+
+func shouldUpgradeToolErrToGateHalted(err, ctxCause error) bool {
+	if errors.Is(err, gate.ErrGateHalted) || errors.Is(err, ports.ErrAuditPostWrite) {
+		return false
+	}
+	if errors.Is(ctxCause, gate.ErrGateHalted) {
+		return true
+	}
+	if isPureClientCancelCause(ctxCause) || errors.Is(err, session.ErrClientCancelled) {
+		return false
+	}
+	return true
 }

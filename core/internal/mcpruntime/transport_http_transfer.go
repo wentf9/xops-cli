@@ -33,7 +33,7 @@ func (s *Server) handleTransferHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	sid := strings.TrimSpace(r.Header.Get(headerMCPSessionID))
 	if sid == "" || !s.hasHTTPSession(sid) {
-		writeHTTPJSONError(w, http.StatusUnauthorized, "invalid_session", "transfer stream endpoint requires a valid Mcp-Session-Id", false)
+		s.writeHTTPLookupSessionErr(w, http.StatusUnauthorized, errors.New("transfer stream endpoint requires a valid Mcp-Session-Id"))
 		return
 	}
 	tid, err := parseTransferStreamPath(r.URL.Path)

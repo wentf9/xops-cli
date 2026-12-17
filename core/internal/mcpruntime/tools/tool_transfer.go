@@ -368,16 +368,12 @@ func (r *Registry) transferRecoverAll(ctx context.Context, args transferArgs, ap
 	if err != nil {
 		return protocol.CallToolResult{}, err
 	}
-	gReq, err := toolutil.BuildRecoverAllGateRequest(riskOpt, approver, args.PruneSuperseded)
+	res, err := r.transfer.RecoverAllTransfersAuthorized(ctx, uctrans.RecoverAllAuthorizedRequest{
+		PruneSuperseded: args.PruneSuperseded,
+		Risk:            riskOpt,
+		Approver:        approver,
+	})
 	if err != nil {
-		return protocol.CallToolResult{}, err
-	}
-	var res uctrans.RecoverAllResult
-	if err := gate.WithAuthorized[security.CapTransfer](ctx, r.gate, gReq, func(authCtx context.Context, _ gate.Authorized[security.CapTransfer]) error {
-		var rErr error
-		res, rErr = r.transfer.RecoverAllTransfers(authCtx, uctrans.RecoverAllRequest{PruneSuperseded: args.PruneSuperseded})
-		return rErr
-	}); err != nil {
 		return protocol.CallToolResult{}, err
 	}
 	return toolutil.EncodeRecoverAllResult(res, args.ActiveOnly)

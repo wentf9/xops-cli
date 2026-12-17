@@ -754,3 +754,176 @@ func assertKeepaliveCancelSimultaneousRace(
 		t.Fatalf("取消通知 requestId 失配: got=%+v want=%v err=%v", cp, sentID, err)
 	}
 }
+
+type hookFrameSink struct {
+	inner      session.FrameSink
+	beforeSend func()
+}
+
+func (h *hookFrameSink) CanPushServerRequest() bool { return h.inner.CanPushServerRequest() }
+
+func (h *hookFrameSink) SendFrame(ctx context.Context, canonicalJSON []byte) error {
+	if h.beforeSend != nil {
+		h.beforeSend()
+	}
+	return h.inner.SendFrame(ctx, canonicalJSON)
+}
+
+func (h *hookFrameSink) SendKeepalive(ctx context.Context) error {
+	return h.inner.SendKeepalive(ctx)
+}
+
+func TestElicitationApprover_AbortPendingElicitsRacesSendFrame(t *testing.T) {
+	defer goleak.VerifyNone(t)
+	clk := sim.NewSimClock(sim.DefaultBaseTime())
+	rng := sim.NewSeededRand(20260411)
+
+	assertAbortBeforeSendFrameNoStaleWrite(t, clk, rng)
+	assertCloseHaltedBeforeSendFrameNoStaleWrite(t, clk, rng)
+	assertKeepaliveErrorHaltedDominance(t, clk, rng)
+}
+
+func assertAbortBeforeSendFrameNoStaleWrite(t *testing.T, clk *sim.SimClock, rng *sim.SeededRand) {
+	t.Helper()
+	sess := mustInitializedSession(t, clk, protocol.LatestProtocolVersion, `{"elicitation":{"form":{}}}`, 4)
+	defer sess.Close(nil)
+
+	var out bytes.Buffer
+	ndjsonSink := session.NewNDJSONFrameSink(&out)
+	racedSink := &hookFrameSink{
+		inner: ndjsonSink,
+		beforeSend: func() {
+			// Simulate stdio stdin EOF arriving right between registerPendingElicit and SendFrame.
+			sess.AbortPendingElicits(io.EOF)
+		},
+	}
+	app, err := session.NewElicitationApprover(sess, racedSink, clk, rng.Fork(), 15*time.Second)
+	if err != nil {
+		t.Fatalf("NewElicitationApprover: %v", err)
+	}
+	req := mustPromptReq(t, clk, rng, false, "stdio-eof-race")
+
+	reqCtx, cancelReq := context.WithCancelCause(context.Background())
+	defer cancelReq(nil)
+
+	_, pErr := app.PromptApproval(reqCtx, req)
+	if !errors.Is(pErr, ports.ErrApprovalChannelUnavailable) || !errors.Is(pErr, io.EOF) {
+		t.Fatalf("AbortPendingElicits(io.EOF) 竞态期望 ErrApprovalChannelUnavailable(io.EOF)，实际=%v", pErr)
+	}
+	if out.Len() != 0 {
+		t.Fatalf("stdin EOF 后严禁再写出陈旧 elicitation/create 帧，实际输出=%q", out.String())
+	}
+	if reqCtx.Err() != nil {
+		t.Fatalf("stdio 半关闭不得取消父请求上下文（需允许只读任务排空），实际=%v", reqCtx.Err())
+	}
+	if err := ndjsonSink.SendFrame(reqCtx, []byte(`{"jsonrpc":"2.0","id":202,"result":{"ok":true}}`)); err != nil {
+		t.Fatalf("半关闭后只读响应仍必须可正常写出，实际=%v", err)
+	}
+}
+
+func assertCloseHaltedBeforeSendFrameNoStaleWrite(t *testing.T, clk *sim.SimClock, rng *sim.SeededRand) {
+	t.Helper()
+	sess := mustInitializedSession(t, clk, protocol.LatestProtocolVersion, `{"elicitation":{"form":{}}}`, 4)
+	var out bytes.Buffer
+	racedSink := &hookFrameSink{
+		inner: session.NewNDJSONFrameSink(&out),
+		beforeSend: func() {
+			sess.Close(gate.ErrGateHalted)
+		},
+	}
+	app, err := session.NewElicitationApprover(sess, racedSink, clk, rng.Fork(), 15*time.Second)
+	if err != nil {
+		t.Fatalf("NewElicitationApprover: %v", err)
+	}
+	req := mustPromptReq(t, clk, rng, false, "halt-before-send")
+	_, pErr := app.PromptApproval(context.Background(), req)
+	if !errors.Is(pErr, gate.ErrGateHalted) {
+		t.Fatalf("Close(ErrGateHalted) 竞态 SendFrame 期望 ErrGateHalted，实际=%v", pErr)
+	}
+	if out.Len() != 0 {
+		t.Fatalf("Close(ErrGateHalted) 竞态不得写出陈旧帧，实际=%q", out.String())
+	}
+}
+
+func assertKeepaliveErrorHaltedDominance(t *testing.T, clk *sim.SimClock, rng *sim.SeededRand) {
+	t.Helper()
+	sess := mustInitializedSession(t, clk, protocol.LatestProtocolVersion, `{"elicitation":{"form":{}}}`, 4)
+	defer sess.Close(nil)
+	sink := newRecordedFrameSink(true)
+	app, err := session.NewElicitationApprover(sess, sink, clk, rng.Fork(), 10*time.Second)
+	if err != nil {
+		t.Fatalf("NewElicitationApprover: %v", err)
+	}
+	req := mustPromptReq(t, clk, rng, false, "keepalive-halt-race")
+	var pErr error
+	runErr := conc.RunWait(context.Background(), func(_ context.Context, n *conc.Nursery) error {
+		if gErr := n.Go(func(context.Context) error {
+			_, pErr = app.PromptApproval(context.Background(), req)
+			return nil
+		}); gErr != nil {
+			return gErr
+		}
+		<-sink.frameCh
+		sink.setKeepaliveErr(gate.ErrGateHalted)
+		return advanceWhenTimersReady(clk, 1, 10*time.Second)
+	})
+	if runErr != nil || !errors.Is(pErr, gate.ErrGateHalted) {
+		t.Fatalf("keepalive 返回 ErrGateHalted 期望被主导传播: runErr=%v pErr=%v", runErr, pErr)
+	}
+}
+
+func TestElicitationApprover_NoCancelNotifyOnEOFNonHaltedCloseOrDisconnect(t *testing.T) {
+	defer goleak.VerifyNone(t)
+	clk := sim.NewSimClock(sim.DefaultBaseTime())
+	rng := sim.NewSeededRand(20260416)
+
+	assertNoCancelNotifyOnAbortTrigger(t, clk, rng, "stdio_eof", func(sess *session.Session, _ context.CancelCauseFunc) {
+		sess.AbortPendingElicits(io.EOF)
+	}, ports.ErrApprovalChannelUnavailable)
+	assertNoCancelNotifyOnAbortTrigger(t, clk, rng, "non_halted_close", func(sess *session.Session, _ context.CancelCauseFunc) {
+		sess.Close(session.ErrSessionClosed)
+	}, ports.ErrApprovalChannelUnavailable)
+	assertNoCancelNotifyOnAbortTrigger(t, clk, rng, "http_disconnect", func(_ *session.Session, cancel context.CancelCauseFunc) {
+		cancel(context.Canceled)
+	}, context.Canceled)
+}
+
+func assertNoCancelNotifyOnAbortTrigger(
+	t *testing.T,
+	clk *sim.SimClock,
+	rng *sim.SeededRand,
+	label string,
+	trigger func(sess *session.Session, cancel context.CancelCauseFunc),
+	wantErr error,
+) {
+	t.Helper()
+	sess := mustInitializedSession(t, clk, protocol.LatestProtocolVersion, `{"elicitation":{"form":{}}}`, 4)
+	defer sess.Close(nil)
+	sink := newRecordedFrameSink(true)
+	app, err := session.NewElicitationApprover(sess, sink, clk, rng.Fork(), 15*time.Second)
+	if err != nil {
+		t.Fatalf("%s NewElicitationApprover: %v", label, err)
+	}
+	req := mustPromptReq(t, clk, rng, false, "no-cancel-note-"+label)
+	reqCtx, cancelReq := context.WithCancelCause(context.Background())
+	defer cancelReq(nil)
+
+	var pErr error
+	runErr := conc.RunWait(context.Background(), func(_ context.Context, n *conc.Nursery) error {
+		if gErr := n.Go(func(context.Context) error {
+			_, pErr = app.PromptApproval(reqCtx, req)
+			return nil
+		}); gErr != nil {
+			return gErr
+		}
+		<-sink.frameCh
+		trigger(sess, cancelReq)
+		return nil
+	})
+	if runErr != nil || !errors.Is(pErr, wantErr) {
+		t.Fatalf("%s expected err=%v, got runErr=%v pErr=%v", label, wantErr, runErr, pErr)
+	}
+	if len(sink.frameCh) != 0 {
+		t.Fatalf("%s must NOT emit notifications/cancelled onto closed/EOF/disconnected sink, extra frames=%d", label, len(sink.frameCh))
+	}
+}

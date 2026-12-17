@@ -8,7 +8,6 @@ import (
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
 	"github.com/wentf9/xops-cli/core/domain/inventory"
 	"github.com/wentf9/xops-cli/core/domain/security"
-	"github.com/wentf9/xops-cli/core/internal/gate"
 	"github.com/wentf9/xops-cli/core/internal/mcpruntime/protocol"
 	"github.com/wentf9/xops-cli/core/internal/mcpruntime/tools/internal/nodeops"
 	"github.com/wentf9/xops-cli/core/internal/mcpruntime/tools/internal/toolutil"
@@ -83,7 +82,7 @@ func (r *Registry) nodesMutateHost(
 ) (ucinv.MutationResult, error) {
 	zeroRes := algebraic.Zero[ucinv.MutationResult]()
 	if r.gate.IsHalted() {
-		return zeroRes, gate.ErrGateHalted
+		return zeroRes, gateHaltedOrClientCancelErr(ctx)
 	}
 	if args.Action == "delete_host" {
 		id, err := r.resolveMCPHostID(ctx, args.ID)
@@ -138,7 +137,7 @@ func (r *Registry) nodesMutateIdentity(
 ) (ucinv.MutationResult, error) {
 	zeroRes := algebraic.Zero[ucinv.MutationResult]()
 	if r.gate.IsHalted() {
-		return zeroRes, gate.ErrGateHalted
+		return zeroRes, gateHaltedOrClientCancelErr(ctx)
 	}
 	if args.Action == "delete_identity" {
 		id, err := inventory.ParseIdentityID(args.ID)
@@ -182,7 +181,7 @@ func (r *Registry) nodesMutateNode(
 ) (ucinv.MutationResult, error) {
 	zeroRes := algebraic.Zero[ucinv.MutationResult]()
 	if r.gate.IsHalted() {
-		return zeroRes, gate.ErrGateHalted
+		return zeroRes, gateHaltedOrClientCancelErr(ctx)
 	}
 	if args.Action == "delete_node" {
 		id, err := r.resolveMCPNodeID(ctx, args.ID)
@@ -231,7 +230,7 @@ func (r *Registry) decodeMCPNode(ctx context.Context, args nodesArgs) (inventory
 
 func (r *Registry) nodesRename(ctx context.Context, args nodesArgs, risk algebraic.Option[security.RiskLevel], approver ports.ApprovalPort) (protocol.CallToolResult, error) {
 	if r.gate.IsHalted() {
-		return protocol.CallToolResult{}, gate.ErrGateHalted
+		return protocol.CallToolResult{}, gateHaltedOrClientCancelErr(ctx)
 	}
 	oldID, err := r.resolveMCPNodeID(ctx, args.OldID)
 	if err != nil {

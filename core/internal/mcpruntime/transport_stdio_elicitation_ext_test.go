@@ -296,7 +296,7 @@ func TestMCPRuntime_StdioTTLExpiryClientCancelAndGateHalted(t *testing.T) {
 	runStdioPair(t, rig.srv, "Stdio TTL/Cancel/Halted", func(inW *io.PipeWriter, sc *bufio.Scanner) {
 		initStdioSession(t, inW, sc, 1, protocol.LatestProtocolVersion, map[string]any{"elicitation": map[string]any{"form": map[string]any{}}}, "cancel-test")
 		assertStdioTTLExpiryCase(t, rig.clk, inW, sc)
-		assertStdioClientCancelCase(t, inW, sc)
+		assertStdioClientCancelCase(t, rig.auditSink, inW, sc)
 		assertStdioGateHaltedCase(t, rig.gate, inW, sc)
 	})
 }
@@ -315,8 +315,19 @@ func assertStdioTTLExpiryCase(t *testing.T, clk *sim.SimClock, inW io.Writer, sc
 	assertCancelAndToolCode(t, sc, elTTL.idString(), "10", "approval_expired")
 }
 
-func assertStdioClientCancelCase(t *testing.T, inW io.Writer, sc *bufio.Scanner) {
+func assertStdioClientCancelCase(t *testing.T, auditSink *sim.SimAuditSink, inW io.Writer, sc *bufio.Scanner) {
 	t.Helper()
+	deniedDone := make(chan struct{}, 1)
+	auditSink.SetBoundaryHook(func(b sim.AuditBoundary, _ security.OperationID) {
+		if b == sim.AuditBoundaryAfterDenied {
+			select {
+			case deniedDone <- struct{}{}:
+			default:
+			}
+		}
+	})
+	defer auditSink.SetBoundaryHook(nil)
+
 	writeStdioJSON(t, inW, callToolFrameObj(20, protocol.ToolNameNodes, makeHostCreateArgs(t, "h-cli-cancel", "10.0.3.2:22")))
 	elCli := readStdioFrame(t, sc)
 	writeStdioJSON(t, inW, map[string]any{
@@ -330,6 +341,11 @@ func assertStdioClientCancelCase(t *testing.T, inW io.Writer, sc *bufio.Scanner)
 	cp, decErr := protocol.DecodeCancelledParams(noteCli.Params)
 	if decErr != nil || cp.RequestID.String() != elCli.idString() {
 		t.Fatalf("取消通知 requestId 失配: got=%+v want=%q err=%v", cp, elCli.idString(), decErr)
+	}
+	select {
+	case <-deniedDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("超时未观测到 id=20 取消请求的拒绝审计完成")
 	}
 	writeStdioJSON(t, inW, map[string]any{"jsonrpc": "2.0", "id": 21, "method": "ping"})
 	if pingResp := readStdioFrame(t, sc); pingResp.idString() != "21" || pingResp.Error != nil {

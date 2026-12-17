@@ -6,6 +6,7 @@ import (
 	jsonv2 "encoding/json/v2"
 	"errors"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -371,13 +372,13 @@ func TestTunnelTTLExpiryAndDeterministicCleanup(t *testing.T) {
 	}
 	h.reg.tunnelMeta[tok] = meta
 	leaseTTL.CommitLocked(tok, protocol.CallToolResult{})
-	if err := h.reg.scheduleTunnelTTLLocked(meta, 30); err != nil {
+	if err := h.reg.scheduleTunnelTTLLocked(context.Background(), meta, 30); err != nil {
 		h.reg.mu.Unlock()
 		t.Fatalf("scheduleTunnelTTLLocked: %v", err)
 	}
 	h.reg.mu.Unlock()
 
-	listRes, err := h.reg.tunnelList()
+	listRes, err := h.reg.tunnelList(context.Background())
 	if err != nil {
 		t.Fatalf("tunnelList: %v", err)
 	}
@@ -398,7 +399,7 @@ func TestTunnelTTLExpiryAndDeterministicCleanup(t *testing.T) {
 	h.reg.tunnelHandles[fwdH2.String()] = fwdH2
 	meta2 := &tunnelMetaRecord{kind: toolutil.TunnelKindForward, handleToken: fwdH2.String(), target: "n1", targetBinding: n1Binding}
 	h.reg.tunnelMeta[fwdH2.String()] = meta2
-	if err := h.reg.scheduleTunnelTTLLocked(meta2, 3600); err != nil {
+	if err := h.reg.scheduleTunnelTTLLocked(context.Background(), meta2, 3600); err != nil {
 		h.reg.mu.Unlock()
 		t.Fatalf("scheduleTunnelTTLLocked 2: %v", err)
 	}
@@ -470,7 +471,7 @@ func assertStrictSafePolicyStillPublishesTTLBusEvent(t *testing.T) {
 		traceID: toolutil.DeriveTunnelTTLTraceID(ctx, tok),
 	}
 	reg.tunnelMeta[tok] = meta
-	if err := reg.scheduleTunnelTTLLocked(meta, 10); err != nil {
+	if err := reg.scheduleTunnelTTLLocked(ctx, meta, 10); err != nil {
 		reg.mu.Unlock()
 		t.Fatalf("scheduleTunnelTTLLocked: %v", err)
 	}
@@ -481,6 +482,145 @@ func assertStrictSafePolicyStillPublishesTTLBusEvent(t *testing.T) {
 	if len(auditClust.Entries()) != 0 {
 		t.Fatalf("ApprovalThreshold=RiskSafe 下后台 TTL 清理不得创建审批审计/挑战，实际=%d", len(auditClust.Entries()))
 	}
+}
+
+type postWriteFailAuditSink struct {
+	*sim.SimAuditSink
+	onFinalized func() error
+}
+
+func (s *postWriteFailAuditSink) Record(ctx context.Context, entry ports.AuditEntry) error {
+	if entry.Phase() == ports.AuditPhaseFinalized && s.onFinalized != nil {
+		return s.onFinalized()
+	}
+	return s.SimAuditSink.Record(ctx, entry)
+}
+
+func TestTunnelTTL_ExpiryPostWriteHaltDoesNotDeadlock(t *testing.T) {
+	defer goleak.VerifyNone(t)
+	t.Run("SelfHaltInsideTTLExpiry", func(t *testing.T) {
+		assertTTLExpiryHaltNoDeadlock(t, false)
+	})
+	t.Run("ConcurrentHaltABBAWithTTLExpiry", func(t *testing.T) {
+		assertTTLExpiryHaltNoDeadlock(t, true)
+	})
+}
+
+func assertTTLExpiryHaltNoDeadlock(t *testing.T, externalHaltFirst bool) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	clk := sim.NewSimClock(sim.DefaultBaseTime())
+	rng := sim.NewSeededRand(20261217)
+	auditClust := sim.NewSimAuditCluster()
+	baseSink, err := auditClust.NewSinkFromEntropy(rng.Fork())
+	if err != nil {
+		t.Fatalf("NewSinkFromEntropy: %v", err)
+	}
+	finEntered := make(chan struct{})
+	releaseFin := make(chan struct{})
+	var finOnce sync.Once
+	faultSink := &postWriteFailAuditSink{
+		SimAuditSink: baseSink,
+		onFinalized: func() error {
+			finOnce.Do(func() { close(finEntered) })
+			if externalHaltFirst {
+				<-releaseFin
+			}
+			return ports.ErrAuditPostWrite
+		},
+	}
+
+	var regPtr atomic.Pointer[Registry]
+	onHaltDone := make(chan struct{})
+	var haltOnce sync.Once
+	pol, _ := gate.NewGuardrailPolicy(gate.GuardrailPolicySpec{ApprovalThreshold: security.RiskModerate})
+	g, err := gate.NewGate(gate.GateConfig{
+		Profile:   gate.PolicyProfileStrictAgent,
+		Policy:    pol,
+		AuditSink: faultSink,
+		Clock:     clk,
+		Entropy:   rng.Fork(),
+		OnHalt: func(gate.HaltInfo) {
+			if reg := regPtr.Load(); reg != nil {
+				reg.ClearTrackedHandles()
+			}
+			haltOnce.Do(func() { close(onHaltDone) })
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewGate: %v", err)
+	}
+	reg, err := NewRegistry(RegistryConfig{Gate: g, Clock: clk})
+	if err != nil {
+		t.Fatalf("NewRegistry: %v", err)
+	}
+	regPtr.Store(reg)
+	defer func() {
+		reg.CloseEphemeralHandles(ctx)
+		_ = baseSink.Close()
+	}()
+
+	h := mustTestTunnelHandle(t, rng, 1)
+	tok := h.String()
+	reg.mu.Lock()
+	reg.tunnelHandles[tok] = h
+	meta := &tunnelMetaRecord{
+		kind:          toolutil.TunnelKindForward,
+		handleToken:   tok,
+		target:        "n1",
+		targetBinding: mustTestManagedPolicyBinding(t, "n1"),
+		traceID:       toolutil.DeriveTunnelTTLTraceID(ctx, tok),
+	}
+	reg.tunnelMeta[tok] = meta
+	if err := reg.scheduleTunnelTTLLocked(ctx, meta, 5); err != nil {
+		reg.mu.Unlock()
+		t.Fatalf("scheduleTunnelTTLLocked: %v", err)
+	}
+	reg.mu.Unlock()
+
+	clk.Advance(6 * time.Second)
+	select {
+	case <-finEntered:
+	case <-ctx.Done():
+		t.Fatal("TTL expiry did not reach finalizeAudit Record in time")
+	}
+
+	if externalHaltFirst {
+		extDone := make(chan struct{})
+		n, nErr := conc.NewNursery(ctx)
+		if nErr != nil {
+			close(releaseFin)
+			t.Fatalf("NewNursery: %v", nErr)
+		}
+		if gErr := n.Go(func(context.Context) error {
+			g.Halt("external_halt", ports.ErrAuditPostWrite)
+			close(extDone)
+			return nil
+		}); gErr != nil {
+			close(releaseFin)
+			t.Fatalf("Nursery.Go: %v", gErr)
+		}
+		select {
+		case <-extDone:
+		case <-ctx.Done():
+			close(releaseFin)
+			_ = n.Wait()
+			t.Fatal("external Gate.Halt deadlocked waiting on ttlNursery while expiry was in finalizeAudit")
+		}
+		close(releaseFin)
+		if wErr := n.Wait(); wErr != nil {
+			t.Fatalf("Nursery.Wait: %v", wErr)
+		}
+	}
+
+	select {
+	case <-onHaltDone:
+	case <-ctx.Done():
+		t.Fatal("OnHalt -> ClearTrackedHandles deadlocked inside ttlNursery expiry callback")
+	}
+	reg.CloseEphemeralHandles(ctx)
 }
 
 func TestFoldBudgetTrueTailAndNonSpilledRemoteCacheOmitArtifactID(t *testing.T) {

@@ -7,11 +7,16 @@ import (
 
 	"github.com/wentf9/xops-cli/core/domain/option"
 	"github.com/wentf9/xops-cli/core/internal/gate"
+	"github.com/wentf9/xops-cli/core/internal/mcpruntime/internal/session"
 	"github.com/wentf9/xops-cli/core/internal/mcpruntime/protocol"
 	ucinv "github.com/wentf9/xops-cli/core/internal/usecase/inventory"
 )
 
 type ResolveTargetFunc func(ctx context.Context, target string, cliOpts option.OptionLayer) (ucinv.ResolvedTarget, error)
+
+func gateHaltedOrClientCancelErr(ctx context.Context) error {
+	return session.GateHaltedOrClientCancelErr(ctx)
+}
 
 func requireInvGate(inv *ucinv.Service, g gate.Authorizer) error {
 	if inv == nil {

@@ -58,7 +58,7 @@ func resolveAuthorized(
 	qReq ucinv.QueryRequest,
 ) (protocol.CallToolResult, error) {
 	if g.IsHalted() {
-		return protocol.CallToolResult{}, gate.ErrGateHalted
+		return protocol.CallToolResult{}, gateHaltedOrClientCancelErr(ctx)
 	}
 	if resolveFn == nil {
 		return protocol.CallToolResult{}, fmt.Errorf("%w: resolve_target must not be nil", protocol.ErrInvalidParams)

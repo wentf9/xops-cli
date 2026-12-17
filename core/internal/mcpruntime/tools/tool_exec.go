@@ -89,7 +89,7 @@ func (r *Registry) callTerminalExec(ctx context.Context, rawArgs jsontext.Value,
 }
 
 func (r *Registry) execSingle(ctx context.Context, args terminalExecArgs, risk algebraic.Option[security.RiskLevel], approver ports.ApprovalPort) (protocol.CallToolResult, error) {
-	if r.session == nil {
+	if r.execOps == nil {
 		return protocol.CallToolResult{}, fmt.Errorf("%w: SessionService is required", ErrServiceUnavailable)
 	}
 	return r.runExecSingleWithFold(ctx, args, risk, approver)
@@ -121,12 +121,16 @@ func (r *Registry) buildExecSingleRequest(
 	}, nil
 }
 
-func (r *Registry) checkExecOutcomeError(out execution.ExecutionOutcome, execErr error) error {
-	if r.gate.IsHalted() || errors.Is(execErr, gate.ErrGateHalted) || errors.Is(execErr, ports.ErrAuditPostWrite) {
-		if execErr != nil {
-			return execErr
-		}
-		return gate.ErrGateHalted
+func (r *Registry) checkExecOutcomeError(ctx context.Context, out execution.ExecutionOutcome, execErr error) error {
+	if errors.Is(execErr, gate.ErrGateHalted) || errors.Is(execErr, ports.ErrAuditPostWrite) {
+		return execErr
+	}
+	var ctxCause error
+	if ctx != nil {
+		ctxCause = context.Cause(ctx)
+	}
+	if r.gate.IsHalted() && shouldUpgradeToolErrToGateHalted(execErr, ctxCause) {
+		return gateHaltedOrClientCancelErr(ctx)
 	}
 	if unk, ok := out.(*execution.OutcomeUnknown); ok && unk != nil && unk.IsValid() {
 		if execErr != nil {
@@ -141,7 +145,7 @@ func (r *Registry) checkExecOutcomeError(out execution.ExecutionOutcome, execErr
 }
 
 func (r *Registry) execPrivileged(ctx context.Context, args terminalExecArgs, risk algebraic.Option[security.RiskLevel], approver ports.ApprovalPort) (protocol.CallToolResult, error) {
-	if r.session == nil {
+	if r.execOps == nil {
 		return protocol.CallToolResult{}, fmt.Errorf("%w: SessionService is required", ErrServiceUnavailable)
 	}
 	return r.runExecPrivilegedWithFold(ctx, args, risk, approver)
@@ -212,7 +216,7 @@ func (r *Registry) execProbeShell(ctx context.Context, args terminalExecArgs, ri
 }
 
 func (r *Registry) execBatch(ctx context.Context, args terminalExecArgs, risk algebraic.Option[security.RiskLevel], approver ports.ApprovalPort) (protocol.CallToolResult, error) {
-	if r.automation == nil {
+	if r.batchOps == nil {
 		return protocol.CallToolResult{}, fmt.Errorf("%w: AutomationService is required", ErrServiceUnavailable)
 	}
 	if args.Stdin != "" {
@@ -231,7 +235,7 @@ func (r *Registry) execBatch(ctx context.Context, args terminalExecArgs, risk al
 		return protocol.CallToolResult{}, err
 	}
 	selReq := buildMCPSelectionRequest(args.Selector, args.Targets, args.ExcludeNodes, args.ExcludeTags)
-	rep, runErr := r.automation.BatchExec(ctx, ucauto.BatchExecRequest{
+	rep, runErr := r.batchOps.BatchExec(ctx, ucauto.BatchExecRequest{
 		Selection: algebraic.Some(selReq), AllowDNSResolve: false, AllowAdHocRules: false,
 		CommandIntent: algebraic.Some(intent),
 		Privilege:     privSpec.Privilege, PrivilegeTargetUser: privSpec.TargetUser,
@@ -239,8 +243,8 @@ func (r *Registry) execBatch(ctx context.Context, args terminalExecArgs, risk al
 		Concurrency: args.Concurrency, MaxOutputBytes: args.MaxOutputBytes, FailFast: args.FailFast,
 		Risk: risk, Approver: approver,
 	})
-	if r.gate.IsHalted() && !errors.Is(runErr, ports.ErrAuditPostWrite) {
-		runErr = gate.ErrGateHalted
+	if r.gate.IsHalted() && shouldUpgradeToolErrToGateHalted(runErr, context.Cause(ctx)) {
+		runErr = gateHaltedOrClientCancelErr(ctx)
 	}
 	res, _, err := wirecodec.EncodeBatchExecResult(rep, maxInlinePerNode, runErr)
 	if err != nil {

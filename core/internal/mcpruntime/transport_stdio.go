@@ -12,6 +12,7 @@ import (
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
 	"github.com/wentf9/xops-cli/core/domain/security"
 	"github.com/wentf9/xops-cli/core/events"
+	"github.com/wentf9/xops-cli/core/internal/gate"
 	"github.com/wentf9/xops-cli/core/internal/mcpruntime/internal/session"
 	"github.com/wentf9/xops-cli/core/internal/mcpruntime/protocol"
 	"github.com/wentf9/xops-cli/core/ports"
@@ -148,9 +149,12 @@ func (s *Server) dispatchStdioRequest(
 	req *protocol.InboundRequest,
 ) error {
 	id := req.ID()
+	if s.IsClosed() {
+		return nil
+	}
 	if s.gate.IsHalted() {
 		s.registry.ClearTrackedHandles()
-		return sendStdioResponse(scopeCtx, sink, mustGateHaltedResp(algebraic.Some(id)))
+		return sendStdioHaltedResponse(scopeCtx, sink, algebraic.Some(id))
 	}
 	switch req.Method() {
 	case protocol.MethodInitialize:
@@ -208,6 +212,16 @@ func (s *Server) spawnStdioWorker(
 ) error {
 	id := req.ID()
 	if !sess.IsInitialized() {
+		if s.IsClosed() {
+			return nil
+		}
+		if s.gate.IsHalted() || errors.Is(sess.CloseCause(), gate.ErrGateHalted) {
+			s.registry.ClearTrackedHandles()
+			return sendStdioHaltedResponse(scopeCtx, sink, algebraic.Some(id))
+		}
+		if sess.IsClosed() {
+			return sendStdioProtocolError(scopeCtx, sink, algebraic.Some(id), sess.CloseCause())
+		}
 		return sendStdioProtocolError(scopeCtx, sink, algebraic.Some(id), protocol.ErrNotInitialized)
 	}
 	select {
@@ -220,6 +234,13 @@ func (s *Server) spawnStdioWorker(
 	if err != nil {
 		reqCancel(nil)
 		<-workerSlots
+		if s.IsClosed() {
+			return nil
+		}
+		if s.gate.IsHalted() || errors.Is(err, gate.ErrGateHalted) {
+			s.registry.ClearTrackedHandles()
+			return sendStdioHaltedResponse(scopeCtx, sink, algebraic.Some(id))
+		}
 		return sendStdioProtocolError(scopeCtx, sink, algebraic.Some(id), err)
 	}
 	if gErr := n.Go(func(context.Context) error {
@@ -247,17 +268,35 @@ func (s *Server) runStdioWorker(
 	entry *session.InflightEntry,
 ) error {
 	if entry.WasCancelledByClient() {
+		if isHaltedCancelCause(context.Cause(reqCtx), entry.CancelCause()) {
+			s.registry.ClearTrackedHandles()
+			return sendStdioHaltedResponse(scopeCtx, sink, algebraic.Some(req.ID()))
+		}
 		return nil
 	}
 	approver := s.newSessionApprover(sess, sink)
 	resp, err := s.dispatchSessionRequest(reqCtx, sess.ID(), req, approver)
-	haltedOwn := isGateHaltedErr(err) || isGateHaltedResponse(resp)
+	haltedOwn := isGateHaltedErr(err) || isGateHaltedResponse(resp) || isHaltedCancelCause(context.Cause(reqCtx), entry.CancelCause())
 	if err != nil {
+		if haltedOwn || (s.gate.IsHalted() && !entry.WasCancelledByClient()) {
+			s.registry.ClearTrackedHandles()
+			return sendStdioHaltedResponse(scopeCtx, sink, algebraic.Some(req.ID()))
+		}
 		resp, _ = protocolErrorResponse(algebraic.Some(req.ID()), err)
 		haltedOwn = haltedOwn || isGateHaltedResponse(resp)
+	} else if !haltedOwn && s.gate.IsHalted() && !entry.WasCancelledByClient() {
+		s.registry.ClearTrackedHandles()
+		resp = mustGateHaltedResp(algebraic.Some(req.ID()))
+		haltedOwn = true
 	}
 	if entry.WasCancelledByClient() && !haltedOwn {
 		return nil
+	}
+	if haltedOwn {
+		if !isGateHaltedResponse(resp) {
+			resp = mustGateHaltedResp(algebraic.Some(req.ID()))
+		}
+		return sendStdioResponse(withoutCancelOrNil(scopeCtx), sink, resp)
 	}
 	return sendStdioResponse(scopeCtx, sink, resp)
 }
@@ -273,6 +312,17 @@ func (s *Server) newSessionApprover(sess *session.Session, sink session.FrameSin
 func mustGateHaltedResp(id algebraic.Option[protocol.RequestID]) protocol.Response {
 	resp, _ := gateHaltedResponse(id)
 	return resp
+}
+
+func withoutCancelOrNil(ctx context.Context) context.Context {
+	if ctx == nil {
+		return nil
+	}
+	return context.WithoutCancel(ctx)
+}
+
+func sendStdioHaltedResponse(ctx context.Context, sink *session.NDJSONFrameSink, id algebraic.Option[protocol.RequestID]) error {
+	return sendStdioResponse(withoutCancelOrNil(ctx), sink, mustGateHaltedResp(id))
 }
 
 func sendStdioResponse(ctx context.Context, sink *session.NDJSONFrameSink, resp protocol.Response) error {

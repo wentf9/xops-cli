@@ -151,15 +151,68 @@ func (a *ElicitationApprover) runSingleElicitTurn(ctx context.Context, req ports
 	if err != nil {
 		return zero, err
 	}
-	pe, err := a.sess.registerPendingElicit(rpcID)
+	sendCtx, cancelSend := context.WithCancelCause(ctx)
+	defer cancelSend(nil)
+	pe, err := a.sess.registerPendingElicit(rpcID, cancelSend)
 	if err != nil {
 		return zero, a.classifyRegisterErr(err)
 	}
-	if sendErr := a.sink.SendFrame(ctx, rawFrame); sendErr != nil {
-		a.sess.unregisterPendingElicit(rpcID, pe)
-		return zero, wrapSentinel(ports.ErrApprovalChannelUnavailable, sendErr)
+	if sendErr := a.sendElicitFrame(sendCtx, ctx, req, rpcID, pe, rawFrame); sendErr != nil {
+		return zero, sendErr
 	}
+	a.sess.clearPendingElicitSendCancel(pe)
+	cancelSend(nil)
 	return a.waitForElicitOutcome(ctx, rpcID, pe, req.EnvelopeDigest())
+}
+
+func (a *ElicitationApprover) sendElicitFrame(
+	sendCtx context.Context,
+	parentCtx context.Context,
+	req ports.ApprovalPromptRequest,
+	rpcID protocol.RequestID,
+	pe *pendingElicit,
+	rawFrame []byte,
+) error {
+	if abortErr, aborted := pollPendingAbort(pe, a.sess); aborted {
+		a.sess.unregisterPendingElicit(rpcID, pe)
+		_, exitErr := a.classifyAbort(parentCtx, abortErr)
+		return exitErr
+	}
+	if parentCtx.Err() != nil {
+		a.sess.unregisterPendingElicit(rpcID, pe)
+		_, exitErr := a.classifyAbort(parentCtx, nil)
+		return exitErr
+	}
+	if req.Envelope().IsExpiredAt(a.clock.Now().UTC()) {
+		a.sess.unregisterPendingElicit(rpcID, pe)
+		return gate.ErrApprovalExpired
+	}
+	if sendErr := a.sink.SendFrame(sendCtx, rawFrame); sendErr != nil {
+		a.sess.unregisterPendingElicit(rpcID, pe)
+		return a.classifySendElicitError(sendCtx, parentCtx, pe, sendErr)
+	}
+	return nil
+}
+
+func (a *ElicitationApprover) classifySendElicitError(
+	sendCtx context.Context,
+	parentCtx context.Context,
+	pe *pendingElicit,
+	sendErr error,
+) error {
+	if abortErr, aborted := pollPendingAbort(pe, a.sess); aborted {
+		_, exitErr := a.classifyAbort(parentCtx, abortErr)
+		return exitErr
+	}
+	if parentCtx.Err() != nil {
+		_, exitErr := a.classifyAbort(parentCtx, nil)
+		return exitErr
+	}
+	if cause := context.Cause(sendCtx); cause != nil && errors.Is(sendErr, context.Canceled) {
+		_, exitErr := a.classifyAbort(parentCtx, cause)
+		return exitErr
+	}
+	return wrapSentinel(ports.ErrApprovalChannelUnavailable, sendErr)
 }
 
 func (a *ElicitationApprover) recheckStateInsideTurn(ctx context.Context, req ports.ApprovalPromptRequest) error {
@@ -227,6 +280,10 @@ func (a *ElicitationApprover) waitForElicitOutcome(
 	for {
 		select {
 		case resp := <-pe.respCh:
+			if cause := a.sess.CloseCause(); cause != nil {
+				_, exitErr := a.classifyAbort(ctx, cause)
+				return zero, exitErr
+			}
 			return decodeElicitApprovalResponse(resp, expectedDigest)
 		case <-timer.C():
 			if err := a.handleKeepaliveTick(ctx, rpcID, pe, timer); err != nil {
@@ -261,6 +318,9 @@ func (a *ElicitationApprover) handleKeepaliveTick(
 		if ctx.Err() != nil {
 			return a.abortAndNotifyClient(ctx, rpcID, pe, nil)
 		}
+		if errors.Is(kErr, gate.ErrGateHalted) {
+			return a.abortAndNotifyClient(ctx, rpcID, pe, kErr)
+		}
 		a.sess.unregisterPendingElicit(rpcID, pe)
 		return wrapSentinel(ports.ErrApprovalChannelUnavailable, kErr)
 	}
@@ -269,13 +329,16 @@ func (a *ElicitationApprover) handleKeepaliveTick(
 }
 
 func pollPendingAbort(pe *pendingElicit, sess *Session) (error, bool) {
+	if sess.IsClosed() {
+		return sess.CloseCause(), true
+	}
 	select {
 	case abortErr := <-pe.abortCh:
 		return abortErr, true
 	default:
 	}
-	if sess.IsClosed() {
-		return sess.CloseCause(), true
+	if abortCause, aborted := sess.elicitAbortReason(); aborted {
+		return abortCause, true
 	}
 	return nil, false
 }
@@ -295,7 +358,7 @@ func decodeElicitApprovalResponse(resp protocol.Response, expectedDigest securit
 func (a *ElicitationApprover) abortAndNotifyClient(ctx context.Context, rpcID protocol.RequestID, pe *pendingElicit, abortErr error) error {
 	shouldNotify := a.sess.unregisterPendingElicit(rpcID, pe)
 	cancelReason, exitErr := a.classifyAbort(ctx, abortErr)
-	if shouldNotify {
+	if shouldNotify && a.shouldSendCancelNotification(exitErr) {
 		if note, nErr := protocol.NewCancelledNotification(rpcID, cancelReason); nErr == nil {
 			if raw, mErr := note.MarshalCanonical(); mErr == nil {
 				_ = a.sink.SendFrame(context.WithoutCancel(ctx), raw)
@@ -303,6 +366,18 @@ func (a *ElicitationApprover) abortAndNotifyClient(ctx context.Context, rpcID pr
 		}
 	}
 	return exitErr
+}
+
+func (a *ElicitationApprover) shouldSendCancelNotification(exitErr error) bool {
+	if errors.Is(exitErr, gate.ErrGateHalted) {
+		return true
+	}
+	if a.sess.IsClosed() || a.sess.isElicitAborted() {
+		return false
+	}
+	return errors.Is(exitErr, gate.ErrApprovalExpired) ||
+		errors.Is(exitErr, context.DeadlineExceeded) ||
+		errors.Is(exitErr, ErrClientCancelled)
 }
 
 func (a *ElicitationApprover) classifyAbort(ctx context.Context, abortErr error) (cancelReason string, exitErr error) {
@@ -368,7 +443,7 @@ func (s *Session) elicitAbortReason() (error, bool) {
 	return cause, aborted
 }
 
-func (s *Session) registerPendingElicit(id protocol.RequestID) (*pendingElicit, error) {
+func (s *Session) registerPendingElicit(id protocol.RequestID, cancelSend context.CancelCauseFunc) (*pendingElicit, error) {
 	if !s.IsValid() {
 		return nil, ErrSessionNotInitialized
 	}
@@ -387,11 +462,21 @@ func (s *Session) registerPendingElicit(id protocol.RequestID) (*pendingElicit, 
 		return nil, protocol.ErrDuplicateRequestID
 	}
 	pe := &pendingElicit{
-		respCh:  make(chan protocol.Response, 1),
-		abortCh: make(chan error, 1),
+		respCh:     make(chan protocol.Response, 1),
+		abortCh:    make(chan error, 1),
+		cancelSend: cancelSend,
 	}
 	s.pendingElicits[id] = pe
 	return pe, nil
+}
+
+func (s *Session) clearPendingElicitSendCancel(pe *pendingElicit) {
+	if !s.IsValid() || pe == nil {
+		return
+	}
+	s.mu.Lock()
+	pe.cancelSend = nil
+	s.mu.Unlock()
 }
 
 func (s *Session) unregisterPendingElicit(id protocol.RequestID, pe *pendingElicit) bool {
@@ -402,6 +487,7 @@ func (s *Session) unregisterPendingElicit(id protocol.RequestID, pe *pendingElic
 	if cur, exists := s.pendingElicits[id]; exists && cur == pe {
 		delete(s.pendingElicits, id)
 	}
+	pe.cancelSend = nil
 	shouldNotify := !pe.responseClaimed
 	s.mu.Unlock()
 	return shouldNotify

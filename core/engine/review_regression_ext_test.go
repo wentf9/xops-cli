@@ -21,6 +21,7 @@ import (
 	"github.com/wentf9/xops-cli/core/conc"
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
 	"github.com/wentf9/xops-cli/core/domain/execution"
+	"github.com/wentf9/xops-cli/core/domain/fsm"
 	"github.com/wentf9/xops-cli/core/domain/inventory"
 	"github.com/wentf9/xops-cli/core/domain/netaddr"
 	"github.com/wentf9/xops-cli/core/domain/option"
@@ -436,6 +437,220 @@ func TestEngineMCP_TransferRecoverAllGatedAndInspectByHandleToken(t *testing.T) 
 	})
 	t.Run("inspect_by_handle_token_without_transfer_id", func(t *testing.T) {
 		assertMCPTransferInspectByHandleToken(t)
+	})
+}
+
+type faultListJournalStore struct {
+	*sim.SimJournalStore
+	mu      sync.Mutex
+	listErr error
+}
+
+func (s *faultListJournalStore) setListErr(err error) {
+	s.mu.Lock()
+	s.listErr = err
+	s.mu.Unlock()
+}
+
+func (s *faultListJournalStore) ListActive(ctx context.Context) ([]security.OperationID, error) {
+	s.mu.Lock()
+	err := s.listErr
+	s.mu.Unlock()
+	if err != nil {
+		return nil, err
+	}
+	return s.SimJournalStore.ListActive(ctx)
+}
+
+func newRecoverAllAuditMCPRig(t *testing.T) (*fullSimRig, *engine.MCPServer, *faultListJournalStore) {
+	t.Helper()
+	clk := sim.NewSimClock(sim.DefaultBaseTime())
+	rng := sim.NewSeededRand(20261217)
+	auditClust := sim.NewSimAuditCluster()
+	auditSink, err := auditClust.NewSinkFromEntropy(rng.Fork())
+	if err != nil {
+		t.Fatalf("NewSinkFromEntropy: %v", err)
+	}
+	baseFS := sim.NewSimScopedRootFS(clk)
+	baseJS := sim.NewSimJournalStore()
+	faultJS := &faultListJournalStore{SimJournalStore: baseJS}
+	gCfg := engine.DefaultGuardrailConfig()
+	gCfg.ApprovalThreshold = security.RiskModerate
+	var zeroID ports.LocalIdentityInfo
+	eng, err := engine.New(engine.Config{
+		Security: engine.SecurityConfig{
+			Profile:    engine.PolicyProfileStrictAgent,
+			Guardrail:  gCfg,
+			AuditSink:  auditSink,
+			Reconciler: auditClust,
+		},
+		Runtime: engine.RuntimeConfig{
+			Clock:    clk,
+			Entropy:  rng.Fork(),
+			ScopedFS: baseFS,
+			Env:      sim.NewSimEnvPort(map[string]string{"USER": "ops"}, zeroID),
+		},
+		Storage: engine.StorageConfig{JournalStore: faultJS},
+		Network: engine.NetworkConfig{
+			HostTrust: sim.NewSimHostTrust(),
+			Dialer:    sim.NewSimDialer(clk, rng.Fork()),
+		},
+	})
+	if err != nil {
+		_ = auditSink.Close()
+		t.Fatalf("engine.New: %v", err)
+	}
+	srv, err := eng.NewMCPServer(engine.MCPConfig{})
+	if err != nil {
+		_ = eng.Close(context.Background())
+		_ = auditSink.Close()
+		t.Fatalf("NewMCPServer: %v", err)
+	}
+	if _, err := srv.Prepare(context.Background()); err != nil {
+		_ = eng.Close(context.Background())
+		_ = auditSink.Close()
+		t.Fatalf("Prepare: %v", err)
+	}
+	rig := &fullSimRig{auditClust: auditClust, auditSink: auditSink, journalStore: baseJS, eng: eng}
+	return rig, srv, faultJS
+}
+
+func seedEngineStartedJournal(t *testing.T, js *sim.SimJournalStore, id security.OperationID, dest fsm.TransferDest) {
+	t.Helper()
+	meta, err := fsm.NewTransferMeta(fsm.TransferMetaSpec{
+		TransferID: id, Dest: dest, TotalBytes: 4, JournalVersion: fsm.JournalVersionV2, Generation: 1,
+	})
+	if err != nil {
+		t.Fatalf("NewTransferMeta: %v", err)
+	}
+	initSt, err := fsm.NewTransferState(meta)
+	if err != nil {
+		t.Fatalf("NewTransferState: %v", err)
+	}
+	_, effs, _, err := fsm.TransitionTransfer(initSt, fsm.TransferInputStart())
+	if err != nil {
+		t.Fatalf("TransitionTransfer(start): %v", err)
+	}
+	appendJournalEffects(t, context.Background(), js, effs)
+}
+
+func assertSingleRecoverAllFinalizedAudit(
+	t *testing.T,
+	auditClust *sim.SimAuditCluster,
+	startIdx int,
+	wantOutcome ports.AuditOutcome,
+	wantCode string,
+) {
+	t.Helper()
+	var matched []ports.AuditEntry
+	for _, e := range auditClust.Entries()[startIdx:] {
+		if e.Binding().Tool() == protocol.ToolNameTransfer && e.Binding().Action() == "recover_all" && e.Phase() == ports.AuditPhaseFinalized {
+			matched = append(matched, e)
+		}
+	}
+	if len(matched) != 1 {
+		t.Fatalf("recover_all Finalized audit count = %d, want 1", len(matched))
+	}
+	got := matched[0]
+	if got.Outcome() != wantOutcome || got.ErrorCode() != wantCode {
+		t.Fatalf("recover_all Finalized audit = (outcome=%v, code=%q), want (outcome=%v, code=%q)", got.Outcome(), got.ErrorCode(), wantOutcome, wantCode)
+	}
+	if got.Risk() != security.RiskSafe || got.Binding().Parameters()["prune_superseded"] != "false" {
+		t.Fatalf("recover_all audit metadata = (risk=%v, params=%v), want (safe, prune_superseded=false)", got.Risk(), got.Binding().Parameters())
+	}
+}
+
+func mustSingleRecoverAllEntry(t *testing.T, body map[string]any) map[string]any {
+	t.Helper()
+	entries, ok := body["entries"].([]any)
+	if !ok || len(entries) != 1 {
+		t.Fatalf("recover_all entries = %#v, want len 1", body["entries"])
+	}
+	entry, ok := entries[0].(map[string]any)
+	if !ok {
+		t.Fatalf("recover_all entry[0] = %#v, want object", entries[0])
+	}
+	return entry
+}
+
+func TestEngineMCP_TransferRecoverAllAuditOutcomeUnknown(t *testing.T) {
+	defer goleak.VerifyNone(t)
+	upPath, err := pathalg.ParseRemotePath("/srv/recover-audit.bin")
+	if err != nil {
+		t.Fatalf("ParseRemotePath: %v", err)
+	}
+	upDest, err := fsm.NewUploadDest(upPath)
+	if err != nil {
+		t.Fatalf("NewUploadDest: %v", err)
+	}
+
+	t.Run("healthy_empty_and_active", func(t *testing.T) {
+		rig, srv, js := newRecoverAllAuditMCPRig(t)
+		defer rig.close(t)
+		before := len(rig.auditClust.Entries())
+		res, _ := callEngineMCPTool(t, srv, 10, protocol.ToolNameTransfer, map[string]any{"action": "recover", "all": true})
+		if res.IsError {
+			t.Fatalf("recover all (empty) unexpected error: %s", res.StructuredContent)
+		}
+		assertSingleRecoverAllFinalizedAudit(t, rig.auditClust, before, ports.AuditOutcomeSucceeded, "")
+
+		id, _ := security.ParseOperationID("op-mcp-rec-healthy-1")
+		seedEngineStartedJournal(t, js.SimJournalStore, id, upDest)
+		before = len(rig.auditClust.Entries())
+		res, body := callEngineMCPTool(t, srv, 11, protocol.ToolNameTransfer, map[string]any{"action": "recover", "all": true})
+		if res.IsError {
+			t.Fatalf("recover all (active) unexpected error: %s", res.StructuredContent)
+		}
+		if entry := mustSingleRecoverAllEntry(t, body); entry["error"] != nil {
+			t.Fatalf("healthy entry unexpected error: %+v", entry)
+		}
+		assertSingleRecoverAllFinalizedAudit(t, rig.auditClust, before, ports.AuditOutcomeSucceeded, "")
+	})
+
+	t.Run("corrupt_journal_entry", func(t *testing.T) {
+		rig, srv, js := newRecoverAllAuditMCPRig(t)
+		defer rig.close(t)
+		id, _ := security.ParseOperationID("op-mcp-rec-corrupt-1")
+		seedEngineStartedJournal(t, js.SimJournalStore, id, upDest)
+		js.CorruptGeneration(id, 1, errors.New("corrupt tail"))
+		before := len(rig.auditClust.Entries())
+		res, body := callEngineMCPTool(t, srv, 12, protocol.ToolNameTransfer, map[string]any{"action": "recover", "all": true})
+		if res.IsError {
+			t.Fatalf("recover all (corrupt entry) should return per-entry error with rErr==nil, got: %s", res.StructuredContent)
+		}
+		if entry := mustSingleRecoverAllEntry(t, body); entry["error"] == nil || entry["error"] == "" {
+			t.Fatalf("corrupt entry missing error field: %+v", entry)
+		}
+		assertSingleRecoverAllFinalizedAudit(t, rig.auditClust, before, ports.AuditOutcomeUnknown, "transfer_uncertain_commit")
+	})
+
+	t.Run("uncertain_commit_entry", func(t *testing.T) {
+		rig, srv, js := newRecoverAllAuditMCPRig(t)
+		defer rig.close(t)
+		id, _ := security.ParseOperationID("op-mcp-rec-uncertain-1")
+		seedEngineCommitStarted(t, js.SimJournalStore, id, upDest)
+		before := len(rig.auditClust.Entries())
+		res, body := callEngineMCPTool(t, srv, 13, protocol.ToolNameTransfer, map[string]any{"action": "recover", "all": true})
+		if res.IsError {
+			t.Fatalf("recover all (uncertain entry) should return per-entry error with rErr==nil, got: %s", res.StructuredContent)
+		}
+		entry := mustSingleRecoverAllEntry(t, body)
+		if entry["uncertain_commit"] != true || entry["error"] == nil || entry["error"] == "" {
+			t.Fatalf("uncertain entry missing uncertain_commit/error: %+v", entry)
+		}
+		assertSingleRecoverAllFinalizedAudit(t, rig.auditClust, before, ports.AuditOutcomeUnknown, "transfer_uncertain_commit")
+	})
+
+	t.Run("list_active_corrupt_data", func(t *testing.T) {
+		rig, srv, js := newRecoverAllAuditMCPRig(t)
+		defer rig.close(t)
+		js.setListErr(ports.ErrCorruptData)
+		before := len(rig.auditClust.Entries())
+		res, _ := callEngineMCPTool(t, srv, 14, protocol.ToolNameTransfer, map[string]any{"action": "recover", "all": true})
+		if !res.IsError {
+			t.Fatalf("recover all (ListActive ErrCorruptData) expected tool error, got: %s", res.StructuredContent)
+		}
+		assertSingleRecoverAllFinalizedAudit(t, rig.auditClust, before, ports.AuditOutcomeUnknown, "transfer_uncertain_commit")
 	})
 }
 

@@ -41,7 +41,7 @@ func (r *Registry) callTunnel(ctx context.Context, rawArgs jsontext.Value, appro
 	case "probe_mux", "control_mux":
 		return r.tunnelProbeOrControlMux(ctx, args, risk, approver)
 	case "list":
-		return r.tunnelList()
+		return r.tunnelList(ctx)
 	default:
 		return protocol.CallToolResult{}, fmt.Errorf("%w: unknown action %s for MCP tool %s", protocol.ErrInvalidParams, args.Action, protocol.ToolNameTunnel)
 	}
@@ -126,7 +126,7 @@ func (r *Registry) recordForwardStartResult(
 	}
 	if regErr := r.registerForwardAndTTL(ctx, info.Handle(), meta, ttlSec, res, lease); regErr != nil {
 		_ = r.session.StopForward(context.WithoutCancel(ctx), info.Handle())
-		return protocol.CallToolResult{}, regErr
+		return protocol.CallToolResult{}, r.handleClosedOrHalted(regErr)
 	}
 	return res, nil
 }
@@ -220,7 +220,7 @@ func (r *Registry) recordMuxStartResult(
 	}
 	if regErr := r.registerMuxAndTTL(ctx, hasHandle, h, meta, ttlSec, res, lease); regErr != nil {
 		r.rollbackMuxHandle(ctx, hasHandle, h)
-		return protocol.CallToolResult{}, regErr
+		return protocol.CallToolResult{}, r.handleClosedOrHalted(regErr)
 	}
 	return res, nil
 }

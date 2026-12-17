@@ -224,10 +224,14 @@ func (s *Server) handleMCPHTTPInboundRequest(w http.ResponseWriter, r *http.Requ
 	}
 	sess, statusCode, sessErr := s.lookupHTTPSession(r)
 	if sessErr != nil {
-		writeHTTPJSONError(w, statusCode, "invalid_session", sessErr.Error(), false)
+		s.writeHTTPLookupSessionErr(w, statusCode, sessErr)
 		return
 	}
 	if !sess.IsInitialized() && req.Method() != protocol.MethodPing {
+		if sess.IsClosed() {
+			s.writeHTTPBeginInflightErr(w, req.ID(), sess.CloseCause())
+			return
+		}
 		writeHTTPJSONRPCError(w, http.StatusBadRequest, algebraic.Some(req.ID()), protocol.CodeInvalidRequest, protocol.ErrNotInitialized.Error(), "invalid_request")
 		return
 	}
@@ -282,25 +286,62 @@ func (s *Server) executeHTTPInflightRequest(w http.ResponseWriter, r *http.Reque
 	defer sink.Close()
 
 	if entry.WasCancelledByClient() {
+		if isHaltedCancelCause(context.Cause(reqCtx), entry.CancelCause()) {
+			s.registry.ClearTrackedHandles()
+			sink.Finish(mustGateHaltedResp(algebraic.Some(id)), true, true, true)
+			return
+		}
 		sink.Finish(protocol.Response{}, false, true, false)
 		return
 	}
 	resp, dispatchErr := s.dispatchSessionRequest(reqCtx, sess.ID(), req, s.newSessionApprover(sess, sink))
 	if dispatchErr != nil {
-		haltedOwn := isGateHaltedErr(dispatchErr)
-		if sink.isStreaming() {
-			errResp, _ := protocolErrorResponse(algebraic.Some(id), dispatchErr)
-			sink.Finish(errResp, true, entry.WasCancelledByClient(), haltedOwn || isGateHaltedResponse(errResp))
-			return
-		}
-		if entry.WasCancelledByClient() && !haltedOwn {
-			sink.Finish(protocol.Response{}, false, true, false)
-			return
-		}
-		writeHTTPJSONError(w, http.StatusInternalServerError, "internal_error", protocol.SanitizeErrorMessage(dispatchErr.Error()), false)
+		s.finishHTTPInflightError(w, reqCtx, sink, id, entry, dispatchErr)
 		return
 	}
-	sink.Finish(resp, true, entry.WasCancelledByClient(), isGateHaltedResponse(resp))
+	haltedOwn := isGateHaltedResponse(resp) || isHaltedCancelCause(context.Cause(reqCtx), entry.CancelCause())
+	if !haltedOwn && s.gate.IsHalted() && !entry.WasCancelledByClient() {
+		s.registry.ClearTrackedHandles()
+		resp = mustGateHaltedResp(algebraic.Some(id))
+		haltedOwn = true
+	}
+	if haltedOwn && !isGateHaltedResponse(resp) {
+		s.registry.ClearTrackedHandles()
+		resp = mustGateHaltedResp(algebraic.Some(id))
+	}
+	sink.Finish(resp, true, entry.WasCancelledByClient(), haltedOwn)
+}
+
+func (s *Server) finishHTTPInflightError(
+	w http.ResponseWriter,
+	reqCtx context.Context,
+	sink *httpPostFrameSink,
+	id protocol.RequestID,
+	entry *session.InflightEntry,
+	dispatchErr error,
+) {
+	haltedOwn := isGateHaltedErr(dispatchErr) || isHaltedCancelCause(context.Cause(reqCtx), entry.CancelCause())
+	if haltedOwn || (s.gate.IsHalted() && !entry.WasCancelledByClient()) {
+		s.registry.ClearTrackedHandles()
+		sink.Finish(mustGateHaltedResp(algebraic.Some(id)), true, entry.WasCancelledByClient(), true)
+		return
+	}
+	if sink != nil && (sink.hasStartedSSE() || sink.isClosed()) {
+		if !sink.isClosed() {
+			errResp, _ := protocolErrorResponse(algebraic.Some(id), dispatchErr)
+			sink.Finish(errResp, true, entry.WasCancelledByClient(), isGateHaltedResponse(errResp))
+		}
+		return
+	}
+	if entry.WasCancelledByClient() {
+		sink.Finish(protocol.Response{}, false, true, false)
+		return
+	}
+	if sink != nil {
+		sink.FinishHTTPJSONError(http.StatusInternalServerError, "internal_error", protocol.SanitizeErrorMessage(dispatchErr.Error()), false)
+		return
+	}
+	writeHTTPJSONError(w, http.StatusInternalServerError, "internal_error", protocol.SanitizeErrorMessage(dispatchErr.Error()), false)
 }
 
 func (s *Server) handleMCPHTTPInboundNotification(w http.ResponseWriter, r *http.Request, note *protocol.InboundNotification) {
@@ -313,7 +354,7 @@ func (s *Server) handleMCPHTTPInboundNotification(w http.ResponseWriter, r *http
 	}
 	sess, statusCode, sessErr := s.lookupHTTPSession(r)
 	if sessErr != nil {
-		writeHTTPJSONError(w, statusCode, "invalid_session", sessErr.Error(), false)
+		s.writeHTTPLookupSessionErr(w, statusCode, sessErr)
 		return
 	}
 	s.handleSessionNotification(sess, note)
@@ -327,7 +368,7 @@ func (s *Server) handleMCPHTTPInboundResponse(w http.ResponseWriter, r *http.Req
 	}
 	sess, statusCode, sessErr := s.lookupHTTPSession(r)
 	if sessErr != nil {
-		writeHTTPJSONError(w, statusCode, "invalid_session", sessErr.Error(), false)
+		s.writeHTTPLookupSessionErr(w, statusCode, sessErr)
 		return
 	}
 	if err := sess.DeliverResponse(resp.Response()); err != nil {
@@ -348,7 +389,11 @@ func (s *Server) handleMCPHTTPGetSSE(w http.ResponseWriter, r *http.Request) {
 	sid := strings.TrimSpace(r.Header.Get(headerMCPSessionID))
 	sess, ok := s.getHTTPSession(sid)
 	if !ok || sess.IsClosed() {
-		writeHTTPJSONError(w, http.StatusNotFound, "invalid_session", "missing or invalid Mcp-Session-Id", false)
+		err := errors.New("missing or invalid Mcp-Session-Id")
+		if ok && sess != nil && errors.Is(sess.CloseCause(), gate.ErrGateHalted) {
+			err = gate.ErrGateHalted
+		}
+		s.writeHTTPLookupSessionErr(w, http.StatusNotFound, err)
 		return
 	}
 	if !session.HasExplicitMediaType(r.Header.Values(headerAccept), mimeEventStream) {
@@ -380,7 +425,7 @@ func (s *Server) handleMCPHTTPDelete(w http.ResponseWriter, r *http.Request) {
 	sid := strings.TrimSpace(r.Header.Get(headerMCPSessionID))
 	sess, ok := s.deleteHTTPSession(sid)
 	if !ok {
-		writeHTTPJSONError(w, http.StatusNotFound, "invalid_session", "Mcp-Session-Id session does not exist", false)
+		s.writeHTTPLookupSessionErr(w, http.StatusNotFound, errors.New("Mcp-Session-Id session does not exist"))
 		return
 	}
 	sess.Close(session.ErrSessionClosed)
@@ -436,11 +481,11 @@ func writeHTTPJSONError(w http.ResponseWriter, status int, code, msg string, hal
 
 func (s *Server) writeHTTPSessionCreateErr(w http.ResponseWriter, err error) {
 	switch {
-	case errors.Is(err, gate.ErrGateHalted):
+	case errors.Is(err, ErrServerClosed) || s.IsClosed():
+		writeHTTPJSONError(w, http.StatusServiceUnavailable, "server_closed", ErrServerClosed.Error(), false)
+	case errors.Is(err, gate.ErrGateHalted) || s.gate.IsHalted():
 		s.registry.ClearTrackedHandles()
 		writeHTTPJSONError(w, http.StatusServiceUnavailable, "gate_halted", gate.ErrGateHalted.Error(), true)
-	case errors.Is(err, ErrServerClosed):
-		writeHTTPJSONError(w, http.StatusServiceUnavailable, "server_closed", ErrServerClosed.Error(), false)
 	case errors.Is(err, protocol.ErrServerBusy):
 		writeHTTPJSON(w, http.StatusServiceUnavailable, protocol.ToolErrorPayload{
 			Code: "server_busy", Message: err.Error(), Retryable: true,
@@ -451,12 +496,18 @@ func (s *Server) writeHTTPSessionCreateErr(w http.ResponseWriter, err error) {
 }
 
 func (s *Server) writeHTTPBeginInflightErr(w http.ResponseWriter, id protocol.RequestID, err error) {
+	if s.IsClosed() {
+		writeHTTPJSONError(w, http.StatusServiceUnavailable, "server_closed", ErrServerClosed.Error(), false)
+		return
+	}
+	if s.gate.IsHalted() || errors.Is(err, gate.ErrGateHalted) {
+		s.registry.ClearTrackedHandles()
+		writeHTTPJSONError(w, http.StatusServiceUnavailable, "gate_halted", gate.ErrGateHalted.Error(), true)
+		return
+	}
 	switch {
 	case errors.Is(err, protocol.ErrDuplicateRequestID):
 		writeHTTPJSONRPCError(w, http.StatusBadRequest, algebraic.Some(id), protocol.CodeInvalidRequest, err.Error(), "invalid_request")
-	case errors.Is(err, gate.ErrGateHalted):
-		s.registry.ClearTrackedHandles()
-		writeHTTPJSONError(w, http.StatusServiceUnavailable, "gate_halted", gate.ErrGateHalted.Error(), true)
 	case errors.Is(err, ErrServerClosed):
 		writeHTTPJSONError(w, http.StatusServiceUnavailable, "server_closed", ErrServerClosed.Error(), false)
 	default:

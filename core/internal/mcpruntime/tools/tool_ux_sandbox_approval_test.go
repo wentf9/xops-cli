@@ -120,7 +120,7 @@ func TestGUIMetaEvictionCleanupAndHTTPStreamPath(t *testing.T) {
 	if !evicted || evKey != tok1 {
 		t.Fatalf("MaxHandles=1 插入第 2 个 GUI 句柄应淘汰第 1 个: evicted=%v evKey=%q want=%q", evicted, evKey, tok1)
 	}
-	listRes, err := h.reg.guiListSessions()
+	listRes, err := h.reg.guiListSessions(context.Background())
 	if err != nil {
 		t.Fatalf("guiListSessions: %v", err)
 	}
@@ -131,7 +131,7 @@ func TestGUIMetaEvictionCleanupAndHTTPStreamPath(t *testing.T) {
 	}
 
 	h.reg.ClearTrackedHandles()
-	afterClear, err := h.reg.guiListSessions()
+	afterClear, err := h.reg.guiListSessions(context.Background())
 	if err != nil {
 		t.Fatalf("guiListSessions after clear: %v", err)
 	}

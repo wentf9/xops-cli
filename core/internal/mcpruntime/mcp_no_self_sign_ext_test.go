@@ -386,12 +386,24 @@ func TestMCPRuntime_CancelledRequestSuppressedAcrossSiblingGateHalt(t *testing.T
 	assertHTTPCancelSuppressedOnSiblingHalt(t)
 }
 
+func armDeniedBoundarySignal(sink *sim.SimAuditSink, deniedCh chan<- struct{}) func() {
+	sink.SetBoundaryHook(func(b sim.AuditBoundary, _ security.OperationID) {
+		if b == sim.AuditBoundaryAfterDenied {
+			select {
+			case deniedCh <- struct{}{}:
+			default:
+			}
+		}
+	})
+	return func() { sink.SetBoundaryHook(nil) }
+}
+
 func assertStdioCancelSuppressedOnSiblingHalt(t *testing.T) {
 	t.Helper()
 	rig := newMCPUnitRig(t, mcpUnitOpts{threshold: security.RiskModerate})
 	defer rig.close(t)
 
-	haltedCh := make(chan struct{}, 1)
+	deniedCh := make(chan struct{}, 1)
 	runStdioPair(t, rig.srv, "stdio cancel suppressed across sibling halt", func(inW *io.PipeWriter, sc *bufio.Scanner) {
 		initStdioSession(t, inW, sc, 1, protocol.LatestProtocolVersion, map[string]any{"elicitation": map[string]any{"form": map[string]any{}}}, "cancel-halt")
 		writeStdioJSON(t, inW, callToolFrameObj(10, protocol.ToolNameNodes, makeHostCreateArgs(t, "h-cancel-halt", "10.9.2.1:22")))
@@ -399,22 +411,15 @@ func assertStdioCancelSuppressedOnSiblingHalt(t *testing.T) {
 		if el.Method != protocol.MethodElicitationCreate {
 			t.Fatalf("期望 elicitation/create，实际=%+v", el)
 		}
-		rig.auditSink.SetBoundaryHook(func(b sim.AuditBoundary, _ security.OperationID) {
-			if b == sim.AuditBoundaryAfterDenied {
-				rig.gate.Halt("sibling_audit_post_write", ports.ErrAuditPostWrite)
-				select {
-				case haltedCh <- struct{}{}:
-				default:
-				}
-			}
-		})
-		defer rig.auditSink.SetBoundaryHook(nil)
+		defer armDeniedBoundarySignal(rig.auditSink, deniedCh)()
 		writeStdioJSON(t, inW, map[string]any{"jsonrpc": "2.0", "method": protocol.MethodCancelledNote, "params": map[string]any{"requestId": 10, "reason": "client aborted"}})
 		cf := readStdioFrame(t, sc)
 		if cf.Method != protocol.MethodCancelledNote {
 			t.Fatalf("期望 notifications/cancelled，实际=%+v", cf)
 		}
-		<-haltedCh
+		<-deniedCh
+		// Invoke sibling Halt from a separate goroutine (outside recordDeniedAudit's deniedWriteMu.RLock()).
+		rig.gate.Halt("sibling_audit_post_write", ports.ErrAuditPostWrite)
 		writeStdioJSON(t, inW, map[string]any{"jsonrpc": "2.0", "id": 11, "method": protocol.MethodPing})
 		pf := readStdioFrame(t, sc)
 		if pf.idString() != "11" || pf.Error == nil || pf.Error.Code != protocol.CodeGateHalted {
@@ -438,21 +443,34 @@ func assertHTTPCancelSuppressedOnSiblingHalt(t *testing.T) {
 
 	srvCtx, stopSrv := context.WithCancel(context.Background())
 	defer stopSrv()
+	deniedCh := make(chan struct{}, 1)
+	haltedCh := make(chan struct{})
+	stopHalt := make(chan struct{})
 	runErr := conc.RunWait(context.Background(), func(_ context.Context, n *conc.Nursery) error {
 		if gErr := n.Go(func(_ context.Context) error { return rig.srv.ServeHTTPListener(srvCtx, ln) }); gErr != nil {
 			return gErr
 		}
+		if gErr := n.Go(func(_ context.Context) error {
+			defer close(haltedCh)
+			select {
+			case <-deniedCh:
+				// Invoke sibling Halt from an independent goroutine so deniedWriteMu.Lock() serializes cleanly.
+				rig.gate.Halt("sibling_audit_post_write", ports.ErrAuditPostWrite)
+			case <-stopHalt:
+			}
+			return nil
+		}); gErr != nil {
+			return gErr
+		}
 		return n.Go(func(_ context.Context) error {
-			defer func() { _ = rig.srv.Close(context.Background()) }()
+			defer func() {
+				close(stopHalt)
+				_ = rig.srv.Close(context.Background())
+			}()
 			sid := mustInitElicitHTTPSession(t, client, baseURL)
 			resp, br, _ := startPendingHTTPSSECall(t, client, baseURL, sid, 20, "h-http-cancel-halt")
 			defer func() { _ = resp.Body.Close() }()
-			rig.auditSink.SetBoundaryHook(func(b sim.AuditBoundary, _ security.OperationID) {
-				if b == sim.AuditBoundaryAfterDenied {
-					rig.gate.Halt("sibling_audit_post_write", ports.ErrAuditPostWrite)
-				}
-			})
-			defer rig.auditSink.SetBoundaryHook(nil)
+			defer armDeniedBoundarySignal(rig.auditSink, deniedCh)()
 			noteRaw, _ := protocol.MarshalCanonical(map[string]any{
 				"jsonrpc": "2.0", "method": protocol.MethodCancelledNote,
 				"params": map[string]any{"requestId": 20, "reason": "client aborted"},
@@ -464,6 +482,10 @@ func assertHTTPCancelSuppressedOnSiblingHalt(t *testing.T) {
 			}
 			if rest, _ := io.ReadAll(br); strings.Contains(string(rest), `"id":20`) || strings.Contains(string(rest), "gate_halted") {
 				t.Fatalf("HTTP 已取消请求 20 不得因无关兄弟熔断吐出响应帧: %s", rest)
+			}
+			<-haltedCh
+			if !rig.gate.IsHalted() {
+				t.Fatal("HTTP 期望兄弟熔断已生效")
 			}
 			return nil
 		})

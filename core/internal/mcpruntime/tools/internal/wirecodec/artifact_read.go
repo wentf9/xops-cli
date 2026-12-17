@@ -8,6 +8,7 @@ import (
 	"github.com/wentf9/xops-cli/core/domain/pathalg"
 	"github.com/wentf9/xops-cli/core/domain/security"
 	"github.com/wentf9/xops-cli/core/internal/gate"
+	"github.com/wentf9/xops-cli/core/internal/mcpruntime/internal/session"
 	"github.com/wentf9/xops-cli/core/internal/mcpruntime/protocol"
 	"github.com/wentf9/xops-cli/core/ports"
 )
@@ -63,7 +64,7 @@ func ReadLocalExecArtifact(ctx context.Context, in ReadLocalExecArtifactInput) (
 	if ctx == nil {
 		return protocol.CallToolResult{}, ports.ErrNilContext
 	}
-	prep, err := prepareArtifactRead(in)
+	prep, err := prepareArtifactRead(ctx, in)
 	if err != nil {
 		return protocol.CallToolResult{}, err
 	}
@@ -105,12 +106,12 @@ func ReadLocalExecArtifact(ctx context.Context, in ReadLocalExecArtifactInput) (
 	})
 }
 
-func prepareArtifactRead(in ReadLocalExecArtifactInput) (preparedArtifactRead, error) {
+func prepareArtifactRead(ctx context.Context, in ReadLocalExecArtifactInput) (preparedArtifactRead, error) {
 	if in.Gate == nil {
 		return preparedArtifactRead{}, fmt.Errorf("%w: Gate must not be nil", protocol.ErrInvalidParams)
 	}
 	if in.Gate.IsHalted() {
-		return preparedArtifactRead{}, gate.ErrGateHalted
+		return preparedArtifactRead{}, session.GateHaltedOrClientCancelErr(ctx)
 	}
 	dest, err := parseArtifactDest(in.ArtifactID)
 	if err != nil {

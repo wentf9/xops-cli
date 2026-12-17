@@ -276,7 +276,7 @@ func getNodeAuthorized(
 	qReq ucinv.QueryRequest,
 ) (protocol.CallToolResult, error) {
 	if g.IsHalted() {
-		return protocol.CallToolResult{}, gate.ErrGateHalted
+		return protocol.CallToolResult{}, gateHaltedOrClientCancelErr(ctx)
 	}
 	if _, err := inventory.ParseNodeID(rawID); err != nil {
 		return protocol.CallToolResult{}, fmt.Errorf("%w: %w", protocol.ErrInvalidParams, err)

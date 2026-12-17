@@ -465,10 +465,10 @@ func assertHaltedBlocksCachedIdemListsAndCallToolTail(t *testing.T, ctx context.
 	}, algebraic.None[security.RiskLevel](), ports.DeniedApprovalPort()); !errors.Is(err, gate.ErrGateHalted) {
 		t.Fatalf("Halted 后缓存 request_id 命中必须返 ErrGateHalted，实际=%v", err)
 	}
-	if _, err := rig.reg.guiListSessions(); !errors.Is(err, gate.ErrGateHalted) {
+	if _, err := rig.reg.guiListSessions(ctx); !errors.Is(err, gate.ErrGateHalted) {
 		t.Fatalf("Halted 后空 guiListSessions 必须返 ErrGateHalted，实际=%v", err)
 	}
-	if _, err := rig.reg.tunnelList(); !errors.Is(err, gate.ErrGateHalted) {
+	if _, err := rig.reg.tunnelList(ctx); !errors.Is(err, gate.ErrGateHalted) {
 		t.Fatalf("Halted 后空 tunnelList 必须返 ErrGateHalted，实际=%v", err)
 	}
 

@@ -71,7 +71,7 @@ func (r *Registry) callGUI(ctx context.Context, rawArgs jsontext.Value, approver
 	case "inspect_session", "close_session":
 		return r.guiManageSession(ctx, args)
 	case "list_sessions":
-		return r.guiListSessions()
+		return r.guiListSessions(ctx)
 	default:
 		return protocol.CallToolResult{}, fmt.Errorf("%w: unknown action %s for MCP tool %s", protocol.ErrInvalidParams, args.Action, protocol.ToolNameGUI)
 	}
@@ -172,17 +172,24 @@ func (r *Registry) recordGUISessionStartResult(
 		targetBinding: targetBinding,
 		traceID:       toolutil.DeriveTunnelTTLTraceID(ctx, tok),
 	}
-	if regErr := r.registerGUISessionAndTTL(info.Handle, meta, ttlSec, res, lease); regErr != nil {
+	if regErr := r.registerGUISessionAndTTL(ctx, info.Handle, meta, ttlSec, res, lease); regErr != nil {
 		_ = r.guiOps.CloseGUISession(context.WithoutCancel(ctx), info.Handle)
 		return protocol.CallToolResult{}, r.handleClosedOrHalted(regErr)
 	}
 	return res, nil
 }
 
-func (r *Registry) registerGUISessionAndTTL(h plan.ManagedHandle[plan.KindTunnel], meta *guiMetaRecord, ttlSec uint64, res protocol.CallToolResult, lease *toolutil.HandleIdemLease) error {
+func (r *Registry) registerGUISessionAndTTL(
+	ctx context.Context,
+	h plan.ManagedHandle[plan.KindTunnel],
+	meta *guiMetaRecord,
+	ttlSec uint64,
+	res protocol.CallToolResult,
+	lease *toolutil.HandleIdemLease,
+) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if err := r.closedOrHaltedErrLocked(); err != nil {
+	if err := r.closedOrHaltedErrLocked(ctx); err != nil {
 		return err
 	}
 	tok, evictedKey, evicted := toolutil.StoreHandleMapWithEvict(r.guiHandles, r.maxHandles, h)
@@ -191,7 +198,7 @@ func (r *Registry) registerGUISessionAndTTL(h plan.ManagedHandle[plan.KindTunnel
 	}
 	meta.item.HandleToken = tok
 	r.guiMeta[tok] = meta
-	if err := r.scheduleGUITTLLocked(meta, ttlSec); err != nil {
+	if err := r.scheduleGUITTLLocked(ctx, meta, ttlSec); err != nil {
 		delete(r.guiHandles, tok)
 		delete(r.guiMeta, tok)
 		return err
@@ -225,9 +232,9 @@ func (r *Registry) guiManageSession(ctx context.Context, args guiArgs) (protocol
 	return wirecodec.EncodeGUISessionInspectResult(h.String(), st)
 }
 
-func (r *Registry) guiListSessions() (protocol.CallToolResult, error) {
+func (r *Registry) guiListSessions(ctx context.Context) (protocol.CallToolResult, error) {
 	r.mu.Lock()
-	if err := r.closedOrHaltedErrLocked(); err != nil {
+	if err := r.closedOrHaltedErrLocked(ctx); err != nil {
 		r.mu.Unlock()
 		return protocol.CallToolResult{}, r.handleClosedOrHalted(err)
 	}

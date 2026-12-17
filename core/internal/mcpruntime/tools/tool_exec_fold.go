@@ -56,14 +56,14 @@ func (r *Registry) runExecSingleWithFold(
 		return protocol.CallToolResult{}, err
 	}
 	if p.reqMode == toolutil.SpillModeRemoteCache {
-		spillRes, execErr := r.session.ExecWithSpill(ctx, execReq, ucsess.RemoteSpillSpec{Enabled: true, MaxInlineBytes: p.maxInline})
-		if err := r.checkExecOutcomeError(spillRes.Outcome, execErr); err != nil {
+		spillRes, execErr := r.execOps.ExecWithSpill(ctx, execReq, ucsess.RemoteSpillSpec{Enabled: true, MaxInlineBytes: p.maxInline})
+		if err := r.checkExecOutcomeError(ctx, spillRes.Outcome, execErr); err != nil {
 			return protocol.CallToolResult{}, err
 		}
 		return toolutil.FinalizeRemoteSpillResult(execReq.NodeID, spillRes, p.stdout, p.stderr, p.maxInline)
 	}
-	out, execErr := r.session.Exec(ctx, execReq)
-	if err := r.checkExecOutcomeError(out, execErr); err != nil {
+	out, execErr := r.execOps.Exec(ctx, execReq)
+	if err := r.checkExecOutcomeError(ctx, out, execErr); err != nil {
 		return protocol.CallToolResult{}, err
 	}
 	return toolutil.FinalizeLocalOrTruncateResult(toolutil.LocalSpillFinalizeInput{
@@ -88,14 +88,14 @@ func (r *Registry) runExecPrivilegedWithFold(
 		return protocol.CallToolResult{}, err
 	}
 	if p.reqMode == toolutil.SpillModeRemoteCache {
-		spillRes, execErr := r.session.ExecPrivilegedWithSpill(ctx, privReq, ucsess.RemoteSpillSpec{Enabled: true, MaxInlineBytes: p.maxInline})
-		if err := r.checkExecOutcomeError(spillRes.Outcome, execErr); err != nil {
+		spillRes, execErr := r.execOps.ExecPrivilegedWithSpill(ctx, privReq, ucsess.RemoteSpillSpec{Enabled: true, MaxInlineBytes: p.maxInline})
+		if err := r.checkExecOutcomeError(ctx, spillRes.Outcome, execErr); err != nil {
 			return protocol.CallToolResult{}, err
 		}
 		return toolutil.FinalizeRemoteSpillResult(privReq.NodeID, spillRes, p.stdout, p.stderr, p.maxInline)
 	}
-	out, execErr := r.session.ExecPrivileged(ctx, privReq)
-	if err := r.checkExecOutcomeError(out, execErr); err != nil {
+	out, execErr := r.execOps.ExecPrivileged(ctx, privReq)
+	if err := r.checkExecOutcomeError(ctx, out, execErr); err != nil {
 		return protocol.CallToolResult{}, err
 	}
 	return toolutil.FinalizeLocalOrTruncateResult(toolutil.LocalSpillFinalizeInput{

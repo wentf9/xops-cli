@@ -434,14 +434,16 @@ func (s *Server) OnGateHalted(cause error) {
 	if s == nil || !s.valid {
 		return
 	}
-	if s.registry != nil {
-		s.registry.ClearTrackedHandles()
-	}
 	haltCause := gate.ErrGateHalted
 	if cause != nil && !errors.Is(cause, gate.ErrGateHalted) {
 		haltCause = fmt.Errorf("%w: %w", gate.ErrGateHalted, cause)
 	}
+	// Close sessions before clearing tracked handles so halt notifications never wait
+	// behind registry handle cleanup.
 	s.sessionStore.CloseAll(haltCause)
+	if s.registry != nil {
+		s.registry.ClearTrackedHandles()
+	}
 }
 
 // DefaultCoreToolNames returns the canonical 6 headless core MCP tools (gui excluded).

@@ -30,6 +30,7 @@ type httpPostFrameSink struct {
 	acceptSSE    bool
 	wantsSSEOnly bool
 	mode         httpPostSinkMode
+	startedSSE   bool
 }
 
 func newHTTPPostFrameSink(w http.ResponseWriter, r *http.Request, sessionID string) *httpPostFrameSink {
@@ -68,6 +69,11 @@ func (f *httpPostFrameSink) SendFrame(ctx context.Context, canonicalJSON []byte)
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+	}
 	if f.mode == httpPostModeClosed || f.w == nil || f.flusher == nil || !f.acceptSSE {
 		return ports.ErrApprovalChannelUnavailable
 	}
@@ -90,6 +96,11 @@ func (f *httpPostFrameSink) SendKeepalive(ctx context.Context) error {
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+	}
 	if f.mode != httpPostModeStreamingSSE || f.w == nil || f.flusher == nil {
 		return ports.ErrApprovalChannelUnavailable
 	}
@@ -128,14 +139,37 @@ func (f *httpPostFrameSink) Close() {
 	f.mu.Unlock()
 }
 
-func (f *httpPostFrameSink) isStreaming() bool {
+func (f *httpPostFrameSink) FinishHTTPJSONError(status int, code, msg string, halted bool) {
+	if f == nil {
+		return
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.mode != httpPostModeBuffered || f.startedSSE || f.w == nil {
+		return
+	}
+	f.mode = httpPostModeClosed
+	writeHTTPJSONError(f.w, status, code, msg, halted)
+}
+
+func (f *httpPostFrameSink) hasStartedSSE() bool {
 	if f == nil {
 		return false
 	}
 	f.mu.Lock()
-	streaming := f.mode == httpPostModeStreamingSSE
+	started := f.startedSSE
 	f.mu.Unlock()
-	return streaming
+	return started
+}
+
+func (f *httpPostFrameSink) isClosed() bool {
+	if f == nil {
+		return true
+	}
+	f.mu.Lock()
+	closed := f.mode == httpPostModeClosed
+	f.mu.Unlock()
+	return closed
 }
 
 func (f *httpPostFrameSink) upgradeToSSELocked() {
@@ -145,6 +179,7 @@ func (f *httpPostFrameSink) upgradeToSSELocked() {
 		f.w.Header().Set(headerMCPSessionID, f.sessionID)
 	}
 	f.w.WriteHeader(http.StatusOK)
+	f.startedSSE = true
 	f.mode = httpPostModeStreamingSSE
 }
 

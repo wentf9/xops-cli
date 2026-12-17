@@ -2,14 +2,12 @@ package toolutil
 
 import (
 	"fmt"
-	"strconv"
 	"strings"
 
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
 	"github.com/wentf9/xops-cli/core/domain/pathalg"
 	"github.com/wentf9/xops-cli/core/domain/plan"
 	"github.com/wentf9/xops-cli/core/domain/security"
-	"github.com/wentf9/xops-cli/core/internal/gate"
 	"github.com/wentf9/xops-cli/core/internal/mcpruntime/protocol"
 	"github.com/wentf9/xops-cli/core/internal/mcpruntime/tools/internal/wirecodec"
 	uctrans "github.com/wentf9/xops-cli/core/internal/usecase/transfer"
@@ -129,38 +127,6 @@ func BuildResumeSessionOptions(args TransferArgs, transferRoot algebraic.Option[
 		OverwritePolicy: ovPol, NoClobber: effNoClobber,
 		PreserveTimes: args.PreserveTimes, ExpectedAnchor: args.ExpectedAnchor, Perm: permOpt,
 	}, nil
-}
-
-func BuildRecoverAllGateRequest(
-	riskOpt algebraic.Option[security.RiskLevel],
-	approver ports.ApprovalPort,
-	pruneSuperseded bool,
-) (gate.GateRequest[security.CapTransfer], error) {
-	effRisk := security.RiskSafe
-	summary := "recover all transfer journals"
-	if pruneSuperseded {
-		effRisk = security.RiskModerate
-		summary = "recover and prune superseded transfer journals"
-	}
-	if rv, ok := riskOpt.Get(); ok {
-		effRisk = security.FoldRisks(effRisk, rv)
-	}
-	binding, err := security.NewOperationBinding(security.OperationBindingSpec{
-		Capability: security.CapabilityKindOf[security.CapTransfer](),
-		Tool:       protocol.ToolNameTransfer,
-		Action:     "recover_all",
-		Parameters: map[string]string{"prune_superseded": strconv.FormatBool(pruneSuperseded)},
-	})
-	if err != nil {
-		return algebraic.Zero[gate.GateRequest[security.CapTransfer]](), fmt.Errorf("%w: %w", protocol.ErrInvalidParams, err)
-	}
-	gReq, err := gate.NewGateRequest[security.CapTransfer](gate.GateRequestSpec[security.CapTransfer]{
-		Binding: binding, Risk: effRisk, ScopeSummary: summary, Approver: approver,
-	})
-	if err != nil {
-		return algebraic.Zero[gate.GateRequest[security.CapTransfer]](), fmt.Errorf("%w: %w", protocol.ErrInvalidParams, err)
-	}
-	return gReq, nil
 }
 
 func EncodeTransferHandleResult(info uctrans.TransferHandleInfo, includeHTTPStreamPath bool) (protocol.CallToolResult, error) {

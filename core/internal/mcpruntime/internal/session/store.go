@@ -43,6 +43,12 @@ func (f *NDJSONFrameSink) SendFrame(ctx context.Context, canonicalJSON []byte) e
 	copy(frame, canonicalJSON)
 	frame[len(canonicalJSON)] = '\n'
 	f.mu.Lock()
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			f.mu.Unlock()
+			return err
+		}
+	}
 	_, wErr := f.out.Write(frame)
 	f.mu.Unlock()
 	return wErr

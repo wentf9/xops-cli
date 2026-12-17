@@ -17,6 +17,7 @@ import (
 	"github.com/wentf9/xops-cli/core/domain/security"
 	"github.com/wentf9/xops-cli/core/events"
 	"github.com/wentf9/xops-cli/core/internal/gate"
+	"github.com/wentf9/xops-cli/core/internal/mcpruntime/internal/session"
 	"github.com/wentf9/xops-cli/core/internal/mcpruntime/protocol"
 	"github.com/wentf9/xops-cli/core/internal/mcpruntime/tools/internal/toolutil"
 	"github.com/wentf9/xops-cli/core/internal/mcpruntime/tools/internal/wirecodec"
@@ -158,7 +159,7 @@ func TestGUISession_TTLIdempotencyAndClosedRace(t *testing.T) {
 	if _, _, _, err := h.reg.guiIdem.Acquire(ctx, &h.reg.mu, "req-gui-ttl-1", "gui-spec-digest-1", ErrHandleNotFound); !errors.Is(err, ErrHandleNotFound) {
 		t.Fatalf("TTL 到期后 request_id 须返 ErrHandleNotFound，实际=%v", err)
 	}
-	afterList, _ := h.reg.guiListSessions()
+	afterList, _ := h.reg.guiListSessions(ctx)
 	if len(decodeToolResultMap(t, afterList)["sessions"].([]any)) != 0 {
 		t.Fatal("TTL 到期后 list_sessions 须为空")
 	}
@@ -203,7 +204,7 @@ func registerTestGUISessionWithTTL(t *testing.T, ctx context.Context, h *p2ToolH
 		targetBinding: mustTestManagedPolicyBinding(t, "n1"),
 		traceID:       toolutil.DeriveTunnelTTLTraceID(ctx, tok),
 	}
-	if err := h.reg.registerGUISessionAndTTL(guiH, meta, ttlSec, cachedRes, lease); err != nil {
+	if err := h.reg.registerGUISessionAndTTL(ctx, guiH, meta, ttlSec, cachedRes, lease); err != nil {
 		t.Fatalf("registerGUISessionAndTTL: %v", err)
 	}
 	return tok, expiresStr
@@ -218,7 +219,7 @@ func assertGUIIdemAndListBeforeExpiry(t *testing.T, ctx context.Context, h *p2To
 	if _, _, _, err := h.reg.guiIdem.Acquire(ctx, &h.reg.mu, reqID, "gui-spec-drift", ErrHandleNotFound); !errors.Is(err, protocol.ErrInvalidParams) {
 		t.Fatalf("漂移规格期望 ErrInvalidParams，实际=%v", err)
 	}
-	listRes, err := h.reg.guiListSessions()
+	listRes, err := h.reg.guiListSessions(ctx)
 	if err != nil {
 		t.Fatalf("guiListSessions: %v", err)
 	}
@@ -240,7 +241,7 @@ func assertClosedRegistryRejectsGUITTL(t *testing.T, ctx context.Context, h *p2T
 		item:          wirecodec.GUISessionItem{HandleToken: guiH2.String(), Target: "n1", SessionKind: "x11"},
 		targetBinding: mustTestManagedPolicyBinding(t, "n1"),
 	}
-	if err := h.reg.registerGUISessionAndTTL(guiH2, meta2, 60, protocol.CallToolResult{}, nil); !errors.Is(err, ports.ErrClosed) {
+	if err := h.reg.registerGUISessionAndTTL(ctx, guiH2, meta2, 60, protocol.CallToolResult{}, nil); !errors.Is(err, ports.ErrClosed) {
 		t.Fatalf("关闭后 registerGUISessionAndTTL 期望 ErrClosed，实际=%v", err)
 	}
 	h.reg.mu.Lock()
@@ -304,5 +305,61 @@ func TestCallTool_NodesListFilterAndResolved(t *testing.T) {
 	n0 := nodes[0].(map[string]any)
 	if n0["id"] != "edge-01" || n0["endpoint"] != "192.0.2.10:2222" || n0["user"] != "ops" {
 		t.Fatalf("CallTool include_resolved 摘要失配: %+v", n0)
+	}
+}
+
+func TestPureClientCancelPreservedOnSiblingGateHaltInToolInternalChecks(t *testing.T) {
+	defer goleak.VerifyNone(t)
+	h := newP2ToolHarness(t, false)
+	h.gate.Halt("sibling_audit_post_write", ports.ErrAuditPostWrite)
+
+	cancelCtx, cancelFn := context.WithCancelCause(context.Background())
+	defer cancelFn(nil)
+	cancelFn(session.ErrClientCancelled)
+
+	assertPureCancelNotHalted := func(label string, err error) {
+		t.Helper()
+		if !errors.Is(err, session.ErrClientCancelled) || errors.Is(err, gate.ErrGateHalted) {
+			t.Fatalf("%s expected ErrClientCancelled (NOT ErrGateHalted), got=%v", label, err)
+		}
+	}
+
+	_, err := h.reg.ptyList(cancelCtx)
+	assertPureCancelNotHalted("ptyList", err)
+	_, err = h.reg.tunnelList(cancelCtx)
+	assertPureCancelNotHalted("tunnelList", err)
+	_, err = h.reg.guiListSessions(cancelCtx)
+	assertPureCancelNotHalted("guiListSessions", err)
+
+	ptyH := mustTestPTYHandleForTools(t, h.rng, 1)
+	_, err = h.reg.registerPTYHandle(cancelCtx, ptyH, toolutil.PTYMeta{Target: "n1"})
+	assertPureCancelNotHalted("registerPTYHandle", err)
+
+	fwdH := mustTestTunnelHandle(t, h.rng, 1)
+	fwdMeta := &tunnelMetaRecord{kind: toolutil.TunnelKindForward, target: "n1", targetBinding: mustTestManagedPolicyBinding(t, "n1")}
+	err = h.reg.registerForwardAndTTL(cancelCtx, fwdH, fwdMeta, 30, protocol.CallToolResult{}, nil)
+	assertPureCancelNotHalted("registerForwardAndTTL", err)
+
+	guiH := mustTestTunnelHandle(t, h.rng, 2)
+	guiMeta := &guiMetaRecord{item: wirecodec.GUISessionItem{Target: "n1", SessionKind: "vnc"}, targetBinding: mustTestManagedPolicyBinding(t, "n1")}
+	err = h.reg.registerGUISessionAndTTL(cancelCtx, guiH, guiMeta, 30, protocol.CallToolResult{}, nil)
+	assertPureCancelNotHalted("registerGUISessionAndTTL", err)
+
+	_, code, err := h.reg.CallTool(cancelCtx, protocol.ToolNameNodes, jsontext.Value(`{"action":"get_node","id":"n1"}`), nil)
+	if code == protocol.CodeGateHalted || !errors.Is(err, session.ErrClientCancelled) || errors.Is(err, gate.ErrGateHalted) {
+		t.Fatalf("CallTool get_node pure client cancel expected ErrClientCancelled (code!=CodeGateHalted), got code=%d err=%v", code, err)
+	}
+
+	// Verify fail-closed: zero handles were registered while Gate is halted.
+	h.reg.mu.Lock()
+	totalHandles := len(h.reg.ptyHandles) + len(h.reg.tunnelHandles) + len(h.reg.guiHandles)
+	h.reg.mu.Unlock()
+	if totalHandles != 0 {
+		t.Fatalf("halted registry must remain fail-closed with 0 registered handles, got=%d", totalHandles)
+	}
+
+	// Contrast: uncancelled context still returns gate.ErrGateHalted.
+	if _, err := h.reg.ptyList(context.Background()); !errors.Is(err, gate.ErrGateHalted) {
+		t.Fatalf("uncancelled ptyList on halted Gate expected ErrGateHalted, got=%v", err)
 	}
 }

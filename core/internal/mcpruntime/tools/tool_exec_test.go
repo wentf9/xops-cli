@@ -103,7 +103,7 @@ func TestCheckExecOutcomeError_PreservesOutcomeUnknownNoRetrySemantics(t *testin
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			assertOutcomeUnknownError(t, reg.checkExecOutcomeError(tc.out, tc.execErr), tc.wantSubs)
+			assertOutcomeUnknownError(t, reg.checkExecOutcomeError(context.Background(), tc.out, tc.execErr), tc.wantSubs)
 		})
 	}
 }

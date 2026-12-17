@@ -28,7 +28,7 @@ func Import(
 		return protocol.CallToolResult{}, err
 	}
 	if g.IsHalted() {
-		return protocol.CallToolResult{}, gate.ErrGateHalted
+		return protocol.CallToolResult{}, gateHaltedOrClientCancelErr(ctx)
 	}
 	switch args.Action {
 	case "list_import_formats":

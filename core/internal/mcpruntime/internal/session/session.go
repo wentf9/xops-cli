@@ -2,15 +2,38 @@ package session
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/wentf9/xops-cli/core/conc"
+	"github.com/wentf9/xops-cli/core/internal/gate"
 	"github.com/wentf9/xops-cli/core/internal/mcpruntime/protocol"
 	"github.com/wentf9/xops-cli/core/ports"
 )
+
+// IsPureClientCancelCause reports whether ctxCause indicates a pure client-initiated
+// cancellation (ErrClientCancelled) rather than a Gate halt cancellation.
+func IsPureClientCancelCause(ctxCause error) bool {
+	return errors.Is(ctxCause, ErrClientCancelled) && !errors.Is(ctxCause, gate.ErrGateHalted)
+}
+
+// ClientCancelledErr returns the canonical wrapped error for a pure client cancellation.
+func ClientCancelledErr() error {
+	return fmt.Errorf("%w: %w", context.Canceled, ErrClientCancelled)
+}
+
+// GateHaltedOrClientCancelErr returns ClientCancelledErr when ctx carries a pure
+// client-initiated cancellation, otherwise gate.ErrGateHalted. MCP tool implementations
+// must route halted error returns through this canonical seam (enforced by xopsvet SG-23).
+func GateHaltedOrClientCancelErr(ctx context.Context) error {
+	if ctx != nil && IsPureClientCancelCause(context.Cause(ctx)) {
+		return ClientCancelledErr()
+	}
+	return gate.ErrGateHalted
+}
 
 //xops:opaque
 //xops:failclosed
@@ -19,6 +42,7 @@ type InflightEntry struct {
 	cancel            context.CancelCauseFunc
 	cancellable       bool
 	cancelledByClient atomic.Bool
+	cancelCause       atomic.Pointer[error]
 	cancelReason      string
 	valid             bool
 }
@@ -39,9 +63,40 @@ func (e *InflightEntry) WasCancelledByClient() bool {
 	return e.IsValid() && e.cancelledByClient.Load()
 }
 
+// CancelCause returns the first-caller cancel cause latched under Session.mu
+// (either ErrClientCancelled from CancelInflight or the Session.Close cause),
+// or nil if neither has cancelled this entry yet.
+func (e *InflightEntry) CancelCause() error {
+	if !e.IsValid() {
+		return nil
+	}
+	if p := e.cancelCause.Load(); p != nil {
+		return *p
+	}
+	return nil
+}
+
+func (e *InflightEntry) latchCancelCauseLocked(cause error) {
+	if e.cancelCause.Load() != nil {
+		return
+	}
+	c := cause
+	e.cancelCause.Store(&c)
+}
+
+func (e *InflightEntry) invokeLatchedCancel() {
+	if !e.IsValid() || e.cancel == nil {
+		return
+	}
+	if p := e.cancelCause.Load(); p != nil {
+		e.cancel(*p)
+	}
+}
+
 type pendingElicit struct {
 	respCh          chan protocol.Response
 	abortCh         chan error
+	cancelSend      context.CancelCauseFunc
 	responseClaimed bool
 }
 
@@ -269,18 +324,20 @@ func (s *Session) CancelInflight(id protocol.RequestID, reason string) bool {
 		return false
 	}
 	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return false
+	}
 	entry, ok := s.inflight[id]
 	if !ok || !entry.cancellable {
 		s.mu.Unlock()
 		return false
 	}
+	entry.latchCancelCauseLocked(ErrClientCancelled)
 	entry.cancelledByClient.Store(true)
 	entry.cancelReason = reason
-	cancel := entry.cancel
 	s.mu.Unlock()
-	if cancel != nil {
-		cancel(ErrClientCancelled)
-	}
+	entry.invokeLatchedCancel()
 	return true
 }
 
@@ -316,16 +373,27 @@ func (s *Session) AbortPendingElicits(cause error) {
 	if cause == nil {
 		cause = ErrSessionClosed
 	}
+	var cancelSends []context.CancelCauseFunc
 	s.mu.Lock()
 	if !s.elicitAborted {
 		s.elicitAborted = true
 		s.elicitAbortCause = cause
 	}
-	for id, pe := range s.pendingElicits {
-		delete(s.pendingElicits, id)
-		sendAbortNonBlocking(pe.abortCh, cause)
+	if len(s.pendingElicits) > 0 {
+		cancelSends = make([]context.CancelCauseFunc, 0, len(s.pendingElicits))
+		for id, pe := range s.pendingElicits {
+			delete(s.pendingElicits, id)
+			sendAbortNonBlocking(pe.abortCh, cause)
+			if pe.cancelSend != nil {
+				cancelSends = append(cancelSends, pe.cancelSend)
+				pe.cancelSend = nil
+			}
+		}
 	}
 	s.mu.Unlock()
+	for _, cancelSend := range cancelSends {
+		cancelSend(cause)
+	}
 }
 
 func (s *Session) Close(cause error) {
@@ -335,7 +403,10 @@ func (s *Session) Close(cause error) {
 	if cause == nil {
 		cause = ErrSessionClosed
 	}
-	var cancels []context.CancelCauseFunc
+	var (
+		sendCancels     []context.CancelCauseFunc
+		inflightEntries []*InflightEntry
+	)
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
@@ -344,22 +415,36 @@ func (s *Session) Close(cause error) {
 	s.closed = true
 	s.closeCause = cause
 	close(s.closeCh)
+	if len(s.pendingElicits) > 0 {
+		sendCancels = make([]context.CancelCauseFunc, 0, len(s.pendingElicits))
+	}
+	if len(s.inflight) > 0 {
+		inflightEntries = make([]*InflightEntry, 0, len(s.inflight))
+	}
 	for id, pe := range s.pendingElicits {
 		delete(s.pendingElicits, id)
 		sendAbortNonBlocking(pe.abortCh, cause)
+		if pe.cancelSend != nil {
+			sendCancels = append(sendCancels, pe.cancelSend)
+			pe.cancelSend = nil
+		}
 	}
-	if len(s.inflight) > 0 {
-		cancels = make([]context.CancelCauseFunc, 0, len(s.inflight))
-		for id, entry := range s.inflight {
-			delete(s.inflight, id)
-			if entry.cancel != nil {
-				cancels = append(cancels, entry.cancel)
-			}
+	for id, entry := range s.inflight {
+		delete(s.inflight, id)
+		if entry == nil {
+			continue
+		}
+		entry.latchCancelCauseLocked(cause)
+		if entry.cancel != nil {
+			inflightEntries = append(inflightEntries, entry)
 		}
 	}
 	s.mu.Unlock()
-	for _, cancel := range cancels {
-		cancel(cause)
+	for _, cancelSend := range sendCancels {
+		cancelSend(cause)
+	}
+	for _, entry := range inflightEntries {
+		entry.invokeLatchedCancel()
 	}
 }
 

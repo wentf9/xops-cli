@@ -52,7 +52,7 @@ func (r *Registry) validateStartControls(rawReqID string, ttlOpt algebraic.Optio
 }
 
 func (r *Registry) handleClosedOrHalted(err error) error {
-	if errors.Is(err, gate.ErrGateHalted) {
+	if errors.Is(err, gate.ErrGateHalted) || r.gate.IsHalted() {
 		r.ClearTrackedHandles()
 	}
 	return err
@@ -64,7 +64,7 @@ func (r *Registry) acquireIdemSlotChecked(ctx context.Context, tbl *toolutil.Han
 		return protocol.CallToolResult{}, false, lease, err
 	}
 	r.mu.Lock()
-	stErr := r.closedOrHaltedErrLocked()
+	stErr := r.closedOrHaltedErrLocked(ctx)
 	r.mu.Unlock()
 	if stErr != nil {
 		return protocol.CallToolResult{}, false, nil, r.handleClosedOrHalted(stErr)
@@ -76,9 +76,9 @@ func (r *Registry) acquireTunnelIdemSlot(ctx context.Context, reqID, specDigest 
 	return r.acquireIdemSlotChecked(ctx, r.tunnelIdem, reqID, specDigest)
 }
 
-func (r *Registry) tunnelList() (protocol.CallToolResult, error) {
+func (r *Registry) tunnelList(ctx context.Context) (protocol.CallToolResult, error) {
 	r.mu.Lock()
-	if err := r.closedOrHaltedErrLocked(); err != nil {
+	if err := r.closedOrHaltedErrLocked(ctx); err != nil {
 		r.mu.Unlock()
 		return protocol.CallToolResult{}, r.handleClosedOrHalted(err)
 	}
@@ -117,9 +117,9 @@ func (r *Registry) markGUIHandleClosedLocked(tok string) {
 	}
 }
 
-func (r *Registry) closedOrHaltedErrLocked() error {
+func (r *Registry) closedOrHaltedErrLocked(ctx context.Context) error {
 	if r.gate.IsHalted() {
-		return gate.ErrGateHalted
+		return gateHaltedOrClientCancelErr(ctx)
 	}
 	if r.closed {
 		return ports.ErrClosed
@@ -156,7 +156,7 @@ func registerTunnelHandleAndTTL[K plan.HandleKind](
 ) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if err := r.closedOrHaltedErrLocked(); err != nil {
+	if err := r.closedOrHaltedErrLocked(ctx); err != nil {
 		return err
 	}
 	var tok string
@@ -169,7 +169,7 @@ func registerTunnelHandleAndTTL[K plan.HandleKind](
 		}
 		meta.handleToken, meta.traceID = tok, toolutil.DeriveTunnelTTLTraceID(ctx, tok)
 		r.tunnelMeta[tok] = meta
-		if err := r.scheduleTunnelTTLLocked(meta, ttlSec); err != nil {
+		if err := r.scheduleTunnelTTLLocked(ctx, meta, ttlSec); err != nil {
 			delete(handles, tok)
 			delete(r.tunnelMeta, tok)
 			return err
@@ -179,22 +179,22 @@ func registerTunnelHandleAndTTL[K plan.HandleKind](
 	return nil
 }
 
-func (r *Registry) scheduleTrackedTTLLocked(ttlSec uint64, onExpire func(context.Context)) (*toolutil.TTLStopper, error) {
+func (r *Registry) scheduleTrackedTTLLocked(ctx context.Context, ttlSec uint64, onExpire func(context.Context)) (*toolutil.TTLStopper, error) {
 	if ttlSec == 0 || r.clock == nil {
 		return nil, nil
 	}
-	if err := r.closedOrHaltedErrLocked(); err != nil {
+	if err := r.closedOrHaltedErrLocked(ctx); err != nil {
 		return nil, err
 	}
 	return toolutil.ScheduleTTLTimer(&r.ttlNursery, r.clock, ttlSec, onExpire)
 }
 
-func (r *Registry) scheduleTunnelTTLLocked(meta *tunnelMetaRecord, ttlSec uint64) error {
+func (r *Registry) scheduleTunnelTTLLocked(ctx context.Context, meta *tunnelMetaRecord, ttlSec uint64) error {
 	if meta == nil {
 		return nil
 	}
 	kind, tok, reqID, targetBinding, tid := meta.kind, meta.handleToken, meta.requestID, meta.targetBinding, meta.traceID
-	stopper, err := r.scheduleTrackedTTLLocked(ttlSec, func(nCtx context.Context) {
+	stopper, err := r.scheduleTrackedTTLLocked(ctx, ttlSec, func(nCtx context.Context) {
 		r.expireTunnelHandle(nCtx, kind, tok, reqID, targetBinding, ttlSec, tid)
 	})
 	if err == nil {
@@ -203,12 +203,12 @@ func (r *Registry) scheduleTunnelTTLLocked(meta *tunnelMetaRecord, ttlSec uint64
 	return err
 }
 
-func (r *Registry) scheduleGUITTLLocked(meta *guiMetaRecord, ttlSec uint64) error {
+func (r *Registry) scheduleGUITTLLocked(ctx context.Context, meta *guiMetaRecord, ttlSec uint64) error {
 	if meta == nil {
 		return nil
 	}
 	tok, kind, reqID, targetBinding, tid := meta.item.HandleToken, meta.item.SessionKind, meta.item.RequestID, meta.targetBinding, meta.traceID
-	stopper, err := r.scheduleTrackedTTLLocked(ttlSec, func(nCtx context.Context) {
+	stopper, err := r.scheduleTrackedTTLLocked(ctx, ttlSec, func(nCtx context.Context) {
 		r.expireGUIHandle(nCtx, tok, kind, reqID, targetBinding, ttlSec, tid)
 	})
 	if err == nil {

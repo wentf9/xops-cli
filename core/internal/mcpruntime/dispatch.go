@@ -99,6 +99,9 @@ func (s *Server) dispatchSessionRequest(
 	id := req.ID()
 	if s.gate.IsHalted() {
 		s.registry.ClearTrackedHandles()
+		if isPureClientCancelCause(context.Cause(ctx)) {
+			return protocol.Response{}, fmt.Errorf("%w: %w", context.Canceled, session.ErrClientCancelled)
+		}
 		return gateHaltedResponse(algebraic.Some(id))
 	}
 	switch req.Method() {
@@ -223,9 +226,11 @@ func (s *Server) handleToolsCall(ctx context.Context, id protocol.RequestID, par
 	}
 	callRes, rpcCode, err := s.registry.CallToolWithMeta(ctx, p.Name, p.Arguments, meta)
 	if rpcCode == protocol.CodeGateHalted || isGateHaltedErr(err) {
+		s.registry.ClearTrackedHandles()
 		return gateHaltedResponse(algebraic.Some(id))
 	}
-	if err == nil && s.gate.IsHalted() {
+	if s.gate.IsHalted() && !isClientCancelErr(err, context.Cause(ctx)) {
+		s.registry.ClearTrackedHandles()
 		return gateHaltedResponse(algebraic.Some(id))
 	}
 	if err != nil && errors.Is(err, protocol.ErrToolNotFound) {
@@ -256,6 +261,21 @@ func isGateHaltedErr(err error) bool {
 
 func isGateHaltedResponse(resp protocol.Response) bool {
 	return resp.Error != nil && resp.Error.Code == protocol.CodeGateHalted
+}
+
+func isPureClientCancelCause(ctxCause error) bool {
+	return session.IsPureClientCancelCause(ctxCause)
+}
+
+func isHaltedCancelCause(ctxCause, entryCause error) bool {
+	return errors.Is(ctxCause, gate.ErrGateHalted) || errors.Is(entryCause, gate.ErrGateHalted)
+}
+
+func isClientCancelErr(err, ctxCause error) bool {
+	if isGateHaltedErr(err) || errors.Is(ctxCause, gate.ErrGateHalted) {
+		return false
+	}
+	return isPureClientCancelCause(ctxCause) || errors.Is(err, session.ErrClientCancelled)
 }
 
 func protocolErrorResponse(id algebraic.Option[protocol.RequestID], err error) (protocol.Response, error) {

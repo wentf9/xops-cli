@@ -283,9 +283,25 @@ func (s *Server) lookupHTTPSession(r *http.Request) (*session.Session, int, erro
 	}
 	sess, ok := s.getHTTPSession(given)
 	if !ok || sess.IsClosed() {
+		if ok && sess != nil && errors.Is(sess.CloseCause(), gate.ErrGateHalted) {
+			return nil, http.StatusServiceUnavailable, gate.ErrGateHalted
+		}
 		return nil, http.StatusNotFound, errors.New("Mcp-Session-Id session does not exist or is closed")
 	}
 	return sess, 0, nil
+}
+
+func (s *Server) writeHTTPLookupSessionErr(w http.ResponseWriter, statusCode int, sessErr error) {
+	if s.IsClosed() {
+		writeHTTPJSONError(w, http.StatusServiceUnavailable, "server_closed", ErrServerClosed.Error(), false)
+		return
+	}
+	if s.gate.IsHalted() || errors.Is(sessErr, gate.ErrGateHalted) {
+		s.registry.ClearTrackedHandles()
+		writeHTTPJSONError(w, http.StatusServiceUnavailable, "gate_halted", gate.ErrGateHalted.Error(), true)
+		return
+	}
+	writeHTTPJSONError(w, statusCode, "invalid_session", sessErr.Error(), false)
 }
 
 func (s *Server) checkSessionWritable() error {

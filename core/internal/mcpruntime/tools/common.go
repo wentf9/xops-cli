@@ -101,7 +101,12 @@ func (r *Registry) CloseEphemeralHandles(ctx context.Context) {
 	clear(r.muxHandles)
 	clear(r.transfers)
 	ttlN := r.detachTTLTimersLocked()
+	draining := r.drainingTTLs
+	r.drainingTTLs = nil
 	r.mu.Unlock()
+	for _, n := range draining {
+		_ = n.Close()
+	}
 	if ttlN != nil {
 		_ = ttlN.Close()
 	}
@@ -145,9 +150,16 @@ func (r *Registry) ClearTrackedHandles() {
 	clear(r.muxHandles)
 	clear(r.transfers)
 	ttlN := r.detachTTLTimersLocked()
+	if ttlN != nil {
+		r.drainingTTLs = append(r.drainingTTLs, ttlN)
+	}
 	r.mu.Unlock()
 	if ttlN != nil {
-		_ = ttlN.Close()
+		// Cancel without blocking on wg.Wait(): ClearTrackedHandles can be invoked
+		// synchronously from inside a ttlNursery expiry callback via Gate.triggerHalt ->
+		// Server.OnGateHalted (or while holding Gate.haltOnce as an expiry callback waits
+		// to enter Gate.triggerHalt). CloseEphemeralHandles drains canceled nurseries.
+		ttlN.Cancel(nil)
 	}
 }
 
