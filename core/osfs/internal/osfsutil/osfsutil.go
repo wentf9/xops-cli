@@ -27,6 +27,31 @@ const (
 	DefaultDirPerm  fs.FileMode = 0o700
 )
 
+// ErrPostRenameSync indicates that a rename succeeded on disk, but syncing the
+// parent directory afterward failed. Underlying OS errors are intentionally not
+// unwrapped so callers cannot misclassify an applied rename as NotApplied.
+var ErrPostRenameSync = errors.New("osfs: post-rename parent directory sync failed")
+
+type postRenameSyncError struct {
+	detail string
+}
+
+func (e *postRenameSyncError) Error() string {
+	if e == nil || e.detail == "" {
+		return ErrPostRenameSync.Error()
+	}
+	return ErrPostRenameSync.Error() + ": " + e.detail
+}
+
+func (e *postRenameSyncError) Unwrap() error { return ErrPostRenameSync }
+
+func WrapPostRenameSyncError(err error) error {
+	if err == nil {
+		return nil
+	}
+	return &postRenameSyncError{detail: err.Error()}
+}
+
 type ErrMapPair struct {
 	Src error
 	Out error
@@ -94,7 +119,7 @@ func IsAlreadyNormalizedError(err error) bool {
 	return slices.ContainsFunc([]error{
 		ports.ErrNotFound, ports.ErrAlreadyExists, ports.ErrPermissionDenied, ports.ErrNotRegularFile,
 		ports.ErrSymlinkRejected, ports.ErrLimitExceeded, ports.ErrLockBusy, ports.ErrHandleExpired,
-		ports.ErrInvalidArgument, ports.ErrUnsupported, context.Canceled, context.DeadlineExceeded,
+		ports.ErrInvalidArgument, ports.ErrUnsupported, ErrPostRenameSync, context.Canceled, context.DeadlineExceeded,
 	}, func(t error) bool { return errors.Is(err, t) })
 }
 

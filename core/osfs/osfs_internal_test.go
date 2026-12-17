@@ -5,7 +5,9 @@ import (
 	"context"
 	"errors"
 	"io"
+	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -43,6 +45,7 @@ func TestBorrowedHandleExpirySentinels(t *testing.T) {
 	assertHandleExpired(t, "rootHandle.WriteChunk", err)
 	assertHandleExpired(t, "rootHandle.Rename", r.Rename(dest, dest))
 	assertHandleExpired(t, "rootHandle.AppendLine", r.AppendLine(dest, 0o600, []byte("x")))
+	assertHandleExpired(t, "rootHandle.AppendLineExisting", r.AppendLineExisting(dest, 0o600, []byte("x")))
 	_, err = r.Stat(dest)
 	assertHandleExpired(t, "rootHandle.Stat", err)
 	_, err = r.Lstat(dest)
@@ -156,5 +159,131 @@ func TestUnknownSocketPeerPolicyFailsClosed(t *testing.T) {
 		return nil
 	}); !errors.Is(err, ports.ErrInvalidArgument) || called {
 		t.Fatalf("未知 PeerPolicy 须返回 ErrInvalidArgument 且禁执行回调: err=%v called=%v", err, called)
+	}
+}
+
+type failFirstSyncOSFile struct {
+	*os.File
+	failed bool
+}
+
+func (f *failFirstSyncOSFile) Sync() error {
+	if !f.failed {
+		f.failed = true
+		return errors.New("simulated EIO on fsync")
+	}
+	return f.File.Sync()
+}
+
+func TestAppendLineRealOSFileRollbackOnSyncError(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows FILE_APPEND_DATA without FILE_WRITE_DATA forbids SetEndOfFile on append handle")
+	}
+	dir := t.TempDir()
+	rootDir, err := pathalg.ParseLocalDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dest, err := pathalg.ParseLocalRootedDest("wal.log")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := NewScopedRootFS().WithRoot(rootDir, func(root ports.RootHandle) error {
+		return root.AppendLine(dest, 0o600, []byte(`{"seq":1}`))
+	}); err != nil {
+		t.Fatalf("initial AppendLine: %v", err)
+	}
+	osRoot, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = osRoot.Close() }()
+	f, err := openLeafInRootOS(osRoot, dest, leafOpAppend, 0o600)
+	if err != nil {
+		t.Fatalf("openLeafInRootOS(append): %v", err)
+	}
+	w := &failFirstSyncOSFile{File: f}
+	if err := osfsutil.WriteAndSyncClose(w, []byte("{\"seq\":2}\n"), nil); err == nil {
+		t.Fatal("expected sync failure")
+	}
+	got, err := os.ReadFile(filepath.Join(dir, "wal.log"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != "{\"seq\":1}\n" {
+		t.Fatalf("real OS append fd rollback failed: got=%q, want %q", string(got), "{\"seq\":1}\n")
+	}
+}
+
+type failSyncAndTruncateOSFile struct {
+	*os.File
+}
+
+func (f *failSyncAndTruncateOSFile) Sync() error { return errors.New("simulated EIO on fsync") }
+func (f *failSyncAndTruncateOSFile) Truncate(int64) error {
+	return os.ErrPermission
+}
+
+func TestAppendLineExistingAndFallbackRollbackTruncate(t *testing.T) {
+	dir := t.TempDir()
+	rootDir, err := pathalg.ParseLocalDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dest, err := pathalg.ParseLocalRootedDest("wal.log")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sfs := NewScopedRootFS()
+	if err := sfs.WithRoot(rootDir, func(root ports.RootHandle) error {
+		if aErr := AppendLineExisting(root, dest, 0o600, []byte(`{"seq":2}`)); !errors.Is(aErr, ports.ErrNotFound) {
+			t.Fatalf("AppendLineExisting(missing) = %v, want ErrNotFound", aErr)
+		}
+		if _, stErr := os.Stat(filepath.Join(dir, "wal.log")); !errors.Is(stErr, os.ErrNotExist) {
+			t.Fatalf("AppendLineExisting(missing) must NOT create file: %v", stErr)
+		}
+		if aErr := root.AppendLine(dest, 0o600, []byte(`{"seq":1}`)); aErr != nil {
+			t.Fatalf("AppendLine(create): %v", aErr)
+		}
+		if aErr := AppendLineExisting(root, dest, 0o600, []byte(`{"seq":2}`)); aErr != nil {
+			t.Fatalf("AppendLineExisting(existing): %v", aErr)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(filepath.Join(dir, "wal.log"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := "{\"seq\":1}\n{\"seq\":2}\n"
+	if string(raw) != want {
+		t.Fatalf("AppendLineExisting content = %q, want %q", string(raw), want)
+	}
+
+	// Simulate Windows append-only handle where Truncate returns ErrPermission, verifying fallback RW rollback.
+	osRoot, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = osRoot.Close() }()
+	rh := &rootHandle{root: osRoot}
+	rh.active.Store(true)
+	f, err := openLeafInRootOS(osRoot, dest, leafOpAppendExisting, 0o600)
+	if err != nil {
+		t.Fatalf("openLeafInRootOS(appendExisting): %v", err)
+	}
+	w := &failSyncAndTruncateOSFile{File: f}
+	if err := osfsutil.WriteAndSyncCloseWithRollback(w, []byte("{\"seq\":3}\n"), nil, func(origSize int64) {
+		rh.rollbackAppendTruncate(dest, origSize)
+	}); err == nil {
+		t.Fatal("expected sync failure")
+	}
+	after, err := os.ReadFile(filepath.Join(dir, "wal.log"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(after) != want {
+		t.Fatalf("fallback RW rollback failed: got=%q, want %q", string(after), want)
 	}
 }

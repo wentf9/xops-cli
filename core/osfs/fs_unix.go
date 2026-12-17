@@ -29,11 +29,15 @@ func localPathToNativeOS(kind pathalg.LocalPathKind, raw string) (string, error)
 }
 func unlockFileOS(f *os.File) error { return flockFileUnix(f, unix.LOCK_UN) }
 func openLeafInRootOS(root *os.Root, dest pathalg.LocalRootedDest, op rootLeafOp, perm fs.FileMode) (*os.File, error) {
-	flags := [7]int{
-		unix.O_RDONLY | unix.O_NONBLOCK, unix.O_RDWR | unix.O_CREAT | unix.O_EXCL,
-		unix.O_WRONLY | unix.O_CREAT | unix.O_APPEND | unix.O_NONBLOCK,
-		unix.O_RDWR | unix.O_CREAT | unix.O_NONBLOCK, unix.O_RDONLY | unix.O_NONBLOCK,
-		unix.O_RDWR | unix.O_NONBLOCK, unix.O_RDWR | unix.O_CREAT | unix.O_NONBLOCK,
+	flags := [8]int{
+		leafOpRead:           unix.O_RDONLY | unix.O_NONBLOCK,
+		leafOpCreateExcl:     unix.O_RDWR | unix.O_CREAT | unix.O_EXCL,
+		leafOpAppend:         unix.O_WRONLY | unix.O_CREAT | unix.O_APPEND | unix.O_NONBLOCK,
+		leafOpAppendExisting: unix.O_WRONLY | unix.O_APPEND | unix.O_NONBLOCK,
+		leafOpWriteChunk:     unix.O_RDWR | unix.O_CREAT | unix.O_NONBLOCK,
+		leafOpLockRO:         unix.O_RDONLY | unix.O_NONBLOCK,
+		leafOpLockRW:         unix.O_RDWR | unix.O_NONBLOCK,
+		leafOpLockCreate:     unix.O_RDWR | unix.O_CREAT | unix.O_NONBLOCK,
 	}
 	return openLeafInRootUnix(root, dest, flags[op], perm)
 }

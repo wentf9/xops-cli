@@ -203,6 +203,12 @@ type SyncCloseWriter interface {
 	Close() error
 }
 
+type AppendSyncCloseWriter interface {
+	SyncCloseWriter
+	Stat() (fs.FileInfo, error)
+	Truncate(size int64) error
+}
+
 func CopyChunkAt(w io.WriteSeeker, offset int64, r io.Reader, length int64) (int64, error) {
 	if length == 0 {
 		return 0, nil
@@ -217,7 +223,23 @@ func CopyChunkAt(w io.WriteSeeker, offset int64, r io.Reader, length int64) (int
 	return written, err
 }
 
-func WriteAndSyncClose(w SyncCloseWriter, frame []byte) error {
+//xops:syncclosure
+func WriteAndSyncClose(w AppendSyncCloseWriter, frame []byte, syncParent func() error) error {
+	return WriteAndSyncCloseWithRollback(w, frame, syncParent, nil)
+}
+
+//xops:syncclosure
+func WriteAndSyncCloseWithRollback(
+	w AppendSyncCloseWriter,
+	frame []byte,
+	syncParent func() error,
+	rollbackTruncate func(origSize int64),
+) error {
+	st, stErr := w.Stat()
+	if stErr != nil {
+		return MapOSError(errors.Join(stErr, w.Close()))
+	}
+	origSize := st.Size()
 	var err error
 	if n, wErr := w.Write(frame); wErr != nil {
 		err = wErr
@@ -226,7 +248,32 @@ func WriteAndSyncClose(w SyncCloseWriter, frame []byte) error {
 	} else {
 		err = w.Sync()
 	}
-	return MapOSError(errors.Join(err, w.Close()))
+	if err != nil {
+		truncErr := w.Truncate(origSize)
+		if truncErr == nil {
+			_ = w.Sync()
+		}
+		closeErr := w.Close()
+		if truncErr != nil && rollbackTruncate != nil {
+			rollbackTruncate(origSize)
+		}
+		return MapOSError(errors.Join(err, closeErr))
+	}
+	if closeErr := w.Close(); closeErr != nil {
+		if rollbackTruncate != nil {
+			rollbackTruncate(origSize)
+		}
+		return MapOSError(closeErr)
+	}
+	if origSize == 0 && syncParent != nil {
+		if pErr := syncParent(); pErr != nil {
+			if rollbackTruncate != nil {
+				rollbackTruncate(origSize)
+			}
+			return pErr
+		}
+	}
+	return nil
 }
 
 func CheckLockArgs(activeDestErr error, mode ports.LockMode, fnNil bool) error {

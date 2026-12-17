@@ -205,7 +205,46 @@ func (h *rootHandle) writeScopedFile(f *os.File, writeDest, renameTarget pathalg
 	}, func(w io.Writer) error { return fn(w) })
 }
 
+// ExistingLineAppender is an optional RootHandle capability that appends a line
+// strictly to an existing regular file without O_CREAT / FILE_OPEN_IF.
+type ExistingLineAppender interface {
+	AppendLineExisting(dest pathalg.LocalRootedDest, perm fs.FileMode, line []byte) error
+}
+
+// AppendLineExisting appends line only if dest already exists as a regular file.
+// On OS-backed handles it opens without O_CREAT (Unix) / with FILE_OPEN (Windows).
+func AppendLineExisting(root ports.RootHandle, dest pathalg.LocalRootedDest, perm fs.FileMode, line []byte) error {
+	if root == nil {
+		return osfsutil.ErrFieldNil(ports.ErrInvalidArgument, "root")
+	}
+	if !dest.IsValid() {
+		return osfsutil.ErrField(ports.ErrInvalidArgument, "dest")
+	}
+	if app, ok := root.(ExistingLineAppender); ok {
+		return app.AppendLineExisting(dest, perm, line)
+	}
+	info, err := root.Lstat(dest)
+	if err != nil {
+		return err
+	}
+	if info.IsSymlink() {
+		return fmt.Errorf("%w: %s is a symbolic link or reparse point", ports.ErrSymlinkRejected, dest.String())
+	}
+	if !info.IsRegular() {
+		return fmt.Errorf("%w: %s is not a regular file", ports.ErrNotRegularFile, dest.String())
+	}
+	return root.AppendLine(dest, perm, line)
+}
+
 func (h *rootHandle) AppendLine(dest pathalg.LocalRootedDest, perm fs.FileMode, line []byte) error {
+	return h.appendLineWithOp(dest, leafOpAppend, perm, line)
+}
+
+func (h *rootHandle) AppendLineExisting(dest pathalg.LocalRootedDest, perm fs.FileMode, line []byte) error {
+	return h.appendLineWithOp(dest, leafOpAppendExisting, perm, line)
+}
+
+func (h *rootHandle) appendLineWithOp(dest pathalg.LocalRootedDest, op rootLeafOp, perm fs.FileMode, line []byte) error {
 	frame, err := osfsutil.BuildAppendFrame(line)
 	if err != nil {
 		return err
@@ -213,11 +252,28 @@ func (h *rootHandle) AppendLine(dest pathalg.LocalRootedDest, perm fs.FileMode, 
 	if err := h.checkActiveDest(dest); err != nil {
 		return err
 	}
-	f, err := openLeafInRootOS(h.root, dest, leafOpAppend, osfsutil.SanitizeFilePerm(perm, defaultFilePerm))
+	f, err := openLeafInRootOS(h.root, dest, op, osfsutil.SanitizeFilePerm(perm, defaultFilePerm))
 	if err != nil {
 		return err
 	}
-	return osfsutil.WriteAndSyncClose(f, frame)
+	return osfsutil.WriteAndSyncCloseWithRollback(f, frame, func() error {
+		return syncRootParentDirOS(h.root, dest)
+	}, func(origSize int64) {
+		h.rollbackAppendTruncate(dest, origSize)
+	})
+}
+
+func (h *rootHandle) rollbackAppendTruncate(dest pathalg.LocalRootedDest, origSize int64) {
+	rf, err := openLeafInRootOS(h.root, dest, leafOpLockRW, 0)
+	if err != nil {
+		return
+	}
+	defer func() { _ = rf.Close() }()
+	if st, sErr := rf.Stat(); sErr == nil && st.Size() > origSize {
+		if rf.Truncate(origSize) == nil {
+			_ = rf.Sync()
+		}
+	}
 }
 func mapRootOpenError(nativeDir string, err error) error {
 	mapped := mapRootOpenErrorOS(nativeDir, err)
@@ -294,5 +350,8 @@ func (h *rootHandle) Remove(dest pathalg.LocalRootedDest) error {
 	if err := h.prepareDest(dest); err != nil {
 		return err
 	}
-	return osfsutil.MapOSError(h.root.Remove(dest.String()))
+	if err := h.root.Remove(dest.String()); err != nil {
+		return osfsutil.MapOSError(err)
+	}
+	return syncRootParentDirOS(h.root, dest)
 }

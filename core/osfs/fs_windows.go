@@ -182,12 +182,18 @@ func openVerifiedPrivateFileOS(root *os.Root, dest pathalg.LocalRootedDest, limi
 }
 func openLeafInRootOS(r *os.Root, d pathalg.LocalRootedDest, op rootLeafOp, perm fs.FileMode) (*os.File, error) {
 	const ro, rw = windows.FILE_GENERIC_READ, windows.FILE_GENERIC_READ | windows.FILE_GENERIC_WRITE
-	specs := [7]struct {
+	specs := [8]struct {
 		acc, disp uint32
 		mayCreate bool
 	}{
-		{ro, windows.FILE_OPEN, false}, {rw, windows.FILE_CREATE, true}, {winAppendAccess, windows.FILE_OPEN_IF, true},
-		{rw, windows.FILE_OPEN_IF, true}, {ro, windows.FILE_OPEN, false}, {rw, windows.FILE_OPEN, false}, {rw, windows.FILE_OPEN_IF, true},
+		leafOpRead:           {ro, windows.FILE_OPEN, false},
+		leafOpCreateExcl:     {rw, windows.FILE_CREATE, true},
+		leafOpAppend:         {winAppendAccess, windows.FILE_OPEN_IF, true},
+		leafOpAppendExisting: {winAppendAccess, windows.FILE_OPEN, false},
+		leafOpWriteChunk:     {rw, windows.FILE_OPEN_IF, true},
+		leafOpLockRO:         {ro, windows.FILE_OPEN, false},
+		leafOpLockRW:         {rw, windows.FILE_OPEN, false},
+		leafOpLockCreate:     {rw, windows.FILE_OPEN_IF, true},
 	}
 	return openLeafInRootWin(r, d, specs[op].acc, specs[op].disp, specs[op].mayCreate && perm.Perm()&0o077 == 0)
 }
@@ -267,7 +273,8 @@ func mapNTStatusError(path string, err error) error {
 	if mapped := osfsutil.MapErrTable(path, err, []osfsutil.ErrMapPair{
 		{Src: windows.STATUS_REPARSE_POINT_ENCOUNTERED, Out: ports.ErrSymlinkRejected}, {Src: windows.STATUS_STOPPED_ON_SYMLINK, Out: ports.ErrSymlinkRejected},
 		{Src: windows.STATUS_OBJECT_NAME_COLLISION, Out: ports.ErrAlreadyExists}, {Src: windows.STATUS_OBJECT_NAME_NOT_FOUND, Out: ports.ErrNotFound},
-		{Src: windows.STATUS_OBJECT_PATH_NOT_FOUND, Out: ports.ErrNotFound}, {Src: windows.STATUS_FILE_IS_A_DIRECTORY, Out: ports.ErrNotRegularFile},
+		{Src: windows.STATUS_OBJECT_PATH_NOT_FOUND, Out: ports.ErrNotFound}, {Src: windows.STATUS_DELETE_PENDING, Out: ports.ErrNotFound},
+		{Src: windows.STATUS_FILE_IS_A_DIRECTORY, Out: ports.ErrNotRegularFile},
 		{Src: windows.STATUS_NOT_A_DIRECTORY, Out: ports.ErrNotRegularFile}, {Src: windows.STATUS_OBJECT_TYPE_MISMATCH, Out: ports.ErrNotRegularFile},
 	}); mapped != nil {
 		return mapped

@@ -111,7 +111,13 @@ func WriteScopedFile(
 		syncDest = renameTarget
 	}
 	committed = true
-	return syncParent(syncDest)
+	if err := syncParent(syncDest); err != nil {
+		if renameTarget.IsValid() {
+			return WrapPostRenameSyncError(err)
+		}
+		return err
+	}
+	return nil
 }
 
 func RenameInRoot(
@@ -140,7 +146,7 @@ func RenameInRoot(
 	if NeedsDualParentSync(oldDest, newDest) {
 		err = errors.Join(err, syncParent(oldDest))
 	}
-	return err
+	return WrapPostRenameSyncError(err)
 }
 
 func StatDestInRoot(root RootOps, activeDestErr error, dest pathalg.LocalRootedDest, lstat bool) (ports.LocalFileInfo, error) {

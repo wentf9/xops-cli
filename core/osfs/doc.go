@@ -15,8 +15,8 @@ const (
 type rootLeafOp uint8
 
 const (
-	leafOpRead, leafOpCreateExcl, leafOpAppend, leafOpWriteChunk rootLeafOp = iota, 1, 2, 3
-	leafOpLockRO, leafOpLockRW, leafOpLockCreate                 rootLeafOp = 4, 5, 6
+	leafOpRead, leafOpCreateExcl, leafOpAppend, leafOpAppendExisting, leafOpWriteChunk rootLeafOp = iota, 1, 2, 3, 4
+	leafOpLockRO, leafOpLockRW, leafOpLockCreate                                       rootLeafOp = 5, 6, 7
 )
 
 var (
@@ -28,4 +28,5 @@ var (
 	ErrUnsupportedPeerCred = errors.New("osfs: peer credential query is not supported on this platform")
 	ErrInsecurePermissions = errors.New("osfs: object permissions or DACL violate security invariants")
 	ErrSameFileMismatch    = errors.New("osfs: handle and path SameFile anchor mismatch")
+	ErrPostRenameSync      = osfsutil.ErrPostRenameSync
 )
