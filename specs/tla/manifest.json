@@ -1,0 +1,975 @@
+{
+  "schema_version": 2,
+  "tlc_version_note": "TLA+ v1.8+ / 2026.12",
+  "complexity_limits": {
+    "target": {
+      "max_lines": 800,
+      "max_vars": 20,
+      "max_actions": 25
+    },
+    "legacy_overrides": {
+      "DualActor": {
+        "max_lines": 777,
+        "max_vars": 16,
+        "max_actions": 30
+      },
+      "ConnectionPool": {
+        "max_lines": 1579,
+        "max_vars": 17,
+        "max_actions": 52
+      },
+      "GateAuditApproval": {
+        "max_lines": 943,
+        "max_vars": 9,
+        "max_actions": 32
+      },
+      "MCPElicitation": {
+        "max_lines": 963,
+        "max_vars": 6,
+        "max_actions": 26
+      },
+      "MuxListenerBridge": {
+        "max_lines": 890,
+        "max_vars": 7,
+        "max_actions": 26
+      },
+      "OfflineVaultAndAgent": {
+        "max_lines": 1010,
+        "max_vars": 17,
+        "max_actions": 45
+      },
+      "TransferDualGenWAL": {
+        "max_lines": 697,
+        "max_vars": 6,
+        "max_actions": 25
+      }
+    }
+  },
+  "exemption_limits": {
+    "audit:allow-sf": 0,
+    "audit:allow-typeok-01": 0,
+    "audit:allow-no-deadlock": 0,
+    "cov:defensive-unreachable": 0
+  },
+  "modules": [
+    {
+      "name": "DualActor",
+      "spec": "DualActor.tla",
+      "contract_sources": [
+        "core/internal/foundation/actor/dual_actor.go"
+      ],
+      "assumption_sources": [
+        "core/internal/foundation/actor/ring_queue.go"
+      ],
+      "refinement_contract": {
+        "abstract_summary": "单所有权双邮箱优先级 Actor、有界背压与零丢弃停机/panic 屏障协议。",
+        "protocol_seams": [
+          "acqMu -> sync.WaitGroup -> acquireCh 发送窗口与 Run() 正常/panic defer 屏障顺序",
+          "ctrlMu 批次快照弹出与拆分 onControl 回调重入/panic 交错",
+          "SendControl 入队与 cap-1 controlReady 唤醒信号拆分",
+          "isShutdownPending 停机让步与有界单批 drainControlBatch",
+          "Stop() 优先于 ctx.Done() 的 Check 1/2/3 复检窗口"
+        ],
+        "out_of_scope": [
+          "正常非停机模式下无限连续控制消息突发对 acquire 的公平调度",
+          "用户回调 panic 后继续执行剩余回调（仅保证停止发送者、等待 WaitGroup、清空队列与关闭 actorDone）",
+          "回调内禁止重入调用阻塞式 SendAcquire 或等待 <-Done() 且所有用户回调均须有限终结（由调用方契约保证），且全部 3 条活性属性（ShutdownTerminates/NoLostControlWakeup/AcceptedAcquireEventuallyHandled）均假设 Run(ctx) 已被调用一次"
+        ]
+      },
+      "delegated_to_go": [
+        {
+          "item": "ringQueue 环形下标回绕、动态扩缩容与零分配指针清零（TLA+ 抽象为 FIFO 序列）",
+          "owner_layer": "unit",
+          "refs": [
+            "core/internal/foundation/actor/ring_queue.go",
+            "core/internal/foundation/actor/dual_actor_test.go"
+          ]
+        },
+        {
+          "item": "NewDualActor 参数校验、OnDrainRequest 回退、nil/未初始化接收者与 nil ctx 守卫、started.CAS 单次 Run 守卫及 SendControl 无锁快速路径",
+          "owner_layer": "unit",
+          "refs": [
+            "core/internal/foundation/actor/dual_actor.go",
+            "core/internal/foundation/actor/dual_actor_test.go"
+          ]
+        }
+      ],
+      "nominal_configs": [
+        {
+          "cfg": "DualActor.cfg",
+          "budget_floors": {
+            "AcquireBufCap": 2,
+            "MaxCtrls": 2
+          },
+          "set_size_floors": {
+            "AcquireSenders": 3
+          },
+          "relations": [
+            "|AcquireSenders| > AcquireBufCap"
+          ],
+          "expected_constants": {
+            "ModelSkipCheck3": "FALSE",
+            "ModelPanicSkipWaitSenders": "FALSE",
+            "ModelUnboundedDrain": "FALSE"
+          },
+          "budget_notes": "AcquireSenders(3) > AcquireBufCap(2) enforces real channel backpressure and multi-round drainAcquireCh."
+        }
+      ],
+      "hazard_configs": [
+        {
+          "cfg": "DualActor_Check3Hazard.cfg",
+          "expected_property": "StopPrecedence",
+          "property_kind": "Invariant",
+          "fault_constant": "ModelSkipCheck3",
+          "go_fix_refs": [
+            "core/internal/foundation/actor/dual_actor.go"
+          ],
+          "go_test_refs": [
+            "core/internal/foundation/actor/dual_actor_test.go::TestDualActorStopPriorityOverConcurrentContextCancel",
+            "core/internal/foundation/actor/dual_actor_test.go::TestDualActorStage2CtxDoneHonorsStopChPriority"
+          ]
+        },
+        {
+          "cfg": "DualActor_PanicPostDoneHazard.cfg",
+          "expected_property": "NoAcceptAfterDone",
+          "property_kind": "Action property",
+          "fault_constant": "ModelPanicSkipWaitSenders",
+          "go_fix_refs": [
+            "core/internal/foundation/actor/dual_actor.go"
+          ],
+          "go_test_refs": [
+            "core/internal/foundation/actor/dual_actor_test.go::TestDualActorPanicWaitsForInFlightSendAcquireBeforeDone",
+            "core/internal/foundation/actor/dual_actor_test.go::TestDualActorPanicConcurrentSendAcquireNeverSucceedsAfterDone"
+          ]
+        },
+        {
+          "cfg": "DualActor_StarveHazard.cfg",
+          "expected_property": "ShutdownTerminates",
+          "property_kind": "Temporal property",
+          "fault_constant": "ModelUnboundedDrain",
+          "go_fix_refs": [
+            "core/internal/foundation/actor/dual_actor.go"
+          ],
+          "go_test_refs": [
+            "core/internal/foundation/actor/dual_actor_test.go::TestDualActorShutdownTerminatesUnderContinuousSendControl"
+          ]
+        }
+      ]
+    },
+    {
+      "name": "ConnectionPool",
+      "spec": "ConnectionPool.tla",
+      "contract_sources": [
+        "core/internal/pool"
+      ],
+      "assumption_sources": [
+        "core/internal/foundation/actor/dual_actor.go",
+        "core/conc/nursery.go",
+        "core/events/bus.go"
+      ],
+      "refinement_contract": {
+        "abstract_summary": "单所有权多跳 SSH 连接池：单飞合并、全祖先链父世代 CAS、LRU 空闲叶淘汰、两阶段句柄注册与封口拆解。",
+        "protocol_seams": [
+          "actor 单所有权映射与异步 dial / ctrlReleaseLease / ctrlCancelWaiter / ctrlUnpin 通道边界",
+          "slots.mu -> {tdMu, actor.ctrlMu, haltMu} 锁序与两阶段 allocateHandle -> pinHandleOnActor -> attachResource 窗口",
+          "tdMu 下 sealTeardownPending 封口与 tryIncTeardownPending 预留窗口",
+          "叶优先顺序拆解批次、根升级与孤儿/资源并发关闭（closing.Swap / closeOnce）"
+        ],
+        "out_of_scope": [
+          "开放池在无限新请求到达流下的单请求永久活性（有限模型在分配预算内验证）",
+          "DualActor 自身邮箱与停机屏障（由 DualActor.tla 独立验证），且假设注入的 ports.Clock / ports.TransportConn 在 actor 回调内不 panic（Go 侧 defer 与 select <-actor.Done() 防止挂死，但不保证不泄漏 activeLeases/在途 dial 连接）",
+          "仅父 ctx 取消或 GateHalted 而未调用 Pool.Close() 时不会触发 sealTeardownPending()（CloseDrainsPoolResources 仅对显式 Pool.Close() 成立；非 Close 退出由 ActorExitEventuallyCloses 与 StopEventuallyDrainsAndRevokes 验证）",
+          "WithMultiLease 组合租约、CanAllocateHandle 在 pre_pin/pinned 期间阻塞复用同一槽位（Go 侧以新 HandleID + gen 立即复用），以及 PoolActorStop/PoolCleanupAfterActorExit 在 closeCalled 下的提前 tdSealed 锁存"
+        ]
+      },
+      "delegated_to_go": [
+        {
+          "item": "90ms 批次/资源/孤儿宽限超时具体时长与定时器精度（TLA+ 抽象为非确定超时）",
+          "owner_layer": "synctest",
+          "refs": [
+            "core/internal/pool/dst_test.go",
+            "core/internal/pool/concurrency_test.go",
+            "core/internal/pool/regression_test.go"
+          ]
+        },
+        {
+          "item": "长链路随机并发交错与引擎级熔断集成",
+          "owner_layer": "dst",
+          "refs": [
+            "core/internal/pool/dst_test.go"
+          ]
+        },
+        {
+          "item": "connClosing.Swap(true) 保护下的冗余 sync.Once 二入防御（注：dst_test.go 使用非严格 RegisterHandle，严格句柄与并发 Close/closeInstanceDirect 由单测与并发回归测试覆盖）",
+          "owner_layer": "unit",
+          "refs": [
+            "core/internal/pool/register_race_test.go",
+            "core/internal/pool/regression_test.go",
+            "core/internal/pool/teardown.go",
+            "core/internal/pool/events.go"
+          ]
+        }
+      ],
+      "nominal_configs": [
+        {
+          "cfg": "ConnectionPool.cfg",
+          "budget_floors": {
+            "MaxConns": 2,
+            "MaxDials": 2,
+            "MaxHandleAllocs": 2,
+            "MaxTotalAllocs": 2
+          },
+          "set_size_floors": {
+            "Clients": 2,
+            "Handles": 2
+          },
+          "relations": [
+            "MaxTotalAllocs >= MaxDials",
+            "MaxTotalAllocs >= MaxHandleAllocs"
+          ],
+          "expected_constants": {
+            "Profile": "branch",
+            "ModelPrePinRegister": "FALSE"
+          },
+          "budget_notes": "2-client singleflight coalescing (|DialingSet| <= 1 across all 3 nominal configs); note nextCid + TotalHandleAllocs <= MaxTotalAllocs(2) permits (2,0), (1,1), (0,2) only, so 2-handle races run on an empty pool (unbound non-strict handles) and multi-handle + active-conn coexistence is covered by Go tests/DST (non-strict RegisterHandle in dst_test.go; strict lease handles in register_race_test.go)."
+        },
+        {
+          "cfg": "ConnectionPool_CrossCid.cfg",
+          "budget_floors": {
+            "MaxConns": 2,
+            "MaxDials": 3,
+            "MaxHandleAllocs": 2,
+            "MaxTotalAllocs": 3
+          },
+          "set_size_floors": {
+            "Clients": 1,
+            "Handles": 1
+          },
+          "relations": [
+            "MaxDials > MaxConns",
+            "MaxTotalAllocs >= MaxDials",
+            "MaxHandleAllocs >= 2"
+          ],
+          "expected_constants": {
+            "Profile": "branch",
+            "ModelPrePinRegister": "FALSE"
+          },
+          "budget_notes": "Covers 3-dial LRU idle-leaf eviction (MaxDials=3 > MaxConns=2, |DialingSet| <= 1) and 1d+2h same-cid generation-fenced slot reuse; note nextCid + TotalHandleAllocs <= MaxTotalAllocs(3) makes nextCid=3 LRU eviction mutually exclusive with allocating a handle (combined LRU+handle and MaxTotalAllocs=4 regimes are covered by Go tests/DST)."
+        },
+        {
+          "cfg": "ConnectionPool_3Hop.cfg",
+          "budget_floors": {
+            "MaxConns": 3,
+            "MaxDials": 3,
+            "MaxHandleAllocs": 1,
+            "MaxTotalAllocs": 3
+          },
+          "set_size_floors": {
+            "Clients": 1,
+            "Handles": 1
+          },
+          "relations": [
+            "MaxConns >= 3",
+            "MaxDials >= 3",
+            "MaxTotalAllocs >= 3"
+          ],
+          "expected_constants": {
+            "Profile": "chain",
+            "ModelPrePinRegister": "FALSE"
+          },
+          "budget_notes": "3-hop chain (root -> mid -> leaf) verifying full ancestor-chain traversal, multi-hop BFS detach, and leaves-first teardown (|DialingSet| <= 1 and AbortBatchSeq |rest| <= 1); note nextCid + TotalHandleAllocs <= MaxTotalAllocs(3) makes a full 3-hop chain mutually exclusive with allocating a handle (3-hop + handle combinations are covered by Go tests/DST)."
+        }
+      ],
+      "hazard_configs": [
+        {
+          "cfg": "ConnectionPool_RegisterRace.cfg",
+          "expected_property": "UnambiguousResourceCloseOwnership",
+          "property_kind": "Invariant",
+          "fault_constant": "ModelPrePinRegister",
+          "go_fix_refs": [
+            "core/internal/pool/slotmap.go",
+            "core/internal/pool/pinned.go",
+            "core/internal/pool/actor_control.go"
+          ],
+          "go_test_refs": [
+            "core/internal/pool/register_race_test.go::TestRegisterHandleTwoPhasePrePinEvictionNeverClosesResource",
+            "core/internal/pool/register_race_test.go::TestRegisterHandleConcurrentOwnershipStressRace"
+          ]
+        }
+      ]
+    },
+    {
+      "name": "GateAuditApproval",
+      "spec": "GateAuditApproval.tla",
+      "contract_sources": [
+        "core/internal/gate/gate.go",
+        "core/internal/gate/audit_lifecycle.go",
+        "core/internal/gate/approval.go",
+        "core/internal/gate/approval_clock.go",
+        "core/internal/gate/approval_verify.go",
+        "core/internal/gate/authorized.go",
+        "core/internal/gate/baseline.go",
+        "core/internal/gate/policy.go",
+        "core/internal/gate/policy_eval.go",
+        "core/internal/gate/policy_text_outcome.go",
+        "core/internal/gate/request.go",
+        "core/domain/fsm/approval.go",
+        "internal/host/audit/doc.go",
+        "internal/host/audit/reconciler.go",
+        "internal/host/audit/sink.go",
+        "internal/host/audit/lock_holder.go"
+      ],
+      "assumption_sources": [
+        "core/domain/security/envelope.go",
+        "core/domain/security/policy_profile.go",
+        "core/osfs/locking.go",
+        "core/osfs/scoped_fs.go",
+        "core/osfs/fs_unix.go",
+        "core/osfs/fs_windows.go",
+        "core/osfs/fs_other.go",
+        "core/osfs/winsec_windows.go",
+        "core/osfs/internal/osfsutil/io.go",
+        "core/osfs/internal/osfsutil/osfsutil.go",
+        "core/osfs/internal/osfsutil/rootops.go",
+        "cmd/xops/adapters_wire.go"
+      ],
+      "refinement_contract": {
+        "abstract_summary": "Gate 授权审批、熔断单调性、FileSink 压实/脏关闭隔离与跨进程崩溃审计对账协议。",
+        "protocol_seams": [
+          "deniedWriteMu -> mu 锁序串行化 recordDeniedAudit 与 triggerHalt",
+          "FileSink active/retained 拆分、压实排空等待与 beforeDirtyCloseHooks（先熔断再释放 flock）",
+          "RemoveLockedFileSafely 两步 unlock-then-unlink 与独立对账进程 flock ErrLockBusy 竞争",
+          "Round-1 -> 审批挑战 -> Round-2 复验 -> StageOperation 前后双 TTL 校验"
+        ],
+        "out_of_scope": [
+          "Round-2 复验通过后远端无事务 POSIX 文件系统的外部并发篡改",
+          "审批 TTL 仅在进入 Record(AuditPhaseAuthorized) 前采样 authAt 校验；Record 内部 audit.jsonl.lock 等待/fsync 及 run 执行期间过期不在规约免疫范围内",
+          "FileSink.DrainAndClose 已在 cmd/xops/adapters_wire.go 接线，暂未在 TLA+ 中建模；ProcessP1DirtyClose 限定于 sink.active /= {}（未建模 sink.active = {} 时的提前 Close）并将 Close() 3 步折叠为单步；SinkUnstageOk 未建模 UnstageOperation 内 compactRetainedLocked 失败",
+          "Windows 下 RemoveLockedFileSafely 的 STATUS_DELETE_PENDING 与父目录 fsync no-op，以及 AppendLine（含 Close/syncParent 失败触发 rollbackTruncate 后）与锁帧回滚失败残留的极小概率非原子窗口"
+        ]
+      },
+      "delegated_to_go": [
+        {
+          "item": "禁止在 core/internal/gate 与 core/internal/usecase/session 调用 (*Gate)/Authorizer.MatchesBlockedCommands（xopsvet SG-22）",
+          "owner_layer": "xopsvet",
+          "refs": [
+            "tools/xopsvet/analyzers/seamguard/rules_spec.go"
+          ]
+        },
+        {
+          "item": "已熔断后调用 ReconcileCrashedAudits 返回 ErrGateHalted、LiveLocksSkipped 计数、策略文本投影、审计查询与 |Workers|>=3 多等待者 drain-join 广播唤醒（|Workers|=2 下 ~sink.draining 守卫恒真）",
+          "owner_layer": "unit",
+          "refs": [
+            "core/internal/gate/gate_test.go",
+            "core/internal/gate/reasonmsg.go",
+            "internal/host/audit/hardening_liveness_ext_test.go",
+            "internal/host/audit/query.go"
+          ]
+        },
+        {
+          "item": "单调+墙钟 TTL 精确计时与防重放表容量上限（单元测试）；长轨迹随机崩溃对账（DST）",
+          "owner_layer": "unit",
+          "refs": [
+            "core/internal/gate/audit_hardening_test.go",
+            "core/internal/gate/regression_test.go",
+            "core/internal/gate/dst_test.go"
+          ]
+        }
+      ],
+      "nominal_configs": [
+        {
+          "cfg": "GateAuditApproval.cfg",
+          "budget_floors": {
+            "MaxTime": 2,
+            "MaxRecCrashes": 1,
+            "MaxDiskFaults": 1,
+            "MaxRecDiskFaults": 1,
+            "MaxLockLogLines": 2
+          },
+          "set_size_floors": {
+            "Workers": 2,
+            "Nonces": 2
+          },
+          "relations": [
+            "|Workers| >= 2",
+            "|Nonces| >= 2"
+          ],
+          "expected_constants": {
+            "Profile": "strict_agent",
+            "ModelPostHaltDeniedBug": "FALSE",
+            "ModelSkipDeniedWriteFence": "FALSE"
+          },
+          "budget_notes": "2 concurrent workers with split live/reconcile fault budgets and FileSink compaction threshold MaxLockLogLines=2."
+        },
+        {
+          "cfg": "GateAuditApproval_StrictOp.cfg",
+          "budget_floors": {
+            "MaxTime": 2,
+            "MaxRecCrashes": 1,
+            "MaxDiskFaults": 1,
+            "MaxRecDiskFaults": 1,
+            "MaxLockLogLines": 2
+          },
+          "set_size_floors": {
+            "Workers": 2,
+            "Nonces": 2
+          },
+          "relations": [
+            "|Workers| >= 2",
+            "|Nonces| >= 2"
+          ],
+          "expected_constants": {
+            "Profile": "strict_operator",
+            "ModelPostHaltDeniedBug": "FALSE",
+            "ModelSkipDeniedWriteFence": "FALSE"
+          },
+          "budget_notes": "Non-auto-halting strict_operator profile verifying retained-operation drain freedom and explicit Halt monotonicity."
+        }
+      ],
+      "hazard_configs": [
+        {
+          "cfg": "GateAuditApproval_PostHaltDeniedHazard.cfg",
+          "expected_property": "SafeTargetNeverDenied",
+          "property_kind": "Invariant",
+          "fault_constant": "ModelPostHaltDeniedBug",
+          "go_fix_refs": [
+            "core/internal/gate/audit_lifecycle.go",
+            "core/internal/gate/gate.go"
+          ],
+          "go_test_refs": [
+            "core/internal/gate/halt_audit_regression_test.go::TestBaselineSubAuditHaltNeverWritesPostHaltDenied",
+            "core/internal/gate/halt_audit_regression_test.go::TestBaselineSubAuditConcurrentHaltNeverMisclassifiesBenignAsBlocked"
+          ]
+        },
+        {
+          "cfg": "GateAuditApproval_PostHaltDeniedRaceHazard.cfg",
+          "expected_property": "NoPostHaltDeniedAudit",
+          "property_kind": "Action property",
+          "fault_constant": "ModelSkipDeniedWriteFence",
+          "go_fix_refs": [
+            "core/internal/gate/audit_lifecycle.go",
+            "core/internal/gate/gate.go"
+          ],
+          "go_test_refs": [
+            "core/internal/gate/audit_hardening_test.go::TestRecordDeniedAuditSerializedWithConcurrentHalt"
+          ]
+        }
+      ]
+    },
+    {
+      "name": "MCPElicitation",
+      "spec": "MCPElicitation.tla",
+      "contract_sources": [
+        "core/internal/mcpruntime/internal/session/session.go",
+        "core/internal/mcpruntime/internal/session/approver.go",
+        "core/internal/mcpruntime/internal/session/store.go",
+        "core/internal/mcpruntime/server.go",
+        "core/internal/mcpruntime/dispatch.go",
+        "core/internal/mcpruntime/transport_stdio.go",
+        "core/internal/mcpruntime/transport_http.go",
+        "core/internal/mcpruntime/transport_http_sse.go"
+      ],
+      "assumption_sources": [
+        "core/internal/mcpruntime/transport_http_auth.go",
+        "core/internal/mcpruntime/transport_http_transfer.go",
+        "core/internal/mcpruntime/protocol/approval.go",
+        "core/internal/mcpruntime/tools/doc.go",
+        "core/internal/mcpruntime/tools/common.go",
+        "core/internal/mcpruntime/tools/tool_tunnel_ttl.go",
+        "core/internal/mcpruntime/tools/internal/nodeops/doc.go",
+        "core/internal/gate/gate.go",
+        "core/internal/gate/approval_clock.go",
+        "core/internal/gate/audit_lifecycle.go",
+        "core/engine/engine.go",
+        "core/engine/projection_mcp.go",
+        "core/engine/internal/assembly/gate.go"
+      ],
+      "refinement_contract": {
+        "abstract_summary": "单会话 MCP 双向反向 RPC 审批串行化、有界排队、取消/熔断单点锁存与 HTTP SSE/stdio 半关闭排空协议。",
+        "protocol_seams": [
+          "Session.mu 下先到先胜锁存 InflightEntry.cancelCause 与解锁后派发 reqCancel 窗口",
+          "Session.mu -> FrameSink.mu 解锁窗口（pendingSendCancel 期间至多 1 帧在途 elicitation/create）",
+          "PromptApproval 退出后 gate_post_prompt 统一复验与 ApplyTransportFinish 收敛",
+          "stdio io.EOF 半关闭触发 AbortPendingElicits 独立排空（不依赖 TTL 公平性掩蔽）"
+        ],
+        "out_of_scope": [
+          "单会话模型内 3 路及以上并发故障组合（成对故障预算 FaultCount < 2；注：单次 HTTP TCP 断开同时触发断连与 SSE 写错会占 2 槽，await_elicit TTL 过期亦永久占 1 槽，每迹至多 1 次 ClientCancel / 1 次 HTTPClientDisconnect，OnlyFinalApprovalRemains 跳过末条独行审批故障矩阵，ApprovalSSEWriteFail 限定 ~AnyUnlockWindow，CanEnterApprovalQueue 将 2->1->2 复用限定于 FaultCount = 0 单点状态，ClientCancelStart 排除 abort_send_cancel 与 rejected/aborted 的 transport_finish）",
+          "SessionClose(\"close\") 统一抽象 Server.Close（DELETE /mcp、空闲驱逐与 ServeStdio ctx 取消不置 s.IsClosed()，其后 Gate.Halt() 会返回 -32001/503）；未单独拆分 Server.stateMu -> Session.mu 下 Server.Close 与 OnGateHalted 并发的 s.IsClosed() && CloseCause==ErrGateHalted 窗口、stdio lifeCtx -> runCtx 异步 context.AfterFunc、stdio stdout 写错、HTTP wantsSSEOnly 以及 FinishOrExitPrompt 拒绝/排满/EOF 路径内联折叠的 recordDeniedAudit 窗口",
+          "ClientCancelSuppressedWhenNotHaltedOwn 覆盖不直接返回 gate.ErrGateHalted / ports.ErrAuditPostWrite 的后 Gate 路径（Gate.evaluateAndAudit 与 core/internal/usecase/* 如 autoplan.ClassifyPrecedenceError 均有意保留直接 -32001），且要求 ctxCause = \"client_cancel\"（CancelInflight 解锁后 invokeLatchedCancel 执行前尚未置位）",
+          "多会话 HTTP Store 隔离与空闲驱逐"
+        ]
+      },
+      "delegated_to_go": [
+        {
+          "item": "MCP 工具层禁止直接返回/包装 gate.ErrGateHalted，必须经 GateHaltedOrClientCancelErr（xopsvet SG-23）",
+          "owner_layer": "xopsvet",
+          "refs": [
+            "tools/xopsvet/analyzers/seamguard/rules_spec.go"
+          ]
+        },
+        {
+          "item": "各 MCP tool 参数 schema、输出折叠、JSON-RPC/elicitation 编解码与 HTTP 鉴权/传输路由",
+          "owner_layer": "unit",
+          "refs": [
+            "core/internal/mcpruntime/protocol/elicitation_codec.go",
+            "core/internal/mcpruntime/tools/tool_exec_fold.go"
+          ]
+        },
+        {
+          "item": "多会话 HTTP Store 隔离、空闲驱逐与 lookupHTTPSession 404-vs-GateHalted 竞态",
+          "owner_layer": "unit",
+          "refs": [
+            "core/internal/mcpruntime/transport_http_test.go"
+          ]
+        }
+      ],
+      "nominal_configs": [
+        {
+          "cfg": "MCPElicitation.cfg",
+          "budget_floors": {
+            "MaxQueued": 2
+          },
+          "set_size_floors": {
+            "ApprovalReqs": 3,
+            "ReadOnlyReqs": 1
+          },
+          "relations": [
+            "|ApprovalReqs| > MaxQueued"
+          ],
+          "expected_constants": {
+            "Transport": "http_sse",
+            "ModelCancelHaltSplitBrain": "FALSE",
+            "ModelSkipEOFAbort": "FALSE"
+          },
+          "budget_notes": "ApprovalReqs(3) > MaxQueued(2) exercises queue-full overflow, elicitTurn contention, and 2->1->2 slot reuse over HTTP SSE."
+        },
+        {
+          "cfg": "MCPElicitation_Stdio.cfg",
+          "budget_floors": {
+            "MaxQueued": 2
+          },
+          "set_size_floors": {
+            "ApprovalReqs": 3,
+            "ReadOnlyReqs": 1
+          },
+          "relations": [
+            "|ApprovalReqs| > MaxQueued"
+          ],
+          "expected_constants": {
+            "Transport": "stdio",
+            "ModelCancelHaltSplitBrain": "FALSE",
+            "ModelSkipEOFAbort": "FALSE"
+          },
+          "budget_notes": "Verifies stdio half-close drain without TTL fairness masking alongside haltedOwn WithoutCancel framing."
+        }
+      ],
+      "hazard_configs": [
+        {
+          "cfg": "MCPElicitation_CancelHaltSplitBrainHazard.cfg",
+          "expected_property": "HaltResponseNeverSuppressed",
+          "property_kind": "Invariant",
+          "fault_constant": "ModelCancelHaltSplitBrain",
+          "go_fix_refs": [
+            "core/internal/mcpruntime/internal/session/session.go",
+            "core/internal/mcpruntime/dispatch.go",
+            "core/internal/mcpruntime/transport_http.go",
+            "core/internal/mcpruntime/transport_stdio.go"
+          ],
+          "go_test_refs": [
+            "core/internal/mcpruntime/internal/session/session_lock_hygiene_test.go::TestSession_CancelInflightVsCloseHaltedSingleLinearization",
+            "core/internal/mcpruntime/transport_http_test.go::TestCancelInflightVsCloseHaltedUnlockWindow_NeverSuppressesHalt"
+          ]
+        },
+        {
+          "cfg": "MCPElicitation_HalfCloseMaskHazard.cfg",
+          "expected_property": "HalfCloseDrainsCleanly",
+          "property_kind": "Temporal property",
+          "fault_constant": "ModelSkipEOFAbort",
+          "go_fix_refs": [
+            "core/internal/mcpruntime/internal/session/session.go",
+            "core/internal/mcpruntime/internal/session/approver.go",
+            "core/internal/mcpruntime/transport_stdio.go"
+          ],
+          "go_test_refs": [
+            "core/internal/mcpruntime/transport_stdio_elicitation_ext_test.go::TestMCPRuntime_Stdio32ConcurrentZeroDeadlockAndHalfCloseEOF"
+          ]
+        }
+      ]
+    },
+    {
+      "name": "MuxListenerBridge",
+      "spec": "MuxListenerBridge.tla",
+      "contract_sources": [
+        "core/internal/sshnet/mux/muxstream/listener_client.go",
+        "core/internal/sshnet/mux/muxstream/listener_server.go"
+      ],
+      "assumption_sources": [
+        "core/internal/sshnet/mux/muxstream/doc.go",
+        "core/internal/sshnet/mux/muxstream/session_server.go"
+      ],
+      "refinement_contract": {
+        "abstract_summary": "双进程 xops-stream-mux 远端监听多流复用桥：双向帧序互斥、原子封口与三重对抗队头阻塞（HOL）免疫。",
+        "protocol_seams": [
+          "客户端 c.mu -> l.mu -> writeMu 与 closeQueueMu -> writeMu 锁边界",
+          "服务端 s2cMu -> b.mu -> s2cMu 与 popOutbound -> writeAllToPeer 锁边界",
+          "SyncFrameWriter.WriteFinal 原子写 LstMsgListenerClosed 并封口",
+          "双进程零窥视：仅通过本地状态与管道 EOF/EPIPE 边界交互"
+        ],
+        "out_of_scope": [
+          "muxstream 会话级客户端/服务端流控（session_*.go 仅 waitPeerHalfClose 纳入 assumption_sources）",
+          "多流并发故障/溢出/停机拆解竞态（concurrency 剖面仅 1 流；hol 剖面的 NextHOL 省略停机/关闭/错误/溢出动作并附加 3 处剪枝守卫；acceptCh/outChunks 溢出与多流 Close、closeQueue 满溢 fail-closed 与 lifeNursery 取消由 Go 测试覆盖，pushData-vs-acceptCh 多流并发溢出暂未在 TLA+ 覆盖）",
+          "3 流 HOL 配置下因鸽笼原理无法同时出现“流 1 卡死 + 流 2 活跃 + acceptCh 满 + 流 3 溢出”（需 >=4 流），closeQueue 溢出仅在 accepted={} 且 senderItem=NoCloseItem 时触发；SrvShutdown 折叠 4 个关闭阶段与无锁 fw.Close() 窗口并假设对端关闭立即返回 EPIPE（AF_UNIX 语义），outMu -> hc.CloseWrite() -> b.mu 亦未拆分",
+          "单流单写者/单 CloseWrite 调用方约束、开放态自发写错及 uint32 nextID 在 2^32 次接受后的回绕"
+        ]
+      },
+      "delegated_to_go": [
+        {
+          "item": "SyncFrameWriter 错误锁存与 WriteFinal 底层字节级互斥实现",
+          "owner_layer": "unit",
+          "refs": [
+            "core/internal/sshnet/mux/muxstream/doc.go",
+            "core/internal/sshnet/mux/muxstream/listener_hardening_ext_test.go"
+          ]
+        },
+        {
+          "item": "帧线协议二进制编解码、inspect 编解码与会话流复用",
+          "owner_layer": "unit",
+          "refs": [
+            "core/internal/sshnet/mux/muxstream/wire_codec.go",
+            "core/internal/sshnet/mux/muxstream/inspect_codec.go"
+          ]
+        }
+      ],
+      "nominal_configs": [
+        {
+          "cfg": "MuxListenerBridge.cfg",
+          "budget_floors": {
+            "AcceptChCap": 1,
+            "MaxBufChunks": 1,
+            "CloseQueueCap": 1,
+            "MaxSrvOutBuf": 1,
+            "MaxS2CChunks": 2,
+            "MaxWriteChunks": 2,
+            "MaxWireLen": 2
+          },
+          "set_size_floors": {
+            "StreamIDs": 1
+          },
+          "relations": [
+            "MaxS2CChunks > MaxBufChunks",
+            "MaxWriteChunks > MaxSrvOutBuf"
+          ],
+          "expected_constants": {
+            "Profile": "concurrency",
+            "AcceptBlocksReadLoop": "FALSE",
+            "UnlockedWriteAfterClose": "FALSE"
+          },
+          "budget_notes": "Decoupled per-stream budgets (MaxS2CChunks=2 > MaxBufChunks=1, MaxWriteChunks=2 > MaxSrvOutBuf=1) guarantee Write-vs-pushData-overflow and SrvPumpEmit-vs-SrvPumpOutOverflow reachability."
+        },
+        {
+          "cfg": "MuxListenerBridge_HOLLiveness.cfg",
+          "budget_floors": {
+            "AcceptChCap": 1,
+            "MaxBufChunks": 1,
+            "CloseQueueCap": 1,
+            "MaxSrvOutBuf": 1,
+            "MaxS2CChunks": 1,
+            "MaxWriteChunks": 1,
+            "MaxWireLen": 2
+          },
+          "set_size_floors": {
+            "StreamIDs": 3
+          },
+          "relations": [
+            "|StreamIDs| >= 3",
+            "|StreamIDs| > AcceptChCap"
+          ],
+          "expected_constants": {
+            "Profile": "hol",
+            "AcceptBlocksReadLoop": "FALSE",
+            "UnlockedWriteAfterClose": "FALSE"
+          },
+          "budget_notes": "3-stream adversarial HOL liveness profile (NextHOL, omitting shutdown/close/error/overflow) stalling CliAppAccept, SrvPumpOutPop/WriteOk(1), and CliAppRead(1) simultaneously; by pigeonhole, Stream-2 active I/O and acceptCh overflow execute in disjoint branches, and 7/8 safety invariants are trivial/guard-untested here (only NoDataAfterCloseWrite exercises its lock guard; all 8/8 are non-vacuous single-stream in MuxListenerBridge.cfg)."
+        }
+      ],
+      "hazard_configs": [
+        {
+          "cfg": "MuxListenerBridge_HOLDeadlock.cfg",
+          "expected_property": "NoHOLDeadlockState",
+          "property_kind": "Invariant",
+          "fault_constant": "AcceptBlocksReadLoop",
+          "go_fix_refs": [
+            "core/internal/sshnet/mux/muxstream/listener_client.go",
+            "core/internal/sshnet/mux/muxstream/listener_server.go"
+          ],
+          "go_test_refs": [
+            "core/internal/sshnet/mux/muxstream/listener_hardening_ext_test.go::TestMuxStream_RemoteListenerNoHOLDeadlockOnAcceptBurst"
+          ]
+        },
+        {
+          "cfg": "MuxListenerBridge_WriteRace.cfg",
+          "expected_property": "NoDataAfterClose",
+          "property_kind": "Invariant",
+          "fault_constant": "UnlockedWriteAfterClose",
+          "go_fix_refs": [
+            "core/internal/sshnet/mux/muxstream/listener_client.go",
+            "core/internal/sshnet/mux/muxstream/listener_server.go"
+          ],
+          "go_test_refs": [
+            "core/internal/sshnet/mux/muxstream/listener_hardening_ext_test.go::TestMuxStream_WireOrderingWriteCloseAndOverflow"
+          ]
+        }
+      ]
+    },
+    {
+      "name": "TransferDualGenWAL",
+      "spec": "TransferDualGenWAL.tla",
+      "contract_sources": [
+        "core/domain/fsm/transfer.go",
+        "core/domain/fsm/transfer_journal.go",
+        "internal/host/store/journal_store.go",
+        "internal/host/store/wal_frame.go",
+        "core/internal/usecase/transfer/recovery.go",
+        "core/internal/usecase/transfer/stream_transfer.go",
+        "core/internal/usecase/transfer/stream_commit.go",
+        "core/internal/usecase/transfer/internal/xfrcore/recovery.go",
+        "core/internal/usecase/transfer/internal/xfrcore/streamfsm.go",
+        "core/internal/usecase/transfer/internal/xfrstream/ops.go",
+        "core/internal/usecase/transfer/internal/xfrstream/session.go"
+      ],
+      "assumption_sources": [
+        "core/osfs/scoped_fs.go",
+        "core/osfs/locking.go",
+        "core/osfs/fs_unix.go",
+        "core/osfs/fs_windows.go",
+        "core/osfs/fs_other.go",
+        "core/osfs/internal/osfsutil/io.go",
+        "core/osfs/internal/osfsutil/osfsutil.go",
+        "core/osfs/internal/osfsutil/rootops.go",
+        "core/internal/sshnet/sftp/ops_write.go",
+        "core/internal/sshnet/sftp/ops_mutate.go",
+        "core/internal/sshnet/sftp/wire.go",
+        "cmd/xops/adapters_wire.go",
+        "core/engine/internal/assembly/services.go"
+      ],
+      "refinement_contract": {
+        "abstract_summary": "三域非原子持久层（暂存文件、分代哈希链 WAL、RenameAtomic 目标）的跨代提交屏障与崩溃恢复协议。",
+        "protocol_seams": [
+          "Seq==1 CreateExclusive（失败清 0 字节孤儿）与 Seq>1 AppendLineExisting（无 O_CREAT 防复活旧代）",
+          "排他侧车锁内 verifyCommitBarrierLocked 与条件复验裁剪 PruneSupersededGeneration",
+          "无 fsync 免疫的任意位置尾/中段介质位翻转与崩溃窗口",
+          "CommitStarted -> RenameAtomic -> Committed/Aborted 三域非原子提交顺序"
+        ],
+        "out_of_scope": [
+          "两台独立宿主机维护各自本地 WAL 目录同时写同一远端路径（需外部分布式锁）",
+          "老旧 SFTP v3 服务端缺失 posix-rename 扩展与无父目录 fsync 的底层协议限制",
+          "同代跨进程 WAL 追加与 Seq==1 防复活/防分裂脑由 WALJournalStore.appendLocked / verifyInitGenerationBarrierLocked / verifySameGenAppendLocked 在排他条带锁内强制并由 Go 测试验证（注：不串行化两存活同代进程对共享暂存文件的并发写入）；StaleLowerGenAdvance 仅将旧代 verifying 的 4 步折叠为单步（含 uncertain_applied，且在 chunk_wal 跳过 not_applied_abort）",
+          "InjectWALCorruption 尾损坏限定于恢复/裁剪/commit_start_wal 窗口、中段损坏限定于 crashed/fenced 含 CommitStarted 的 WAL，且与 DropUnsyncedWALTail（minKeep >= 1）共享 budget.corruptions；ProcessCrash 在单代终态不触发；PreCommitWALFail 假设理想回滚（Go 对脏残留/0 字节孤儿 fail-closed）；本地下载 NoClobber 为非原子 Lstat + Rename",
+          "全新上传在 VerifyStagedDigest 中信任内存 hasher 摘要（不重哈希远端暂存文件）；TotalBytes == 0 由 Go 单元测试覆盖"
+        ]
+      },
+      "delegated_to_go": [
+        {
+          "item": "internal/host/store 禁止调用带 O_CREAT 语义的 AppendLine（xopsvet SG-21）",
+          "owner_layer": "xopsvet",
+          "refs": [
+            "tools/xopsvet/analyzers/seamguard/rules_spec.go"
+          ]
+        },
+        {
+          "item": "Windows FILE_APPEND_DATA 独立读写句柄回滚截断、父目录 fsync no-op 与跨平台 errno 映射",
+          "owner_layer": "unit",
+          "refs": [
+            "core/osfs/fs_windows.go",
+            "core/osfs/fs_unix.go"
+          ]
+        },
+        {
+          "item": "目录树遍历、SCP 批量传输、中继与 fuzzy patch 等非 WAL 状态机路径",
+          "owner_layer": "unit",
+          "refs": [
+            "core/internal/usecase/transfer/internal/xfrtree",
+            "core/internal/usecase/transfer/internal/xfrrelay"
+          ]
+        },
+        {
+          "item": "基于 SimJournalStore 的 6 类双代恢复场景随机抽样仿真（真实 WALJournalStore 并发/防复活由 internal/host/store/journal_ext_test.go 覆盖）",
+          "owner_layer": "dst",
+          "refs": [
+            "core/internal/usecase/transfer/stream_recovery_ext_test.go",
+            "internal/host/store/journal_ext_test.go"
+          ]
+        }
+      ],
+      "nominal_configs": [
+        {
+          "cfg": "TransferDualGenWAL.cfg",
+          "budget_floors": {
+            "MaxGen": 3,
+            "TotalChunks": 2,
+            "MaxCrashes": 2,
+            "MaxCorruptions": 1,
+            "MaxStaleFaults": 1,
+            "MaxWALFaults": 1
+          },
+          "set_size_floors": {},
+          "relations": [
+            "MaxGen >= 3",
+            "MaxCrashes >= 2"
+          ],
+          "expected_constants": {
+            "ModelBlindPrune": "FALSE"
+          },
+          "budget_notes": "MaxGen=3 and MaxCrashes=2 cover multi-gen WAL recovery, conditional prune, cross-gen commit barrier, and post-fsync bit-rot."
+        }
+      ],
+      "hazard_configs": [
+        {
+          "cfg": "TransferDualGenWAL_PruneRace.cfg",
+          "expected_property": "NoSilentOverwriteAfterCommit",
+          "property_kind": "Invariant",
+          "fault_constant": "ModelBlindPrune",
+          "go_fix_refs": [
+            "internal/host/store/journal_store.go",
+            "core/internal/usecase/transfer/recovery.go"
+          ],
+          "go_test_refs": [
+            "core/internal/usecase/transfer/stream_recovery_ext_test.go::TestRecoverTransfer_PruneTOCTOUAndActiveHandleGuardrails",
+            "internal/host/store/journal_ext_test.go::TestWALPruneSupersededGenerationGuardrails",
+            "internal/host/store/journal_ext_test.go::TestWALSameGenConflictAndSeq1NoResurrection"
+          ]
+        }
+      ]
+    },
+    {
+      "name": "OfflineVaultAndAgent",
+      "spec": "OfflineVaultAndAgent.tla",
+      "contract_sources": [
+        "internal/host/vault/offline",
+        "internal/host/vault/agent/doc.go",
+        "internal/host/vault/agent/server.go",
+        "internal/host/vault/agent/client.go",
+        "internal/host/vault/agent/protocol.go"
+      ],
+      "assumption_sources": [
+        "internal/host/sys/errno_unix.go",
+        "internal/host/sys/errno_windows.go",
+        "internal/host/sys/errno_other.go",
+        "internal/host/sys/vaultagent/transport.go",
+        "internal/host/sys/vaultagent/platform_unix.go",
+        "internal/host/sys/vaultagent/platform_windows.go",
+        "internal/host/sys/vaultagent/platform_other.go",
+        "core/osfs/locking.go",
+        "core/osfs/scoped_fs.go",
+        "core/osfs/fs_unix.go",
+        "core/osfs/fs_windows.go",
+        "core/osfs/fs_other.go",
+        "core/osfs/socket_slot.go",
+        "core/osfs/socket_slot_unix.go",
+        "core/osfs/socket_slot_windows.go",
+        "core/osfs/internal/osfsutil/io.go",
+        "core/osfs/internal/osfsutil/rootops.go",
+        "cmd/xops/adapters_wire.go",
+        "cmd/xops/hooks_vault_agent.go",
+        "cmd/xops/wire_init.go",
+        "cmd/xops/wire_init_offline.go",
+        "cmd/xops/wire_vault_offline.go",
+        "cmd/xops/wire_vault.go"
+      ],
+      "refinement_contract": {
+        "abstract_summary": "多进程离线 AEAD 凭据库（共享/排他锁、不冲突 items_dir 槽位、两步核验回滚、4 元组围栏）与 Agent v2 单调 epoch DEK 缓存协议。",
+        "protocol_seams": [
+          "vault.meta.json.lock -> v.mu / agent IPC 锁序与 Vault.Lock 持排他锁推进 epoch 并同步驱逐",
+          "不冲突 items_dir 槽位与 vault.meta.json 原子替换唯一提交点 + 两步磁盘核验回滚（含 EIO fail-safe）",
+          "两阶段 autoUnlockFromSessionCache（Fetch -> LockShared 复验 (meta, epoch)）",
+          "异步 Unix socket 缓冲迟到 opStore 帧对抗 Agent 单调 minEpochs 围栏（statusStale）"
+        ],
+        "out_of_scope": [
+          "多主机共享网络文件系统无锁并发访问",
+          "密码学原语本身安全性（Argon2id / HKDF / AEAD）",
+          "跨进程已解锁 RAM 句柄（v.aead）不检查 diskSessionEpoch（如 MCP 独立长生命周期句柄）；同进程 currentSession -> Lock -> withCheckedMetaShared 竞态由 lockGen 围栏拦截",
+          "延迟 opStore 帧在规约内受 3 处有限剪枝（budget.ops = 0、~agentEntry.present、budget.ops = 0 \\/ ~inflightStore.present，实际使 inflightStore.epoch 恒为 0 且不可跨 2 次维护）约束；AgentEvictRunning 未建模运行态非崩溃失败；ProcMaintMetaWriteErr 仍以保守跳过驱逐建模（Go 侧已对 bump 后错误调用驱逐）；ProcKeyFileUnlock 将 KDF 与 Phase-2 复验折叠为单步；AgentCrash SIGKILL、vaultID 未规范化 symlink/大小写差异、Windows syncRootParentDirOS no-op 及 Agent Accept/32 并发信号量排队超出 ioTimeout 未在规约内建模"
+        ]
+      },
+      "delegated_to_go": [
+        {
+          "item": "Client.Store 最多 6 次尝试 / 5 次退避共 77ms 与 EvictAtEpoch 具体退避时长（TLA+ 抽象为有界重试计数器）",
+          "owner_layer": "unit",
+          "refs": [
+            "internal/host/vault/agent/client.go",
+            "internal/host/vault/agent/agent_ext_test.go"
+          ]
+        },
+        {
+          "item": "Agent 内存 minEpochs 上限 256 桶驱逐策略（非活跃围栏至少保留 ioTimeout，满载 fail-closed；handleEvictAll 将 minEpochs 推至 epoch+1，可能暂时高于 diskSessionEpoch；注：ioTimeout 计时始于 HandleConn 接受连接与获取 32 并发槽位之后）与进程空启动宽限计时",
+          "owner_layer": "unit",
+          "refs": [
+            "internal/host/vault/agent/server.go",
+            "internal/host/vault/agent/agent_ext_test.go"
+          ]
+        },
+        {
+          "item": "internal/host/sys 中与 vault 无关的系统工具（color/locale/dns/interact/env 等）",
+          "owner_layer": "design",
+          "refs": []
+        }
+      ],
+      "nominal_configs": [
+        {
+          "cfg": "OfflineVaultAndAgent.cfg",
+          "budget_floors": {
+            "MaxGen": 1,
+            "MaxMaintOps": 2,
+            "MaxStoreRetries": 2,
+            "MaxEvictRetries": 1,
+            "MaxNotifyCallers": 2
+          },
+          "set_size_floors": {
+            "VaultProcs": 2
+          },
+          "relations": [
+            "|VaultProcs| >= 2",
+            "MaxMaintOps >= 2",
+            "MaxStoreRetries >= 2"
+          ],
+          "expected_constants": {
+            "ModelRestoreSwapBeforeMeta": "FALSE",
+            "ModelSkipFetchPhase2Verify": "FALSE"
+          },
+          "budget_notes": "2 concurrent vault processes with 2-op maintenance budget covering consecutive Rewrap, ABA Restore, monotonic session epoch, and multi-step retries under pure WF_vars."
+        }
+      ],
+      "hazard_configs": [
+        {
+          "cfg": "OfflineVaultAndAgent_RestoreHazard.cfg",
+          "expected_property": "DiskMetaMatchesActiveDirDEK",
+          "property_kind": "Invariant",
+          "fault_constant": "ModelRestoreSwapBeforeMeta",
+          "go_fix_refs": [
+            "internal/host/vault/offline/maintenance_backup.go",
+            "internal/host/vault/offline/maintenance_reencrypt.go",
+            "internal/host/vault/offline/maintenance_rewrap.go",
+            "internal/host/vault/offline/format.go",
+            "internal/host/vault/offline/storage.go"
+          ],
+          "go_test_refs": [
+            "internal/host/vault/offline/offline_restore_crash_ext_test.go::TestOfflineVault_RestoreSameGenCrashWindows"
+          ]
+        },
+        {
+          "cfg": "OfflineVaultAndAgent_FetchStaleHazard.cfg",
+          "expected_property": "NoStaleSessionCacheInstall",
+          "property_kind": "Action property",
+          "fault_constant": "ModelSkipFetchPhase2Verify",
+          "go_fix_refs": [
+            "internal/host/vault/offline/session_cache.go",
+            "internal/host/vault/offline/storage.go"
+          ],
+          "go_test_refs": [
+            "internal/host/vault/offline/offline_agent_race_ext_test.go::TestOfflineVault_AutoUnlockFromSessionCacheTOCTOUFenced"
+          ]
+        }
+      ]
+    }
+  ]
+}
