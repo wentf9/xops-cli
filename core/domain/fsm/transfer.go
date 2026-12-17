@@ -266,8 +266,8 @@ func selectBothValidDualJournal(
 	if mA.generation > mS.generation {
 		loSt, hiSt, hiEff, hiEv = stS, stA, effA, evA
 	}
-	if loSt.Kind() == TransferKindCommitted && hiSt.Kind() != TransferKindCommitted {
-		return nil, nil, nil, fmt.Errorf("%w: journal generation split-brain: lower generation committed while higher generation uncommitted", ErrCorruptJournal)
+	if loSt.Kind() == TransferKindCommitted {
+		return nil, nil, nil, fmt.Errorf("%w: journal generation split-brain: lower generation already committed (higher=%s)", ErrCorruptJournal, hiSt.Kind().String())
 	}
 	return hiSt, hiEff, hiEv, nil
 }

@@ -48,6 +48,10 @@ func (s *Service) StartTransfer(ctx context.Context, req StartTransferRequest) (
 	return s.runAuthorizedTransferRegister(ctx, spec, func(authCtx context.Context, auth gate.Authorized[security.CapTransfer], emitter *xfrcore.Emitter) (TransferHandleInfo, error) {
 		tid := req.TransferID.OrElse(auth.OperationID())
 		req.TransferID = algebraic.Some(tid)
+		if !s.handles.TryBeginRegistration(tid) {
+			return TransferHandleInfo{}, domi18n.EF(ports.ErrAlreadyExists, domi18n.KeyUCTransferDualActive, domi18n.BoundStr("id", tid.String()))
+		}
+		defer s.handles.EndRegistration(tid)
 		if _, live, lErr := s.lookupLiveHandle(authCtx, tid); lErr != nil || live {
 			if lErr != nil {
 				return TransferHandleInfo{}, lErr
@@ -170,20 +174,51 @@ func (s *Service) dropActiveHandle(tid security.OperationID, h plan.ManagedHandl
 		_ = pool.ReleaseHandle[plan.KindTransfer](s.pool, h)
 	}
 }
+func (s *Service) isStaleHandleErr(err error, callerAlive bool) bool {
+	if err == nil || s.pool.IsClosed() || s.pool.IsHalted() ||
+		errors.Is(err, pool.ErrPoolClosed) || errors.Is(err, pool.ErrGateHalted) {
+		return false
+	}
+	if errors.Is(err, pool.ErrHandleNotFound) ||
+		errors.Is(err, pool.ErrHandleRevoked) ||
+		errors.Is(err, pool.ErrHopRetired) ||
+		errors.Is(err, pool.ErrTeardownEscalated) {
+		return true
+	}
+	return callerAlive && errors.Is(err, context.Canceled)
+}
+func (s *Service) normalizeHandleLockErr(callerCtx, hCtx context.Context, err error) error {
+	if err == nil || !errors.Is(err, context.Canceled) || callerCtx.Err() != nil || hCtx.Err() == nil {
+		return err
+	}
+	if cause := context.Cause(hCtx); cause != nil && !errors.Is(cause, context.Canceled) {
+		return cause
+	}
+	if s.pool.IsHalted() {
+		return pool.ErrGateHalted
+	}
+	if s.pool.IsClosed() {
+		return pool.ErrPoolClosed
+	}
+	return err
+}
 func (s *Service) lookupLiveHandle(ctx context.Context, tid security.OperationID) (plan.ManagedHandle[plan.KindTransfer], bool, error) {
-	h, ok := s.handles.Get(tid)
+	entry, ok := s.handles.Get(tid)
 	if !ok {
 		return algebraic.Zero[plan.ManagedHandle[plan.KindTransfer]](), false, nil
 	}
-	err := pool.WithManagedHandle[plan.KindTransfer, *xfrstream.ManagedSession](ctx, s.pool, h, func(context.Context, *xfrstream.ManagedSession) error { return nil })
-	if errors.Is(err, pool.ErrHandleNotFound) {
-		s.handles.Drop(tid, h)
-		return algebraic.Zero[plan.ManagedHandle[plan.KindTransfer]](), false, nil
+	err := pool.WithManagedHandle[plan.KindTransfer, *xfrstream.ManagedSession](ctx, s.pool, entry.Handle, func(context.Context, *xfrstream.ManagedSession) error { return nil })
+	if s.isStaleHandleErr(err, ctx.Err() == nil) {
+		drop, fErr := s.fenceRevokedSession(ctx, entry.Fence)
+		if drop {
+			s.handles.Drop(tid, entry.Handle)
+		}
+		return algebraic.Zero[plan.ManagedHandle[plan.KindTransfer]](), false, fErr
 	}
 	if err != nil {
 		return algebraic.Zero[plan.ManagedHandle[plan.KindTransfer]](), false, err
 	}
-	return h, true, nil
+	return entry.Handle, true, nil
 }
 func (s *Service) registerStreamSession(
 	ctx context.Context,
@@ -206,6 +241,7 @@ func (s *Service) registerStreamSession(
 	}
 	var startEffs []fsm.TransferEffect
 	var startEvs []fsm.TransferEvent
+	var createdSess *xfrstream.ManagedSession
 	if err = s.pool.WithLease(ctx, req.Plan, func(leaseCtx context.Context, lease *pool.Lease) (regErr error) {
 		info.Handle, regErr = pool.RegisterLeaseHandleWith[plan.KindTransfer](s.pool, lease, handleBinding, func(
 			revokeCtx context.Context,
@@ -213,6 +249,7 @@ func (s *Service) registerStreamSession(
 		) (*xfrstream.ManagedSession, error) {
 			sess, effs, evs, bErr := xfrstream.BuildSession(leaseCtx, revokeCtx, conn, spec, perm, renameSpec, resumedState, freshStart, s.clock.Now().UTC().Round(0))
 			if bErr == nil {
+				createdSess = sess
 				info.TransferID, info.Meta, info.State, startEffs, startEvs = sess.Meta().TransferID(), sess.Meta(), sess.State(), effs, evs
 			}
 			return sess, bErr
@@ -221,13 +258,14 @@ func (s *Service) registerStreamSession(
 	}); err != nil {
 		return TransferHandleInfo{}, err
 	}
-	if !s.handles.TryPut(info.TransferID, info.Handle) {
+	if err = xfrstream.PersistJournalEffects(ctx, s.journals, createdSess, startEffs); err != nil {
+		createdSess.MarkSuperseded()
+		_ = pool.ReleaseHandle[plan.KindTransfer](s.pool, info.Handle)
+		return TransferHandleInfo{}, err
+	}
+	if !s.handles.TryPut(info.TransferID, info.Handle, createdSess) {
 		_ = pool.ReleaseHandle[plan.KindTransfer](s.pool, info.Handle)
 		return TransferHandleInfo{}, domi18n.EF(ports.ErrAlreadyExists, domi18n.KeyUCTransferDualActive, domi18n.BoundStr("id", info.TransferID.String()))
-	}
-	if err = xfrstream.PersistJournalEffects(ctx, s.journals, startEffs); err != nil {
-		s.dropActiveHandle(info.TransferID, info.Handle, true)
-		return TransferHandleInfo{}, err
 	}
 	emitter.EmitFSMTransitions(ctx, fsm.TransferKindInitialized, info.State, startEvs)
 	return info, nil
@@ -249,14 +287,24 @@ func (s *Service) WriteTransferChunk(ctx context.Context, req WriteTransferChunk
 			domi18n.Uint64("max", fsm.MaxTransferChunkBytes),
 		)
 	}
-	return runAuthorizedHandleVal(ctx, s, req.CallBase, hop, req.Handle, "write_chunk", security.RiskSafe, func(
+	var releaseSlot bool
+	var transferID security.OperationID
+	out, err := runAuthorizedHandleVal(ctx, s, req.CallBase, hop, req.Handle, "write_chunk", security.RiskSafe, func(
 		hCtx context.Context,
 		_ gate.Authorized[security.CapTransfer],
 		sess *xfrstream.ManagedSession,
 		emitter *xfrcore.Emitter,
 	) (WriteTransferChunkResult, error) {
-		return xfrstream.WriteUploadChunk(hCtx, s.streamEnv(), sess, emitter, req.Handle.Binding(), req.Offset, req.Data)
+		transferID = sess.Meta().TransferID()
+		var res WriteTransferChunkResult
+		var fErr error
+		res, releaseSlot, fErr = xfrstream.WriteUploadChunk(hCtx, s.streamEnv(), sess, emitter, req.Handle.Binding(), req.Offset, req.Data)
+		return res, fErr
 	})
+	if releaseSlot {
+		s.dropActiveHandle(transferID, req.Handle, true)
+	}
+	return out, err
 }
 func (s *Service) PullTransferChunk(ctx context.Context, req PullTransferChunkRequest) (PullTransferChunkResult, error) {
 	defer closeStream(req.OperationStream)
@@ -278,12 +326,22 @@ func (s *Service) PullTransferChunk(ctx context.Context, req PullTransferChunkRe
 			domi18n.Uint64("max", fsm.MaxTransferChunkBytes),
 		)
 	}
-	return runAuthorizedHandleVal(ctx, s, req.CallBase, hop, req.Handle, "pull_chunk", security.RiskSafe, func(
+	var releaseSlot bool
+	var transferID security.OperationID
+	out, err := runAuthorizedHandleVal(ctx, s, req.CallBase, hop, req.Handle, "pull_chunk", security.RiskSafe, func(
 		hCtx context.Context,
 		_ gate.Authorized[security.CapTransfer],
 		sess *xfrstream.ManagedSession,
 		emitter *xfrcore.Emitter,
 	) (PullTransferChunkResult, error) {
-		return xfrstream.PullDownloadChunk(hCtx, s.streamEnv(), sess, emitter, maxChunk, req.Handle.Binding())
+		transferID = sess.Meta().TransferID()
+		var res PullTransferChunkResult
+		var fErr error
+		res, releaseSlot, fErr = xfrstream.PullDownloadChunk(hCtx, s.streamEnv(), sess, emitter, maxChunk, req.Handle.Binding())
+		return res, fErr
 	})
+	if releaseSlot {
+		s.dropActiveHandle(transferID, req.Handle, true)
+	}
+	return out, err
 }

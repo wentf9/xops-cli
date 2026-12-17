@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io/fs"
 	"os"
 	"strconv"
 	"sync"
@@ -18,6 +19,7 @@ import (
 	"github.com/wentf9/xops-cli/core/domain/execution"
 	"github.com/wentf9/xops-cli/core/domain/fsm"
 	"github.com/wentf9/xops-cli/core/domain/pathalg"
+	"github.com/wentf9/xops-cli/core/domain/plan"
 	"github.com/wentf9/xops-cli/core/domain/security"
 	"github.com/wentf9/xops-cli/core/events"
 	"github.com/wentf9/xops-cli/core/internal/gate"
@@ -267,14 +269,50 @@ func TestRecoveryIronRules_CorruptHighGenAndEmptyPrefixNeverFallback(t *testing.
 		assertZeroJournalMutations(t, rig.journals, p1, d1, "铁律 3")
 	})
 
-	t.Run("healthy_high_gen_supersedes_corrupt_low_gen", func(t *testing.T) {
-		idLowBad := mustOpID(t, rig)
-		rig.journals.inner.CorruptGeneration(idLowBad, 1, errors.New("empty gen 1 header corrupt"))
-		seedGenWithID(t, rig, idLowBad, dest, 2, 8, seedStageCommitted)
-		recLowBad, err := rig.svc.RecoverTransfer(ctx, transfer.RecoverTransferRequest{CallBase: rig.callBase(nil), TransferID: idLowBad, PruneSuperseded: true})
-		requireNoErr(t, err, "健康高代可安全覆盖空前缀损坏低代")
+	t.Run("healthy_high_gen_supersedes_corrupt_low_gen_only_when_aborted_proven", func(t *testing.T) {
+		// Pre-commit Aborted prefix + trailing corruption proves CommitStarted never lived in tail -> safe to prune.
+		idLowAborted := seedAbortedGen(t, rig, dest, 1, 8)
+		rig.journals.inner.CorruptGeneration(idLowAborted, 1, errors.New("gen 1 trailing junk after pre-commit abort"))
+		seedGenWithID(t, rig, idLowAborted, dest, 2, 8, seedStageCommitted)
+		recLowBad, err := rig.svc.RecoverTransfer(ctx, transfer.RecoverTransferRequest{CallBase: rig.callBase(nil), TransferID: idLowAborted, PruneSuperseded: true})
+		requireNoErr(t, err, "健康高代可安全覆盖含完整提交前 Aborted 前缀的尾损坏低代")
 		if recLowBad.SelectedGen != 2 || len(recLowBad.PrunedGenerations) != 1 || recLowBad.PrunedGenerations[0] != 1 {
 			t.Fatalf("应选 gen 2 并裁剪 gen 1: %+v", recLowBad)
+		}
+
+		// Non-Aborted Streaming corrupt lower gen cannot prove absence of CommitStarted -> fail closed, NEVER prune.
+		idLowStreaming := mustOpID(t, rig)
+		seedGenWithID(t, rig, idLowStreaming, dest, 1, 8, seedStageStreaming)
+		rig.journals.inner.CorruptGeneration(idLowStreaming, 1, errors.New("gen 1 corrupt during streaming"))
+		seedGenWithID(t, rig, idLowStreaming, dest, 2, 8, seedStageCommitted)
+		pS, dS := rig.journals.mutationCounts()
+		_, err = rig.svc.RecoverTransfer(ctx, transfer.RecoverTransferRequest{CallBase: rig.callBase(nil), TransferID: idLowStreaming, PruneSuperseded: true})
+		requireErrIs(t, err, transfer.ErrCorruptJournal, "未证明 Aborted 的 Streaming 损坏低代必须 Fail-Closed 禁裁剪")
+		assertZeroJournalMutations(t, rig.journals, pS, dS, "streaming corrupt low gen")
+	})
+
+	t.Run("empty_prefix_or_oversized_corrupt_low_gen_fail_closed", func(t *testing.T) {
+		for _, tc := range []struct {
+			name          string
+			cause         error
+			wantErr       error
+			wantUncertain bool
+		}{
+			{name: "corrupt_line1_empty_prefix", cause: errors.New("empty gen 1 header corrupt"), wantErr: transfer.ErrCorruptJournal},
+			{name: "limit_exceeded_oversized_wal", cause: ports.ErrLimitExceeded, wantErr: transfer.ErrUncertainCommit, wantUncertain: true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				idLowEmpty := mustOpID(t, rig)
+				rig.journals.inner.CorruptGeneration(idLowEmpty, 1, tc.cause)
+				seedGenWithID(t, rig, idLowEmpty, dest, 2, 8, seedStageCommitted)
+				p0, d0 := rig.journals.mutationCounts()
+				res, err := rig.svc.RecoverTransfer(ctx, transfer.RecoverTransferRequest{CallBase: rig.callBase(nil), TransferID: idLowEmpty, PruneSuperseded: true})
+				requireErrIs(t, err, tc.wantErr, "空前缀/超限损坏低代必须 Fail-Closed 禁裁剪")
+				if res.UncertainCommit != tc.wantUncertain {
+					t.Fatalf("%s: UncertainCommit=%v, want %v", tc.name, res.UncertainCommit, tc.wantUncertain)
+				}
+				assertZeroJournalMutations(t, rig.journals, p0, d0, tc.name)
+			})
 		}
 	})
 
@@ -520,11 +558,11 @@ func runOneRecoveryDSTSeed(t *testing.T, rig *transferTestRig, dest fsm.Transfer
 		requireErrIs(t, recErr, transfer.ErrCorruptJournal, "DST seed 铁律3")
 		assertZeroJournalMutations(t, rig.journals, p0, d0, "DST 铁律3")
 	case dstCaseLowCorruptHighHealthyPrune:
-		seedGenWithID(t, rig, id, dest, 1, 8, seedStageStreaming)
-		rig.journals.inner.CorruptGeneration(id, 1, errors.New("dst corrupt low pre-commit"))
+		seedAbortedGenWithID(t, rig, id, dest, 1, 8)
+		rig.journals.inner.CorruptGeneration(id, 1, errors.New("dst corrupt low after pre-commit abort"))
 		seedGenWithID(t, rig, id, dest, 2, 8, seedStageCommitted)
 		res, recErr := rig.svc.RecoverTransfer(ctx, transfer.RecoverTransferRequest{CallBase: rig.callBase(nil), TransferID: id, PruneSuperseded: true})
-		requireNoErr(t, recErr, "DST seed 健康高代覆盖损坏低代")
+		requireNoErr(t, recErr, "DST seed 健康高代覆盖提交前已中止尾损坏低代")
 		if res.SelectedGen != 2 || len(res.PrunedGenerations) != 1 || res.PrunedGenerations[0] != 1 {
 			t.Fatalf("seed=%d 裁剪结果异常: %+v", seed, res)
 		}
@@ -960,6 +998,12 @@ func TestStreamTransfer_CrossRequestSymlinkDriftAndEnrichedAuditParams(t *testin
 func seedAbortedGen(t *testing.T, rig *transferTestRig, dest fsm.TransferDest, gen, total uint64) security.OperationID {
 	t.Helper()
 	id := mustOpID(t, rig)
+	seedAbortedGenWithID(t, rig, id, dest, gen, total)
+	return id
+}
+
+func seedAbortedGenWithID(t *testing.T, rig *transferTestRig, id security.OperationID, dest fsm.TransferDest, gen, total uint64) {
+	t.Helper()
 	meta, err := fsm.NewTransferMeta(fsm.TransferMetaSpec{TransferID: id, Dest: dest, TotalBytes: total, JournalVersion: fsm.JournalVersionV2, Generation: gen})
 	requireNoErr(t, err, "meta")
 	initSt, err := fsm.NewTransferState(meta)
@@ -970,7 +1014,6 @@ func seedAbortedGen(t *testing.T, rig *transferTestRig, dest fsm.TransferDest, g
 	_, effs, _, err = fsm.TransitionTransfer(st, fsm.TransferInputAbort("seeded"))
 	requireNoErr(t, err, "abort")
 	appendTestEffs(t, rig, effs)
-	return id
 }
 
 func hasAuditOutcomeSince(entries []ports.AuditEntry, want ports.AuditOutcome) bool {
@@ -1346,4 +1389,1488 @@ func TestInspectTransfer_CrossPlanHandleAndActiveBindingRejection(t *testing.T) 
 		})
 		requireErrIs(t, err, gate.ErrAuthorizationDenied, "INV-E5: 策略拒绝节点查询未知 ID 必须先由 Gate 拒绝")
 	})
+}
+
+func TestResumeTransfer_StartNextGenSerializesAgainstInFlightCommit(t *testing.T) {
+	defer goleak.VerifyNone(t)
+	ctx := context.Background()
+
+	t.Run("reject_during_verify_before_commit_started_wal", func(t *testing.T) {
+		assertStartNextGenBlockedDuringVerify(t, ctx)
+	})
+	t.Run("reject_during_rename_atomic_after_commit_started_wal", func(t *testing.T) {
+		assertStartNextGenBlockedDuringRename(t, ctx)
+	})
+	t.Run("concurrent_commit_vs_start_next_gen_zero_split_brain", func(t *testing.T) {
+		assertConcurrentCommitVsStartNextGenZeroSplitBrain(t, ctx)
+	})
+}
+
+func assertStartNextGenBlockedDuringVerify(t *testing.T, ctx context.Context) {
+	t.Helper()
+	rig := newTransferRig(t, rigOptions{omitOperatorRead: true})
+	defer rig.close()
+	requireNoErr(t, rig.remoteFS.MkdirAll(ctx, mustRemotePath(t, "/race"), 0o755), "MkdirAll /race")
+	dest, err := fsm.NewUploadDest(mustRemotePath(t, "/race/verify.bin"))
+	requireNoErr(t, err, "dest")
+	payload := []byte("verify-barrier-payload")
+	info1, err := rig.svc.StartTransfer(ctx, transfer.StartTransferRequest{
+		CallBase: rig.callBase(nil), Dest: dest, TotalBytes: uint64(len(payload)), ExpectedDigest: algebraic.Some(security.DigestBytes(payload)),
+	})
+	requireNoErr(t, err, "StartTransfer")
+	_, err = rig.svc.WriteTransferChunk(ctx, transfer.WriteTransferChunkRequest{
+		CallBase: rig.callBase(nil), Handle: info1.Handle, Offset: 0, Data: payload,
+	})
+	requireNoErr(t, err, "WriteTransferChunk")
+	// 退掉旧连接并同代恢复，使 CommitTransfer 在 VerifyStagedDigest 阶段触发远端 ReadChunk（此时 CommitStarted 尚未落盘）。
+	hopDig, _ := rig.plan.HopDigestAt(0)
+	requireNoErr(t, rig.pool.RetireHop(hopDig), "RetireHop")
+	resumed, err := rig.svc.ResumeTransfer(ctx, transfer.ResumeTransferRequest{
+		CallBase: rig.callBase(nil), TransferID: info1.TransferID, StartNextGen: false,
+	})
+	requireNoErr(t, err, "ResumeTransfer same gen")
+
+	enteredCh := make(chan struct{})
+	releaseCh := make(chan struct{})
+	var enterOnce sync.Once
+	rig.dialer.mu.Lock()
+	rig.dialer.onReadChunk = func(c context.Context, _ pathalg.RemotePath, _, _ int64) error {
+		enterOnce.Do(func() { close(enteredCh) })
+		select {
+		case <-releaseCh:
+			return nil
+		case <-c.Done():
+			return c.Err()
+		}
+	}
+	rig.dialer.mu.Unlock()
+	defer func() {
+		rig.dialer.mu.Lock()
+		rig.dialer.onReadChunk = nil
+		rig.dialer.mu.Unlock()
+	}()
+
+	var comRes transfer.CommitTransferResult
+	var comErr error
+	requireNoErr(t, conc.RunWait(ctx, func(_ context.Context, n *conc.Nursery) error {
+		if gErr := n.Go(func(c context.Context) error {
+			comRes, comErr = rig.svc.CommitTransfer(c, transfer.CommitTransferRequest{CallBase: rig.callBase(nil), Handle: resumed.Handle})
+			return nil
+		}); gErr != nil {
+			return gErr
+		}
+		<-enteredCh
+		_, nextErr := rig.svc.ResumeTransfer(ctx, transfer.ResumeTransferRequest{
+			CallBase: rig.callBase(nil), TransferID: info1.TransferID, StartNextGen: true,
+		})
+		close(releaseCh)
+		if !errors.Is(nextErr, fsm.ErrIllegalTransition) {
+			t.Errorf("在途 CommitTransfer(Verifying) 期间 StartNextGen 必须返回 ErrIllegalTransition，实际=%v", nextErr)
+		}
+		return nil
+	}), "run verify barrier")
+	requireNoErr(t, comErr, "CommitTransfer must complete cleanly")
+	if comRes.State == nil || comRes.State.Kind() != fsm.TransferKindCommitted {
+		t.Fatalf("Gen 1 应正常提交完成，实际=%+v", comRes)
+	}
+	snaps, err := rig.journals.LoadGenerations(ctx, info1.TransferID)
+	requireNoErr(t, err, "LoadGenerations")
+	if len(snaps) != 1 || snaps[0].Generation() != 1 {
+		t.Fatalf("不得生成 Gen 2 WAL（防止脑裂），实际 generations=%d", len(snaps))
+	}
+}
+
+func assertStartNextGenBlockedDuringRename(t *testing.T, ctx context.Context) {
+	t.Helper()
+	rig := newTransferRig(t, rigOptions{omitOperatorRead: true})
+	defer rig.close()
+	requireNoErr(t, rig.remoteFS.MkdirAll(ctx, mustRemotePath(t, "/race"), 0o755), "MkdirAll /race")
+	dest, err := fsm.NewUploadDest(mustRemotePath(t, "/race/rename.bin"))
+	requireNoErr(t, err, "dest")
+	payload := []byte("rename-barrier-payload")
+	info1, err := rig.svc.StartTransfer(ctx, transfer.StartTransferRequest{
+		CallBase: rig.callBase(nil), Dest: dest, TotalBytes: uint64(len(payload)),
+	})
+	requireNoErr(t, err, "StartTransfer")
+	_, err = rig.svc.WriteTransferChunk(ctx, transfer.WriteTransferChunkRequest{
+		CallBase: rig.callBase(nil), Handle: info1.Handle, Offset: 0, Data: payload,
+	})
+	requireNoErr(t, err, "WriteTransferChunk")
+
+	enteredCh := make(chan struct{})
+	releaseCh := make(chan struct{})
+	var enterOnce sync.Once
+	rig.dialer.mu.Lock()
+	rig.dialer.onBeforeRenameAtomic = func(c context.Context, _, _ pathalg.RemotePath) error {
+		enterOnce.Do(func() { close(enteredCh) })
+		select {
+		case <-releaseCh:
+			return nil
+		case <-c.Done():
+			return c.Err()
+		}
+	}
+	rig.dialer.mu.Unlock()
+	defer func() {
+		rig.dialer.mu.Lock()
+		rig.dialer.onBeforeRenameAtomic = nil
+		rig.dialer.mu.Unlock()
+	}()
+
+	var comRes transfer.CommitTransferResult
+	var comErr error
+	requireNoErr(t, conc.RunWait(ctx, func(_ context.Context, n *conc.Nursery) error {
+		if gErr := n.Go(func(c context.Context) error {
+			comRes, comErr = rig.svc.CommitTransfer(c, transfer.CommitTransferRequest{CallBase: rig.callBase(nil), Handle: info1.Handle})
+			return nil
+		}); gErr != nil {
+			return gErr
+		}
+		<-enteredCh
+		_, nextErr := rig.svc.ResumeTransfer(ctx, transfer.ResumeTransferRequest{
+			CallBase: rig.callBase(nil), TransferID: info1.TransferID, StartNextGen: true,
+		})
+		close(releaseCh)
+		if !errors.Is(nextErr, transfer.ErrUncertainCommit) && !errors.Is(nextErr, fsm.ErrIllegalTransition) {
+			t.Errorf("RenameAtomic 在途期间 StartNextGen 必须拒绝，实际=%v", nextErr)
+		}
+		return nil
+	}), "run rename barrier")
+	requireNoErr(t, comErr, "CommitTransfer must complete cleanly")
+	if comRes.State == nil || comRes.State.Kind() != fsm.TransferKindCommitted {
+		t.Fatalf("Gen 1 应正常提交完成，实际=%+v", comRes)
+	}
+	snaps, err := rig.journals.LoadGenerations(ctx, info1.TransferID)
+	requireNoErr(t, err, "LoadGenerations")
+	if len(snaps) != 1 || snaps[0].Generation() != 1 {
+		t.Fatalf("RenameAtomic 在途期间不得生成 Gen 2 WAL，实际 generations=%d", len(snaps))
+	}
+}
+
+func assertConcurrentCommitVsStartNextGenZeroSplitBrain(t *testing.T, ctx context.Context) {
+	t.Helper()
+	rig := newTransferRig(t, rigOptions{omitOperatorRead: true})
+	defer rig.close()
+	requireNoErr(t, rig.remoteFS.MkdirAll(ctx, mustRemotePath(t, "/race"), 0o755), "MkdirAll /race")
+
+	for round := range 24 {
+		dest, err := fsm.NewUploadDest(mustRemotePath(t, "/race/stress-"+strconv.Itoa(round)+".bin"))
+		requireNoErr(t, err, "dest")
+		payload := []byte("stress-payload-data")
+		info1, err := rig.svc.StartTransfer(ctx, transfer.StartTransferRequest{
+			CallBase: rig.callBase(nil), Dest: dest, TotalBytes: uint64(len(payload)),
+		})
+		requireNoErr(t, err, "StartTransfer")
+		_, err = rig.svc.WriteTransferChunk(ctx, transfer.WriteTransferChunkRequest{
+			CallBase: rig.callBase(nil), Handle: info1.Handle, Offset: 0, Data: payload,
+		})
+		requireNoErr(t, err, "WriteTransferChunk")
+
+		startCh := make(chan struct{})
+		var comErr, nextErr error
+		var nextInfo transfer.TransferHandleInfo
+		requireNoErr(t, conc.RunWait(ctx, func(_ context.Context, n *conc.Nursery) error {
+			if gErr := n.Go(func(c context.Context) error {
+				<-startCh
+				_, comErr = rig.svc.CommitTransfer(c, transfer.CommitTransferRequest{CallBase: rig.callBase(nil), Handle: info1.Handle})
+				return nil
+			}); gErr != nil {
+				return gErr
+			}
+			if gErr := n.Go(func(c context.Context) error {
+				<-startCh
+				nextInfo, nextErr = rig.svc.ResumeTransfer(c, transfer.ResumeTransferRequest{
+					CallBase: rig.callBase(nil), TransferID: info1.TransferID, StartNextGen: true,
+				})
+				return nil
+			}); gErr != nil {
+				return gErr
+			}
+			close(startCh)
+			return nil
+		}), "stress round")
+
+		if comErr == nil && nextErr == nil {
+			t.Fatalf("round %d: CommitTransfer 与 StartNextGen 严禁同时成功（发生双代脑裂！）", round)
+		}
+		if comErr != nil && nextErr != nil {
+			t.Fatalf("round %d: 至少应有一方胜出，实际 comErr=%v nextErr=%v", round, comErr, nextErr)
+		}
+		rec, recErr := rig.svc.RecoverTransfer(ctx, transfer.RecoverTransferRequest{CallBase: rig.callBase(nil), TransferID: info1.TransferID})
+		requireNoErr(t, recErr, "RecoverTransfer after race must not see split-brain or corrupt WAL")
+		if comErr == nil {
+			if rec.SelectedGen != 1 || rec.State.Kind() != fsm.TransferKindCommitted {
+				t.Fatalf("round %d: Gen 1 胜出后恢复状态异常: %+v", round, rec)
+			}
+			continue
+		}
+		if rec.SelectedGen != 2 || rec.State.Kind() != fsm.TransferKindStreaming {
+			t.Fatalf("round %d: Gen 2 胜出后恢复状态异常: %+v", round, rec)
+		}
+		_, err = rig.svc.WriteTransferChunk(ctx, transfer.WriteTransferChunkRequest{
+			CallBase: rig.callBase(nil), Handle: nextInfo.Handle, Offset: 0, Data: payload,
+		})
+		requireNoErr(t, err, "write gen 2")
+		com2, err := rig.svc.CommitTransfer(ctx, transfer.CommitTransferRequest{CallBase: rig.callBase(nil), Handle: nextInfo.Handle})
+		requireNoErr(t, err, "commit gen 2")
+		if com2.State == nil || com2.State.Kind() != fsm.TransferKindCommitted {
+			t.Fatalf("round %d: Gen 2 提交结果异常: %+v", round, com2)
+		}
+	}
+}
+
+func TestResumeTransfer_PostInitialWALReadBarrierAgainstCommitAndAbort(t *testing.T) {
+	defer goleak.VerifyNone(t)
+	ctx := context.Background()
+
+	t.Run("commit_completes_after_initial_wal_read_zero_split_brain_or_double_commit", func(t *testing.T) {
+		assertResumeAfterInitialWALReadBlockedByCommit(t, ctx, true)
+		assertResumeAfterInitialWALReadBlockedByCommit(t, ctx, false)
+	})
+	t.Run("abort_completes_after_initial_wal_read_zero_post_abort_resurrection", func(t *testing.T) {
+		assertResumeAfterInitialWALReadBlockedByAbort(t, ctx, true)
+		assertResumeAfterInitialWALReadBlockedByAbort(t, ctx, false)
+	})
+	t.Run("direct_operator_fences_old_handle_before_wal_read", func(t *testing.T) {
+		assertDirectResumeFencesOldHandleBeforeWALRead(t, ctx)
+	})
+	t.Run("invalid_next_gen_resume_preserves_live_handle_and_revoked_handle_consistency", func(t *testing.T) {
+		assertInvalidResumePreservesLiveHandleAndRevokedConsistency(t, ctx)
+	})
+}
+
+func assertResumeAfterInitialWALReadBlockedByCommit(t *testing.T, ctx context.Context, startNextGen bool) {
+	t.Helper()
+	rig := newTransferRig(t, rigOptions{
+		profile:          gate.PolicyProfileStrictAgent,
+		approvalThresh:   security.RiskDangerous,
+		omitOperatorRead: true,
+	})
+	defer rig.close()
+	requireNoErr(t, rig.remoteFS.MkdirAll(ctx, mustRemotePath(t, "/race"), 0o755), "MkdirAll /race")
+	dest, err := fsm.NewUploadDest(mustRemotePath(t, "/race/wal-commit-"+strconv.FormatBool(startNextGen)+".bin"))
+	requireNoErr(t, err, "dest")
+	payload := []byte("wal-barrier-commit-payload")
+	info1, err := rig.svc.StartTransfer(ctx, transfer.StartTransferRequest{
+		CallBase: rig.callBase(nil), Dest: dest, TotalBytes: uint64(len(payload)),
+	})
+	requireNoErr(t, err, "StartTransfer")
+	_, err = rig.svc.WriteTransferChunk(ctx, transfer.WriteTransferChunkRequest{
+		CallBase: rig.callBase(nil), Handle: info1.Handle, Offset: 0, Data: payload,
+	})
+	requireNoErr(t, err, "WriteTransferChunk")
+
+	loadsBefore := rig.journals.loadGenCalls.Load()
+	enteredCh := make(chan struct{})
+	releaseCh := make(chan struct{})
+	var enterOnce sync.Once
+	rig.journals.mu.Lock()
+	rig.journals.onAfterLoadGenerations = func(c context.Context, id security.OperationID, callNum int64) {
+		if !id.Equal(info1.TransferID) || callNum != loadsBefore+1 {
+			return
+		}
+		enterOnce.Do(func() { close(enteredCh) })
+		select {
+		case <-releaseCh:
+		case <-c.Done():
+		}
+	}
+	rig.journals.mu.Unlock()
+	defer func() {
+		rig.journals.mu.Lock()
+		rig.journals.onAfterLoadGenerations = nil
+		rig.journals.mu.Unlock()
+	}()
+
+	var resErr error
+	resBase := rig.callBase(nil)
+	resBase.Approver = newTransferApprover(ports.ApprovalDecisionApproved)
+	requireNoErr(t, conc.RunWait(ctx, func(_ context.Context, n *conc.Nursery) error {
+		if gErr := n.Go(func(c context.Context) error {
+			_, resErr = rig.svc.ResumeTransfer(c, transfer.ResumeTransferRequest{
+				CallBase: resBase, TransferID: info1.TransferID, StartNextGen: startNextGen,
+			})
+			return nil
+		}); gErr != nil {
+			return gErr
+		}
+		<-enteredCh
+		comRes, comErr := rig.svc.CommitTransfer(ctx, transfer.CommitTransferRequest{
+			CallBase: rig.callBase(nil), Handle: info1.Handle,
+		})
+		close(releaseCh)
+		if comErr != nil || comRes.State == nil || comRes.State.Kind() != fsm.TransferKindCommitted {
+			t.Errorf("CommitTransfer 必须成功落盘并释放旧句柄: res=%+v err=%v", comRes, comErr)
+		}
+		return nil
+	}), "run commit barrier")
+
+	requireErrIs(t, resErr, fsm.ErrIllegalTransition, "CommitTransfer 完成后 ResumeTransfer 必须重读 WAL 并拒绝终态")
+	if rig.journals.loadGenCalls.Load() < loadsBefore+2 {
+		t.Fatalf("ResumeTransfer 必须在 handleExistingLiveTransfer 后再次读取 WAL: before=%d after=%d", loadsBefore, rig.journals.loadGenCalls.Load())
+	}
+	if rig.pool.Stats().ActiveHandles != 0 {
+		t.Fatalf("不得残留活跃句柄，实际=%d", rig.pool.Stats().ActiveHandles)
+	}
+	snaps, err := rig.journals.inner.LoadGenerations(ctx, info1.TransferID)
+	requireNoErr(t, err, "LoadGenerations")
+	if len(snaps) != 1 || snaps[0].Generation() != 1 {
+		t.Fatalf("严禁生成 Gen 2 WAL（双代脑裂/双提交），实际 generations=%d", len(snaps))
+	}
+	rec, err := rig.svc.RecoverTransfer(ctx, transfer.RecoverTransferRequest{CallBase: rig.callBase(nil), TransferID: info1.TransferID})
+	requireNoErr(t, err, "RecoverTransfer")
+	if rec.SelectedGen != 1 || rec.State.Kind() != fsm.TransferKindCommitted {
+		t.Fatalf("终态必须保持 Gen 1 Committed，实际=%+v", rec)
+	}
+}
+
+func assertResumeAfterInitialWALReadBlockedByAbort(t *testing.T, ctx context.Context, startNextGen bool) {
+	t.Helper()
+	rig := newTransferRig(t, rigOptions{
+		profile:          gate.PolicyProfileStrictAgent,
+		approvalThresh:   security.RiskDangerous,
+		omitOperatorRead: true,
+	})
+	defer rig.close()
+	requireNoErr(t, rig.remoteFS.MkdirAll(ctx, mustRemotePath(t, "/race"), 0o755), "MkdirAll /race")
+	dest, err := fsm.NewUploadDest(mustRemotePath(t, "/race/wal-abort-"+strconv.FormatBool(startNextGen)+".bin"))
+	requireNoErr(t, err, "dest")
+	info1, err := rig.svc.StartTransfer(ctx, transfer.StartTransferRequest{
+		CallBase: rig.callBase(nil), Dest: dest, TotalBytes: 16,
+	})
+	requireNoErr(t, err, "StartTransfer")
+	_, err = rig.svc.WriteTransferChunk(ctx, transfer.WriteTransferChunkRequest{
+		CallBase: rig.callBase(nil), Handle: info1.Handle, Offset: 0, Data: []byte("12345678"),
+	})
+	requireNoErr(t, err, "WriteTransferChunk")
+
+	loadsBefore := rig.journals.loadGenCalls.Load()
+	enteredCh := make(chan struct{})
+	releaseCh := make(chan struct{})
+	var enterOnce sync.Once
+	rig.journals.mu.Lock()
+	rig.journals.onAfterLoadGenerations = func(c context.Context, id security.OperationID, callNum int64) {
+		if !id.Equal(info1.TransferID) || callNum != loadsBefore+1 {
+			return
+		}
+		enterOnce.Do(func() { close(enteredCh) })
+		select {
+		case <-releaseCh:
+		case <-c.Done():
+		}
+	}
+	rig.journals.mu.Unlock()
+	defer func() {
+		rig.journals.mu.Lock()
+		rig.journals.onAfterLoadGenerations = nil
+		rig.journals.mu.Unlock()
+	}()
+
+	var resErr error
+	resBase := rig.callBase(nil)
+	resBase.Approver = newTransferApprover(ports.ApprovalDecisionApproved)
+	requireNoErr(t, conc.RunWait(ctx, func(_ context.Context, n *conc.Nursery) error {
+		if gErr := n.Go(func(c context.Context) error {
+			_, resErr = rig.svc.ResumeTransfer(c, transfer.ResumeTransferRequest{
+				CallBase: resBase, TransferID: info1.TransferID, StartNextGen: startNextGen,
+			})
+			return nil
+		}); gErr != nil {
+			return gErr
+		}
+		<-enteredCh
+		abErr := rig.svc.AbortTransfer(ctx, transfer.AbortTransferRequest{
+			CallBase: rig.callBase(nil), Handle: info1.Handle, Reason: "concurrent abort",
+		})
+		close(releaseCh)
+		if abErr != nil {
+			t.Errorf("AbortTransfer 必须成功中止并释放旧句柄: %v", abErr)
+		}
+		return nil
+	}), "run abort barrier")
+
+	requireErrIs(t, resErr, fsm.ErrIllegalTransition, "AbortTransfer 完成后 ResumeTransfer 严禁复活已中止任务")
+	if rig.pool.Stats().ActiveHandles != 0 {
+		t.Fatalf("不得残留复活句柄，实际=%d", rig.pool.Stats().ActiveHandles)
+	}
+	snaps, err := rig.journals.inner.LoadGenerations(ctx, info1.TransferID)
+	requireNoErr(t, err, "LoadGenerations")
+	if len(snaps) != 1 || snaps[0].Generation() != 1 {
+		t.Fatalf("中止后严禁生成 Gen 2 WAL，实际 generations=%d", len(snaps))
+	}
+	rec, err := rig.svc.RecoverTransfer(ctx, transfer.RecoverTransferRequest{CallBase: rig.callBase(nil), TransferID: info1.TransferID})
+	requireNoErr(t, err, "RecoverTransfer")
+	if rec.SelectedGen != 1 || rec.State.Kind() != fsm.TransferKindAborted {
+		t.Fatalf("终态必须保持 Gen 1 Aborted，实际=%+v", rec)
+	}
+}
+
+func assertDirectResumeFencesOldHandleBeforeWALRead(t *testing.T, ctx context.Context) {
+	t.Helper()
+	rig := newTransferRig(t, rigOptions{omitOperatorRead: true})
+	defer rig.close()
+	requireNoErr(t, rig.remoteFS.MkdirAll(ctx, mustRemotePath(t, "/race"), 0o755), "MkdirAll /race")
+	dest, err := fsm.NewUploadDest(mustRemotePath(t, "/race/fence-before-wal.bin"))
+	requireNoErr(t, err, "dest")
+	payload := []byte("fence-before-wal-payload")
+	info1, err := rig.svc.StartTransfer(ctx, transfer.StartTransferRequest{
+		CallBase: rig.callBase(nil), Dest: dest, TotalBytes: uint64(len(payload)),
+	})
+	requireNoErr(t, err, "StartTransfer")
+	_, err = rig.svc.WriteTransferChunk(ctx, transfer.WriteTransferChunkRequest{
+		CallBase: rig.callBase(nil), Handle: info1.Handle, Offset: 0, Data: payload,
+	})
+	requireNoErr(t, err, "WriteTransferChunk")
+
+	loadsBefore := rig.journals.loadGenCalls.Load()
+	enteredCh := make(chan struct{})
+	releaseCh := make(chan struct{})
+	var enterOnce sync.Once
+	rig.journals.mu.Lock()
+	rig.journals.onAfterLoadGenerations = func(c context.Context, id security.OperationID, callNum int64) {
+		if !id.Equal(info1.TransferID) || callNum != loadsBefore+1 {
+			return
+		}
+		enterOnce.Do(func() { close(enteredCh) })
+		select {
+		case <-releaseCh:
+		case <-c.Done():
+		}
+	}
+	rig.journals.mu.Unlock()
+	defer func() {
+		rig.journals.mu.Lock()
+		rig.journals.onAfterLoadGenerations = nil
+		rig.journals.mu.Unlock()
+	}()
+
+	var g2Info transfer.TransferHandleInfo
+	var resErr error
+	requireNoErr(t, conc.RunWait(ctx, func(_ context.Context, n *conc.Nursery) error {
+		if gErr := n.Go(func(c context.Context) error {
+			g2Info, resErr = rig.svc.ResumeTransfer(c, transfer.ResumeTransferRequest{
+				CallBase: rig.callBase(nil), TransferID: info1.TransferID, StartNextGen: true,
+			})
+			return nil
+		}); gErr != nil {
+			return gErr
+		}
+		<-enteredCh
+		// 此时 ResumeTransfer 已完成 fenceAndDropLiveTransfer，旧句柄必须已被吊销，迟到的 Commit/Abort 均不得成功。
+		_, comErr := rig.svc.CommitTransfer(ctx, transfer.CommitTransferRequest{CallBase: rig.callBase(nil), Handle: info1.Handle})
+		abErr := rig.svc.AbortTransfer(ctx, transfer.AbortTransferRequest{CallBase: rig.callBase(nil), Handle: info1.Handle, Reason: "late abort"})
+		close(releaseCh)
+		if !errors.Is(comErr, pool.ErrHandleNotFound) && !errors.Is(comErr, pool.ErrHandleRevoked) {
+			t.Errorf("WAL 读取阶段旧句柄应已被吊销，CommitTransfer 实际=%v", comErr)
+		}
+		if !errors.Is(abErr, pool.ErrHandleNotFound) && !errors.Is(abErr, pool.ErrHandleRevoked) {
+			t.Errorf("WAL 读取阶段旧句柄应已被吊销，AbortTransfer 实际=%v", abErr)
+		}
+		return nil
+	}), "run post-fence barrier")
+
+	requireNoErr(t, resErr, "ResumeTransfer(StartNextGen=true) 应干净启动 Gen 2")
+	if g2Info.Meta.Generation() != 2 {
+		t.Fatalf("期望 Gen 2，实际=%d", g2Info.Meta.Generation())
+	}
+	_, err = rig.svc.WriteTransferChunk(ctx, transfer.WriteTransferChunkRequest{
+		CallBase: rig.callBase(nil), Handle: g2Info.Handle, Offset: 0, Data: payload,
+	})
+	requireNoErr(t, err, "write gen 2")
+	com2, err := rig.svc.CommitTransfer(ctx, transfer.CommitTransferRequest{CallBase: rig.callBase(nil), Handle: g2Info.Handle})
+	requireNoErr(t, err, "commit gen 2")
+	if com2.State == nil || com2.State.Kind() != fsm.TransferKindCommitted {
+		t.Fatalf("Gen 2 应正常提交完成，实际=%+v", com2)
+	}
+}
+
+func assertInvalidResumePreservesLiveHandleAndRevokedConsistency(t *testing.T, ctx context.Context) {
+	t.Helper()
+	rig := newTransferRig(t, rigOptions{omitOperatorRead: true})
+	defer rig.close()
+	requireNoErr(t, rig.remoteFS.MkdirAll(ctx, mustRemotePath(t, "/race"), 0o755), "MkdirAll /race")
+	dest, err := fsm.NewUploadDest(mustRemotePath(t, "/race/invalid-and-revoked.bin"))
+	requireNoErr(t, err, "dest")
+	payload := []byte("preserve-live-payload")
+	info1, err := rig.svc.StartTransfer(ctx, transfer.StartTransferRequest{
+		CallBase: rig.callBase(nil), Dest: dest, TotalBytes: uint64(len(payload)),
+	})
+	requireNoErr(t, err, "StartTransfer")
+	_, err = rig.svc.WriteTransferChunk(ctx, transfer.WriteTransferChunkRequest{
+		CallBase: rig.callBase(nil), Handle: info1.Handle, Offset: 0, Data: payload,
+	})
+	requireNoErr(t, err, "WriteTransferChunk")
+
+	// 非法 Perm 的 StartNextGen 请求必须在 MarkSuperseded 前拒绝，不得误杀活跃的 Gen 1 会话。
+	_, err = rig.svc.ResumeTransfer(ctx, transfer.ResumeTransferRequest{
+		CallBase:               rig.callBase(nil),
+		TransferID:             info1.TransferID,
+		StartNextGen:           true,
+		TransferSessionOptions: transfer.TransferSessionOptions{Perm: algebraic.Some(fs.FileMode(0o7777))},
+	})
+	requireErrIs(t, err, transfer.ErrInvalidRequest, "非法 Perm 必须拒绝")
+	if rig.pool.Stats().ActiveHandles != 1 {
+		t.Fatalf("非法 StartNextGen 请求不得误删活跃 Gen 1 句柄，实际=%d", rig.pool.Stats().ActiveHandles)
+	}
+
+	// 吊销活跃句柄后，无显式 Handle 的 InspectTransfer 与同代 ResumeTransfer 须自动清理失活句柄并回落到 WAL。
+	_ = rig.pool.RevokeHandlesByPlan(rig.plan.PlanDigest())
+	snap, err := rig.svc.InspectTransfer(ctx, transfer.InspectTransferRequest{
+		CallBase: rig.callBase(nil), TransferID: info1.TransferID,
+	})
+	requireNoErr(t, err, "InspectTransfer 在句柄吊销后必须回落 WAL")
+	if snap.LiveHandle || snap.StateKind != fsm.TransferKindVerifying {
+		t.Fatalf("期望非活跃 WAL 快照 Verifying，实际=%+v", snap)
+	}
+	_, err = rig.svc.InspectTransfer(ctx, transfer.InspectTransferRequest{
+		CallBase: rig.callBase(nil), TransferID: info1.TransferID, Handle: algebraic.Some(info1.Handle),
+	})
+	if !errors.Is(err, pool.ErrHandleNotFound) && !errors.Is(err, pool.ErrHandleRevoked) {
+		t.Fatalf("显式传入已吊销 Handle 的 InspectTransfer 必须返回句柄失活错误，实际=%v", err)
+	}
+	resumed, err := rig.svc.ResumeTransfer(ctx, transfer.ResumeTransferRequest{
+		CallBase: rig.callBase(nil), TransferID: info1.TransferID, StartNextGen: false,
+	})
+	requireNoErr(t, err, "句柄吊销后同代 ResumeTransfer 应成功重建")
+	comRes, err := rig.svc.CommitTransfer(ctx, transfer.CommitTransferRequest{CallBase: rig.callBase(nil), Handle: resumed.Handle})
+	requireNoErr(t, err, "CommitTransfer after resume")
+	if comRes.State == nil || comRes.State.Kind() != fsm.TransferKindCommitted {
+		t.Fatalf("恢复后提交状态异常: %+v", comRes)
+	}
+}
+
+func TestResumeTransfer_ExternalPoolRevocationFencesInFlightCommit(t *testing.T) {
+	defer goleak.VerifyNone(t)
+	ctx := context.Background()
+
+	t.Run("revoked_before_commit_started_wal_fences_and_zero_split_brain", func(t *testing.T) {
+		assertExternalRevokeBeforeCommitWALFencesNextGen(t, ctx)
+	})
+	t.Run("revoked_after_commit_started_before_rename_returns_uncertain_zero_double_commit", func(t *testing.T) {
+		assertExternalRevokeAfterCommitStartedBeforeRename(t, ctx)
+	})
+	t.Run("inspect_transfer_returns_pool_closed_and_halted_without_wal_fallback", func(t *testing.T) {
+		assertInspectReturnsPoolErrorWithoutWALFallback(t, ctx, false)
+		assertInspectReturnsPoolErrorWithoutWALFallback(t, ctx, true)
+	})
+}
+
+func assertExternalRevokeBeforeCommitWALFencesNextGen(t *testing.T, ctx context.Context) {
+	t.Helper()
+	rig := newTransferRig(t, rigOptions{omitOperatorRead: true})
+	defer rig.close()
+	requireNoErr(t, rig.remoteFS.MkdirAll(ctx, mustRemotePath(t, "/race"), 0o755), "MkdirAll /race")
+	dest, err := fsm.NewUploadDest(mustRemotePath(t, "/race/ext-revoke-pre-wal.bin"))
+	requireNoErr(t, err, "dest")
+	payload := []byte("ext-revoke-pre-wal-payload")
+	info1, err := rig.svc.StartTransfer(ctx, transfer.StartTransferRequest{
+		CallBase: rig.callBase(nil), Dest: dest, TotalBytes: uint64(len(payload)), ExpectedDigest: algebraic.Some(security.DigestBytes(payload)),
+	})
+	requireNoErr(t, err, "StartTransfer")
+	_, err = rig.svc.WriteTransferChunk(ctx, transfer.WriteTransferChunkRequest{
+		CallBase: rig.callBase(nil), Handle: info1.Handle, Offset: 0, Data: payload,
+	})
+	requireNoErr(t, err, "WriteTransferChunk")
+	// 退掉旧连接并同代恢复，使 CommitTransfer 在 VerifyStagedDigest 阶段触发远端 ReadChunk（位于 CommitStarted WAL 写入之前）。
+	hopDig, _ := rig.plan.HopDigestAt(0)
+	requireNoErr(t, rig.pool.RetireHop(hopDig), "RetireHop")
+	resumed, err := rig.svc.ResumeTransfer(ctx, transfer.ResumeTransferRequest{
+		CallBase: rig.callBase(nil), TransferID: info1.TransferID, StartNextGen: false,
+	})
+	requireNoErr(t, err, "ResumeTransfer same gen")
+
+	commitPausedCh := make(chan struct{})
+	releaseCommitCh := make(chan struct{})
+	resumeDoneCh := make(chan struct{})
+	var pauseOnce sync.Once
+	var commitReleased atomic.Bool
+	var walReadBeforeRelease atomic.Bool
+	var renameCalls atomic.Int64
+
+	rig.dialer.mu.Lock()
+	rig.dialer.onReadChunk = func(_ context.Context, _ pathalg.RemotePath, _, _ int64) error {
+		pauseOnce.Do(func() { close(commitPausedCh) })
+		// 故意忽略 ctx.Done()，确保在外部 RevokeHandlesByPlan 后仍持有 sess.Mu() 并返回 nil，
+		// 同步验证 HandleTable.Fence.Mu() 阻塞等待与 DriveCommit 同步 checkNotRevoked() 防线。
+		<-releaseCommitCh
+		return nil
+	}
+	rig.dialer.onBeforeRenameAtomic = func(_ context.Context, _, _ pathalg.RemotePath) error {
+		renameCalls.Add(1)
+		return nil
+	}
+	rig.dialer.mu.Unlock()
+	defer func() {
+		rig.dialer.mu.Lock()
+		rig.dialer.onReadChunk = nil
+		rig.dialer.onBeforeRenameAtomic = nil
+		rig.dialer.mu.Unlock()
+	}()
+
+	rig.journals.mu.Lock()
+	rig.journals.onAfterLoadGenerations = func(_ context.Context, id security.OperationID, _ int64) {
+		if id.Equal(info1.TransferID) && !commitReleased.Load() {
+			walReadBeforeRelease.Store(true)
+		}
+	}
+	rig.journals.mu.Unlock()
+	defer func() {
+		rig.journals.mu.Lock()
+		rig.journals.onAfterLoadGenerations = nil
+		rig.journals.mu.Unlock()
+	}()
+
+	var comErr, resErr error
+	var g2Info transfer.TransferHandleInfo
+	requireNoErr(t, conc.RunWait(ctx, func(_ context.Context, n *conc.Nursery) error {
+		if gErr := n.Go(func(c context.Context) error {
+			_, comErr = rig.svc.CommitTransfer(c, transfer.CommitTransferRequest{
+				CallBase: rig.callBase(nil), Handle: resumed.Handle,
+			})
+			return nil
+		}); gErr != nil {
+			return gErr
+		}
+		<-commitPausedCh
+		if revoked := rig.pool.RevokeHandlesByPlan(rig.plan.PlanDigest()); revoked != 1 {
+			t.Errorf("期望外部吊销 1 个句柄，实际=%d", revoked)
+		}
+		if gErr := n.Go(func(c context.Context) error {
+			defer close(resumeDoneCh)
+			g2Info, resErr = rig.svc.ResumeTransfer(c, transfer.ResumeTransferRequest{
+				CallBase: rig.callBase(nil), TransferID: info1.TransferID, StartNextGen: true,
+			})
+			return nil
+		}); gErr != nil {
+			return gErr
+		}
+		select {
+		case <-resumeDoneCh:
+			t.Errorf("在途 DriveCommit 释放 sess.Mu() 前 ResumeTransfer(StartNextGen=true) 不得绕过围栏完成")
+		case <-time.After(25 * time.Millisecond):
+		}
+		commitReleased.Store(true)
+		close(releaseCommitCh)
+		return nil
+	}), "run external revoke pre-wal race")
+
+	if walReadBeforeRelease.Load() {
+		t.Fatalf("ResumeTransfer 不得在旧会话 DriveCommit 退出前读取 WAL")
+	}
+	requireErrIs(t, comErr, pool.ErrHandleRevoked, "被外部吊销的 DriveCommit 必须同步失败于 WAL/Commit 之前")
+	if renameCalls.Load() != 0 {
+		t.Fatalf("被外部吊销的 Gen 1 不得执行 RenameAtomic，实际=%d", renameCalls.Load())
+	}
+	requireNoErr(t, resErr, "等待旧会话退出后 ResumeTransfer(StartNextGen=true) 应干净启动 Gen 2")
+	if g2Info.Meta.Generation() != 2 {
+		t.Fatalf("期望 Gen 2，实际=%d", g2Info.Meta.Generation())
+	}
+	assertGen1UncommittedAndFinishGen2(t, ctx, rig, info1.TransferID, g2Info.Handle, payload, &renameCalls)
+}
+
+func assertGen1UncommittedAndFinishGen2(
+	t *testing.T,
+	ctx context.Context,
+	rig *transferTestRig,
+	transferID security.OperationID,
+	g2Handle plan.ManagedHandle[plan.KindTransfer],
+	payload []byte,
+	renameCalls *atomic.Int64,
+) {
+	t.Helper()
+	snaps, err := rig.journals.inner.LoadGenerations(ctx, transferID)
+	requireNoErr(t, err, "LoadGenerations")
+	for _, snap := range snaps {
+		if snap.Generation() != 1 {
+			continue
+		}
+		for _, rec := range snap.Records() {
+			if rec.Kind() == fsm.JournalRecordCommitStarted || rec.Kind() == fsm.JournalRecordCommitted {
+				t.Fatalf("被外部吊销的 Gen 1 不得写入 %s 记录", rec.Kind())
+			}
+		}
+	}
+	_, err = rig.svc.WriteTransferChunk(ctx, transfer.WriteTransferChunkRequest{
+		CallBase: rig.callBase(nil), Handle: g2Handle, Offset: 0, Data: payload,
+	})
+	requireNoErr(t, err, "write gen 2")
+	com2, err := rig.svc.CommitTransfer(ctx, transfer.CommitTransferRequest{CallBase: rig.callBase(nil), Handle: g2Handle})
+	requireNoErr(t, err, "commit gen 2")
+	if com2.State == nil || com2.State.Kind() != fsm.TransferKindCommitted || renameCalls.Load() != 1 {
+		t.Fatalf("Gen 2 应唯一提交成功（零双提交），state=%+v renames=%d", com2.State, renameCalls.Load())
+	}
+	rec, err := rig.svc.RecoverTransfer(ctx, transfer.RecoverTransferRequest{CallBase: rig.callBase(nil), TransferID: transferID})
+	requireNoErr(t, err, "RecoverTransfer")
+	if rec.SelectedGen != 2 || rec.State.Kind() != fsm.TransferKindCommitted {
+		t.Fatalf("最终恢复状态应为 Gen 2 Committed，实际=%+v", rec)
+	}
+}
+
+func assertExternalRevokeAfterCommitStartedBeforeRename(t *testing.T, ctx context.Context) {
+	t.Helper()
+	rig := newTransferRig(t, rigOptions{omitOperatorRead: true})
+	defer rig.close()
+	requireNoErr(t, rig.remoteFS.MkdirAll(ctx, mustRemotePath(t, "/race"), 0o755), "MkdirAll /race")
+	dest, err := fsm.NewUploadDest(mustRemotePath(t, "/race/ext-revoke-post-commit-start.bin"))
+	requireNoErr(t, err, "dest")
+	payload := []byte("ext-revoke-post-commit-started")
+	info1, err := rig.svc.StartTransfer(ctx, transfer.StartTransferRequest{
+		CallBase: rig.callBase(nil), Dest: dest, TotalBytes: uint64(len(payload)),
+	})
+	requireNoErr(t, err, "StartTransfer")
+	_, err = rig.svc.WriteTransferChunk(ctx, transfer.WriteTransferChunkRequest{
+		CallBase: rig.callBase(nil), Handle: info1.Handle, Offset: 0, Data: payload,
+	})
+	requireNoErr(t, err, "WriteTransferChunk")
+
+	commitPausedCh := make(chan struct{})
+	releaseCommitCh := make(chan struct{})
+	resumeDoneCh := make(chan struct{})
+	var pauseOnce sync.Once
+	var renameCalls atomic.Int64
+
+	rig.journals.mu.Lock()
+	rig.journals.onAfterAppend = func(_ context.Context, rec fsm.TransferJournalRecord) {
+		if rec.TransferID().Equal(info1.TransferID) && rec.Kind() == fsm.JournalRecordCommitStarted {
+			pauseOnce.Do(func() { close(commitPausedCh) })
+			<-releaseCommitCh
+		}
+	}
+	rig.journals.mu.Unlock()
+	defer func() {
+		rig.journals.mu.Lock()
+		rig.journals.onAfterAppend = nil
+		rig.journals.mu.Unlock()
+	}()
+
+	rig.dialer.mu.Lock()
+	rig.dialer.onBeforeRenameAtomic = func(_ context.Context, _, _ pathalg.RemotePath) error {
+		renameCalls.Add(1)
+		return nil
+	}
+	rig.dialer.mu.Unlock()
+	defer func() {
+		rig.dialer.mu.Lock()
+		rig.dialer.onBeforeRenameAtomic = nil
+		rig.dialer.mu.Unlock()
+	}()
+
+	var comErr, resErr error
+	requireNoErr(t, conc.RunWait(ctx, func(_ context.Context, n *conc.Nursery) error {
+		if gErr := n.Go(func(c context.Context) error {
+			_, comErr = rig.svc.CommitTransfer(c, transfer.CommitTransferRequest{
+				CallBase: rig.callBase(nil), Handle: info1.Handle,
+			})
+			return nil
+		}); gErr != nil {
+			return gErr
+		}
+		<-commitPausedCh
+		if revoked := rig.pool.RevokeHandlesByPlan(rig.plan.PlanDigest()); revoked != 1 {
+			t.Errorf("期望外部吊销 1 个句柄，实际=%d", revoked)
+		}
+		if gErr := n.Go(func(c context.Context) error {
+			defer close(resumeDoneCh)
+			_, resErr = rig.svc.ResumeTransfer(c, transfer.ResumeTransferRequest{
+				CallBase: rig.callBase(nil), TransferID: info1.TransferID, StartNextGen: true,
+			})
+			return nil
+		}); gErr != nil {
+			return gErr
+		}
+		select {
+		case <-resumeDoneCh:
+			t.Errorf("在途 DriveCommit 退出前 ResumeTransfer 不得提前返回")
+		case <-time.After(25 * time.Millisecond):
+		}
+		close(releaseCommitCh)
+		return nil
+	}), "run external revoke post-commit-started race")
+
+	requireErrIs(t, comErr, transfer.ErrUncertainCommit, "CommitStarted 已落盘后被外部吊销必须返回 ErrUncertainCommit")
+	requireErrIs(t, comErr, pool.ErrHandleRevoked, "ErrUncertainCommit 须保留底层 ErrHandleRevoked 根因")
+	if renameCalls.Load() != 0 {
+		t.Fatalf("同步 checkNotRevoked 拦截后严禁执行 commitFn/RenameAtomic，实际=%d", renameCalls.Load())
+	}
+	requireErrIs(t, resErr, transfer.ErrUncertainCommit, "ResumeTransfer 须感知 UncertainCommit 并拒绝开启 Gen 2")
+	snaps, err := rig.journals.inner.LoadGenerations(ctx, info1.TransferID)
+	requireNoErr(t, err, "LoadGenerations")
+	if len(snaps) != 1 || snaps[0].Generation() != 1 {
+		t.Fatalf("UncertainCommit 后严禁产生 Gen 2 WAL，实际 generations=%d", len(snaps))
+	}
+	rec, recErr := rig.svc.RecoverTransfer(ctx, transfer.RecoverTransferRequest{CallBase: rig.callBase(nil), TransferID: info1.TransferID})
+	requireErrIs(t, recErr, transfer.ErrUncertainCommit, "RecoverTransfer 必须保持 UncertainCommit Fail-Closed")
+	if !rec.UncertainCommit {
+		t.Fatalf("期望 UncertainCommit=true，实际=%+v", rec)
+	}
+}
+
+func assertInspectReturnsPoolErrorWithoutWALFallback(t *testing.T, ctx context.Context, haltPool bool) {
+	t.Helper()
+	rig := newTransferRig(t, rigOptions{omitOperatorRead: true})
+	defer rig.close()
+	requireNoErr(t, rig.remoteFS.MkdirAll(ctx, mustRemotePath(t, "/race"), 0o755), "MkdirAll /race")
+	dest, err := fsm.NewUploadDest(mustRemotePath(t, "/race/inspect-pool-err-"+strconv.FormatBool(haltPool)+".bin"))
+	requireNoErr(t, err, "dest")
+	payload := []byte("inspect-pool-err-payload")
+	info1, err := rig.svc.StartTransfer(ctx, transfer.StartTransferRequest{
+		CallBase: rig.callBase(nil), Dest: dest, TotalBytes: uint64(len(payload)),
+	})
+	requireNoErr(t, err, "StartTransfer")
+	_, err = rig.svc.WriteTransferChunk(ctx, transfer.WriteTransferChunkRequest{
+		CallBase: rig.callBase(nil), Handle: info1.Handle, Offset: 0, Data: payload,
+	})
+	requireNoErr(t, err, "WriteTransferChunk")
+	hopDig, _ := rig.plan.HopDigestAt(0)
+	requireNoErr(t, rig.pool.RetireHop(hopDig), "RetireHop")
+	resumed, err := rig.svc.ResumeTransfer(ctx, transfer.ResumeTransferRequest{
+		CallBase: rig.callBase(nil), TransferID: info1.TransferID, StartNextGen: false,
+	})
+	requireNoErr(t, err, "ResumeTransfer same gen")
+
+	commitPausedCh := make(chan struct{})
+	releaseCommitCh := make(chan struct{})
+	var pauseOnce sync.Once
+	rig.dialer.mu.Lock()
+	rig.dialer.onReadChunk = func(_ context.Context, _ pathalg.RemotePath, _, _ int64) error {
+		pauseOnce.Do(func() { close(commitPausedCh) })
+		<-releaseCommitCh
+		return nil
+	}
+	rig.dialer.mu.Unlock()
+	defer func() {
+		rig.dialer.mu.Lock()
+		rig.dialer.onReadChunk = nil
+		rig.dialer.mu.Unlock()
+	}()
+
+	var inspectErr error
+	requireNoErr(t, conc.RunWait(ctx, func(_ context.Context, n *conc.Nursery) error {
+		if gErr := n.Go(func(c context.Context) error {
+			_, _ = rig.svc.CommitTransfer(c, transfer.CommitTransferRequest{
+				CallBase: rig.callBase(nil), Handle: resumed.Handle,
+			})
+			return nil
+		}); gErr != nil {
+			return gErr
+		}
+		<-commitPausedCh
+		inspectDoneCh := make(chan struct{})
+		if gErr := n.Go(func(c context.Context) error {
+			defer close(inspectDoneCh)
+			_, inspectErr = rig.svc.InspectTransfer(c, transfer.InspectTransferRequest{
+				CallBase: rig.callBase(nil), TransferID: info1.TransferID,
+			})
+			return nil
+		}); gErr != nil {
+			return gErr
+		}
+		time.Sleep(15 * time.Millisecond)
+		if haltPool {
+			rig.pool.GateHalted(pool.ErrGateHalted)
+		} else {
+			_ = rig.pool.Close()
+		}
+		<-inspectDoneCh
+		close(releaseCommitCh)
+		return nil
+	}), "run inspect pool terminal error race")
+
+	wantErr := pool.ErrPoolClosed
+	if haltPool {
+		wantErr = pool.ErrGateHalted
+	}
+	requireErrIs(t, inspectErr, wantErr, "池关闭/熔断期间 InspectTransfer 严禁将 context.Canceled 误判为陈旧句柄而静默回落 WAL")
+}
+
+type postRenameFaultScopedFS struct {
+	ports.ScopedRootFS
+	finalDest           pathalg.LocalRootedDest
+	closeErrAfterRename error
+}
+
+//xops:syncclosure
+//xops:borrowed
+func (f *postRenameFaultScopedFS) WithRoot(dir pathalg.LocalDir, fn func(root ports.RootHandle) error) error {
+	var existedBefore bool
+	_ = f.ScopedRootFS.WithRoot(dir, func(root ports.RootHandle) error {
+		_, sErr := root.Stat(f.finalDest)
+		existedBefore = sErr == nil
+		return nil
+	})
+	err := f.ScopedRootFS.WithRoot(dir, func(root ports.RootHandle) error { return fn(root) })
+	if err == nil && !existedBefore && f.closeErrAfterRename != nil {
+		var existsAfter bool
+		_ = f.ScopedRootFS.WithRoot(dir, func(root ports.RootHandle) error {
+			_, sErr := root.Stat(f.finalDest)
+			existsAfter = sErr == nil
+			return nil
+		})
+		if existsAfter {
+			return f.closeErrAfterRename
+		}
+	}
+	return err
+}
+
+func TestCommitLocalScoped_PostRenameErrorNeverMisclassifiedAsNotApplied(t *testing.T) {
+	defer goleak.VerifyNone(t)
+	rig := newTransferRig(t, rigOptions{omitOperatorRead: true})
+	defer rig.close()
+	ctx := context.Background()
+
+	finalLocalDest := mustLocalDest(t, "stream/post-rename.bin")
+	faultFS := &postRenameFaultScopedFS{
+		ScopedRootFS:        rig.scopedFS,
+		finalDest:           finalLocalDest,
+		closeErrAfterRename: ports.ErrPermissionDenied,
+	}
+	svc, err := transfer.NewService(transfer.ServiceConfig{
+		Gate: rig.gate, Pool: rig.pool, Clock: rig.clock, Entropy: rig.rng,
+		SystemBus: rig.bus, ScopedFS: faultFS, Journals: rig.journals,
+		DefaultChunkSize: 4096, DefaultConcurrency: 4,
+	})
+	requireNoErr(t, err, "NewService with postRenameFaultScopedFS")
+
+	payload := []byte("durable-download-payload")
+	mustWriteRemote(t, rig.remoteFS, "/srv/post-rename.bin", payload)
+	dlDest, err := fsm.NewDownloadDest(mustLocalDest(t, "stream/post-rename.bin"))
+	requireNoErr(t, err, "NewDownloadDest")
+	info, err := svc.StartTransfer(ctx, transfer.StartTransferRequest{
+		CallBase: rig.callBase(nil), Dest: dlDest,
+		TransferSessionOptions: transfer.TransferSessionOptions{
+			LocalRoot:    algebraic.Some(rig.localRoot),
+			RemoteSource: algebraic.Some(mustRemotePath(t, "/srv/post-rename.bin")),
+		},
+	})
+	requireNoErr(t, err, "StartTransfer")
+	pRes, err := svc.PullTransferChunk(ctx, transfer.PullTransferChunkRequest{
+		CallBase: rig.callBase(nil), Handle: info.Handle, MaxChunkBytes: 4096,
+	})
+	requireNoErr(t, err, "PullTransferChunk")
+	if pRes.StateKind != fsm.TransferKindVerifying {
+		t.Fatalf("expected Verifying, got %v", pRes.StateKind)
+	}
+
+	comRes, err := svc.CommitTransfer(ctx, transfer.CommitTransferRequest{
+		CallBase: rig.callBase(nil), Handle: info.Handle,
+	})
+	requireErrIs(t, err, transfer.ErrUncertainCommit, "post-rename WithRoot/sync error matching ErrPermissionDenied must NEVER become DurabilityNotApplied")
+	if comRes.State == nil || comRes.State.Kind() != fsm.TransferKindUncertainCommit {
+		t.Fatalf("expected TransferUncertainCommit, got %+v", comRes.State)
+	}
+	assertAuditContainsUnknownOutcome(t, rig.auditClust.Entries())
+	if !bytes.Equal(mustReadLocal(t, rig.scopedFS, rig.localRoot, "stream/post-rename.bin"), payload) {
+		t.Fatalf("applied destination payload must remain intact on disk")
+	}
+	snaps, err := rig.journals.LoadGenerations(ctx, info.TransferID)
+	requireNoErr(t, err, "LoadGenerations")
+	if len(snaps) != 1 || snaps[0].Records()[len(snaps[0].Records())-1].Kind() != fsm.JournalRecordCommitStarted {
+		t.Fatalf("WAL must stay at CommitStarted (never Aborted) after post-rename error: %+v", snaps)
+	}
+}
+
+func TestRecoverTransfer_PruneTOCTOUAndActiveHandleGuardrails(t *testing.T) {
+	defer goleak.VerifyNone(t)
+	rig := newTransferRig(t, rigOptions{omitOperatorRead: true})
+	defer rig.close()
+	ctx := context.Background()
+	requireNoErr(t, rig.remoteFS.MkdirAll(ctx, mustRemotePath(t, "/toctou"), 0o755), "MkdirAll")
+
+	t.Run("stale_lower_commit_started_during_prune_aborts_fail_closed", func(t *testing.T) {
+		dest, err := fsm.NewUploadDest(mustRemotePath(t, "/toctou/uncertain.bin"))
+		requireNoErr(t, err, "dest")
+		id := mustOpID(t, rig)
+		seedGenWithID(t, rig, id, dest, 1, 8, seedStageStreaming)
+		seedGenWithID(t, rig, id, dest, 2, 8, seedStageStreaming)
+
+		var injected atomic.Bool
+		rig.journals.mu.Lock()
+		rig.journals.onAfterLoadGenerations = func(c context.Context, tid security.OperationID, _ int64) {
+			if tid.Equal(id) && injected.CompareAndSwap(false, true) {
+				// Simulate a stale peer appending Chunk(2) -> Verified -> CommitStarted to gen 1 after LoadGenerations!
+				snaps, _ := rig.journals.inner.LoadGenerations(c, id)
+				st, _, _, _ := fsm.RecoverTransferFromJournal(snaps[0].Records())
+				cIn, _ := fsm.TransferInputChunk(4, 4, security.DigestBytes(make([]byte, 4)))
+				st2, eff1, _, _ := fsm.TransitionTransfer(st, cIn)
+				appendTestEffs(t, rig, eff1)
+				vIn, _ := fsm.TransferInputVerifyResult(true, security.DigestBytes(make([]byte, 8)), "")
+				_, eff2, _, _ := fsm.TransitionTransfer(st2, vIn)
+				appendTestEffs(t, rig, eff2)
+			}
+		}
+		rig.journals.mu.Unlock()
+		defer func() {
+			rig.journals.mu.Lock()
+			rig.journals.onAfterLoadGenerations = nil
+			rig.journals.mu.Unlock()
+		}()
+
+		p0, d0 := rig.journals.mutationCounts()
+		res, err := rig.svc.RecoverTransfer(ctx, transfer.RecoverTransferRequest{
+			CallBase: rig.callBase(nil), TransferID: id, PruneSuperseded: true,
+		})
+		requireErrIs(t, err, transfer.ErrUncertainCommit, "interleaved lower CommitStarted must abort prune with ErrUncertainCommit")
+		if !res.UncertainCommit || len(res.PrunedGenerations) != 0 {
+			t.Fatalf("expected UncertainCommit=true and zero pruned gens, got %+v", res)
+		}
+		assertZeroJournalMutations(t, rig.journals, p0, d0, "prune TOCTOU CommitStarted")
+	})
+
+	t.Run("stale_lower_committed_during_prune_aborts_fail_closed", func(t *testing.T) {
+		dest, err := fsm.NewUploadDest(mustRemotePath(t, "/toctou/split.bin"))
+		requireNoErr(t, err, "dest")
+		id := mustOpID(t, rig)
+		seedGenWithID(t, rig, id, dest, 1, 8, seedStageStreaming)
+		seedGenWithID(t, rig, id, dest, 2, 8, seedStageStreaming)
+
+		var injected atomic.Bool
+		rig.journals.mu.Lock()
+		rig.journals.onAfterLoadGenerations = func(c context.Context, tid security.OperationID, _ int64) {
+			if tid.Equal(id) && injected.CompareAndSwap(false, true) {
+				snaps, _ := rig.journals.inner.LoadGenerations(c, id)
+				st, _, _, _ := fsm.RecoverTransferFromJournal(snaps[0].Records())
+				cIn, _ := fsm.TransferInputChunk(4, 4, security.DigestBytes(make([]byte, 4)))
+				st2, eff1, _, _ := fsm.TransitionTransfer(st, cIn)
+				appendTestEffs(t, rig, eff1)
+				vIn, _ := fsm.TransferInputVerifyResult(true, security.DigestBytes(make([]byte, 8)), "")
+				st3, eff2, _, _ := fsm.TransitionTransfer(st2, vIn)
+				appendTestEffs(t, rig, eff2)
+				comIn, _ := fsm.TransferInputCommitResult(fsm.DurabilityCommitted, "stale peer committed")
+				_, eff3, _, _ := fsm.TransitionTransfer(st3, comIn)
+				appendTestEffs(t, rig, eff3)
+			}
+		}
+		rig.journals.mu.Unlock()
+		defer func() {
+			rig.journals.mu.Lock()
+			rig.journals.onAfterLoadGenerations = nil
+			rig.journals.mu.Unlock()
+		}()
+
+		p0, d0 := rig.journals.mutationCounts()
+		res, err := rig.svc.RecoverTransfer(ctx, transfer.RecoverTransferRequest{
+			CallBase: rig.callBase(nil), TransferID: id, PruneSuperseded: true,
+		})
+		requireErrIs(t, err, transfer.ErrCorruptJournal, "interleaved lower Committed split-brain must abort prune with ErrCorruptJournal")
+		if len(res.PrunedGenerations) != 0 {
+			t.Fatalf("expected zero pruned gens, got %+v", res)
+		}
+		assertZeroJournalMutations(t, rig.journals, p0, d0, "prune TOCTOU Committed")
+	})
+
+	t.Run("active_live_handle_prevents_pruning_until_handle_releases", func(t *testing.T) {
+		dest, err := fsm.NewUploadDest(mustRemotePath(t, "/toctou/live-guard.bin"))
+		requireNoErr(t, err, "dest")
+		g1, err := rig.svc.StartTransfer(ctx, transfer.StartTransferRequest{
+			CallBase: rig.callBase(nil), Dest: dest, TotalBytes: 4,
+		})
+		requireNoErr(t, err, "start g1")
+		g2, err := rig.svc.ResumeTransfer(ctx, transfer.ResumeTransferRequest{
+			CallBase: rig.callBase(nil), TransferID: g1.TransferID, StartNextGen: true,
+		})
+		requireNoErr(t, err, "start g2")
+
+		p0, d0 := rig.journals.mutationCounts()
+		recLive, err := rig.svc.RecoverTransfer(ctx, transfer.RecoverTransferRequest{
+			CallBase: rig.callBase(nil), TransferID: g1.TransferID, PruneSuperseded: true,
+		})
+		requireNoErr(t, err, "RecoverTransfer while g2 handle live")
+		if len(recLive.PrunedGenerations) != 0 {
+			t.Fatalf("RecoverTransfer must NOT prune while live handle exists: %+v", recLive)
+		}
+		assertZeroJournalMutations(t, rig.journals, p0, d0, "live handle active")
+
+		_, err = rig.svc.WriteTransferChunk(ctx, transfer.WriteTransferChunkRequest{
+			CallBase: rig.callBase(nil), Handle: g2.Handle, Offset: 0, Data: []byte("done"),
+		})
+		requireNoErr(t, err, "write g2")
+		_, err = rig.svc.CommitTransfer(ctx, transfer.CommitTransferRequest{
+			CallBase: rig.callBase(nil), Handle: g2.Handle,
+		})
+		requireNoErr(t, err, "commit g2")
+
+		recAfter, err := rig.svc.RecoverTransfer(ctx, transfer.RecoverTransferRequest{
+			CallBase: rig.callBase(nil), TransferID: g1.TransferID, PruneSuperseded: true,
+		})
+		requireNoErr(t, err, "RecoverTransfer after g2 handle released")
+		if len(recAfter.PrunedGenerations) != 1 || recAfter.PrunedGenerations[0] != 1 {
+			t.Fatalf("after handle release gen 1 should prune cleanly: %+v", recAfter)
+		}
+	})
+}
+
+func TestApplyChunk_WALAppendFailureFencesAndDropsHandle(t *testing.T) {
+	defer goleak.VerifyNone(t)
+	rig := newTransferRig(t, rigOptions{omitOperatorRead: true})
+	defer rig.close()
+	ctx := context.Background()
+	requireNoErr(t, rig.remoteFS.MkdirAll(ctx, mustRemotePath(t, "/chunkwal"), 0o755), "MkdirAll")
+
+	dest, err := fsm.NewUploadDest(mustRemotePath(t, "/chunkwal/fail.bin"))
+	requireNoErr(t, err, "dest")
+	info, err := rig.svc.StartTransfer(ctx, transfer.StartTransferRequest{
+		CallBase: rig.callBase(nil), Dest: dest, TotalBytes: 8,
+	})
+	requireNoErr(t, err, "StartTransfer")
+
+	rig.journals.mu.Lock()
+	rig.journals.failOnAppendKind = fsm.JournalRecordChunk
+	rig.journals.appendErr = errors.New("enospc on chunk WAL")
+	rig.journals.mu.Unlock()
+	_, err = rig.svc.WriteTransferChunk(ctx, transfer.WriteTransferChunkRequest{
+		CallBase: rig.callBase(nil), Handle: info.Handle, Offset: 0, Data: []byte("1234"),
+	})
+	rig.journals.mu.Lock()
+	rig.journals.appendErr = nil
+	rig.journals.mu.Unlock()
+	if err == nil {
+		t.Fatal("expected WriteTransferChunk to fail on WAL append error")
+	}
+	if rig.pool.Stats().ActiveHandles != 0 {
+		t.Fatalf("failed chunk WAL append must drop/release active handle immediately, got active=%d", rig.pool.Stats().ActiveHandles)
+	}
+	_, retryErr := rig.svc.WriteTransferChunk(ctx, transfer.WriteTransferChunkRequest{
+		CallBase: rig.callBase(nil), Handle: info.Handle, Offset: 0, Data: []byte("1234"),
+	})
+	requireErrIs(t, retryErr, pool.ErrHandleNotFound, "poisoned handle must not silently keep appending after WAL failure")
+
+	resumed, err := rig.svc.ResumeTransfer(ctx, transfer.ResumeTransferRequest{
+		CallBase: rig.callBase(nil), TransferID: info.TransferID,
+	})
+	requireNoErr(t, err, "ResumeTransfer after WAL failure")
+	_, err = rig.svc.WriteTransferChunk(ctx, transfer.WriteTransferChunkRequest{
+		CallBase: rig.callBase(nil), Handle: resumed.Handle, Offset: 0, Data: []byte("12345678"),
+	})
+	requireNoErr(t, err, "WriteTransferChunk on resumed handle")
+	comRes, err := rig.svc.CommitTransfer(ctx, transfer.CommitTransferRequest{
+		CallBase: rig.callBase(nil), Handle: resumed.Handle,
+	})
+	requireNoErr(t, err, "CommitTransfer after resume")
+	if comRes.State == nil || comRes.State.Kind() != fsm.TransferKindCommitted {
+		t.Fatalf("expected Committed after clean resume, got %+v", comRes.State)
+	}
+}
+
+func TestAuditFixes_RecoverySplitBrainMissingInitBitrotAndLivelock(t *testing.T) {
+	defer goleak.VerifyNone(t)
+	rig := newTransferRig(t, rigOptions{omitOperatorRead: true})
+	defer rig.close()
+	ctx := context.Background()
+	dest, err := fsm.NewUploadDest(mustRemotePath(t, "/audit/target.bin"))
+	requireNoErr(t, err, "dest")
+
+	t.Run("missing_init_recreated_wal_with_commit_started_triggers_uncertain_commit", func(t *testing.T) {
+		id := mustOpID(t, rig)
+		seedGenWithID(t, rig, id, dest, 2, 8, seedStageStreaming)
+		orphanCommit, err := fsm.NewTransferJournalRecord(fsm.TransferJournalRecordSpec{
+			Version: fsm.JournalVersionV2, Generation: 1, Seq: 4, Kind: fsm.JournalRecordCommitStarted,
+			TransferID: id, TotalBytes: 8, PrevDigest: algebraic.Some(security.DigestBytes([]byte("verified"))),
+		})
+		requireNoErr(t, err, "orphanCommit")
+		requireNoErr(t, rig.journals.inner.Append(ctx, orphanCommit), "append orphanCommit")
+		p0, d0 := rig.journals.mutationCounts()
+		res, recErr := rig.svc.RecoverTransfer(ctx, transfer.RecoverTransferRequest{CallBase: rig.callBase(nil), TransferID: id, PruneSuperseded: true})
+		requireErrIs(t, recErr, transfer.ErrUncertainCommit, "missing-Init CommitStarted must trigger ErrUncertainCommit")
+		if !res.UncertainCommit || res.SelectedGen != 1 {
+			t.Fatalf("expected UncertainCommit on gen 1, got %+v", res)
+		}
+		assertZeroJournalMutations(t, rig.journals, p0, d0, "missing-init CommitStarted")
+	})
+
+	t.Run("dual_committed_split_brain_fails_closed", func(t *testing.T) {
+		id := mustOpID(t, rig)
+		seedGenWithID(t, rig, id, dest, 1, 8, seedStageCommitted)
+		seedGenWithID(t, rig, id, dest, 2, 8, seedStageCommitted)
+		p0, d0 := rig.journals.mutationCounts()
+		_, recErr := rig.svc.RecoverTransfer(ctx, transfer.RecoverTransferRequest{CallBase: rig.callBase(nil), TransferID: id, PruneSuperseded: true})
+		requireErrIs(t, recErr, transfer.ErrCorruptJournal, "dual Committed split-brain must fail closed")
+		assertZeroJournalMutations(t, rig.journals, p0, d0, "dual Committed split-brain")
+	})
+
+	t.Run("bitrot_on_lower_commit_started_after_verified_fails_closed_uncertain", func(t *testing.T) {
+		id := mustOpID(t, rig)
+		meta1, _ := fsm.NewTransferMeta(fsm.TransferMetaSpec{TransferID: id, Dest: dest, TotalBytes: 8, JournalVersion: fsm.JournalVersionV2, Generation: 1})
+		initSt, _ := fsm.NewTransferState(meta1)
+		st, eff1, _, _ := fsm.TransitionTransfer(initSt, fsm.TransferInputStart())
+		appendTestEffs(t, rig, eff1)
+		cIn, _ := fsm.TransferInputChunk(0, 8, security.DigestBytes(make([]byte, 8)))
+		st, eff2, _, _ := fsm.TransitionTransfer(st, cIn)
+		appendTestEffs(t, rig, eff2)
+		vIn, _ := fsm.TransferInputVerifyResult(true, security.DigestBytes(make([]byte, 8)), "")
+		_, eff3, _, _ := fsm.TransitionTransfer(st, vIn)
+		// Persist ONLY Verified (simulating CommitStarted bit-rotted into unreadable tail).
+		appendTestEffs(t, rig, eff3[:1])
+		rig.journals.inner.CorruptGeneration(id, 1, errors.New("bitrot on line 4 CommitStarted"))
+		seedGenWithID(t, rig, id, dest, 2, 8, seedStageStreaming)
+
+		p0, d0 := rig.journals.mutationCounts()
+		res, recErr := rig.svc.RecoverTransfer(ctx, transfer.RecoverTransferRequest{CallBase: rig.callBase(nil), TransferID: id, PruneSuperseded: true})
+		requireErrIs(t, recErr, transfer.ErrUncertainCommit, "corrupt tail after Verified must fail closed as ErrUncertainCommit")
+		if !res.UncertainCommit || res.SelectedGen != 1 {
+			t.Fatalf("expected UncertainCommit on gen 1, got %+v", res)
+		}
+		assertZeroJournalMutations(t, rig.journals, p0, d0, "bitrot on lower CommitStarted")
+	})
+
+	t.Run("lower_commit_started_then_aborted_recovers_without_livelock_and_preserves_evidence", func(t *testing.T) {
+		id := mustOpID(t, rig)
+		meta1, _ := fsm.NewTransferMeta(fsm.TransferMetaSpec{TransferID: id, Dest: dest, TotalBytes: 8, JournalVersion: fsm.JournalVersionV2, Generation: 1})
+		initSt, _ := fsm.NewTransferState(meta1)
+		st, eff1, _, _ := fsm.TransitionTransfer(initSt, fsm.TransferInputStart())
+		appendTestEffs(t, rig, eff1)
+		cIn, _ := fsm.TransferInputChunk(0, 8, security.DigestBytes(make([]byte, 8)))
+		st, eff2, _, _ := fsm.TransitionTransfer(st, cIn)
+		appendTestEffs(t, rig, eff2)
+		vIn, _ := fsm.TransferInputVerifyResult(true, security.DigestBytes(make([]byte, 8)), "")
+		st, eff3, _, _ := fsm.TransitionTransfer(st, vIn)
+		appendTestEffs(t, rig, eff3)
+		abIn, _ := fsm.TransferInputCommitResult(fsm.DurabilityNotApplied, "not_applied")
+		_, eff4, _, _ := fsm.TransitionTransfer(st, abIn)
+		appendTestEffs(t, rig, eff4)
+		seedGenWithID(t, rig, id, dest, 2, 8, seedStageCommitted)
+
+		p0, d0 := rig.journals.mutationCounts()
+		res, recErr := rig.svc.RecoverTransfer(ctx, transfer.RecoverTransferRequest{CallBase: rig.callBase(nil), TransferID: id, PruneSuperseded: true})
+		requireNoErr(t, recErr, "lower [CommitStarted, Aborted] must not livelock with ErrRevisionConflict")
+		if res.SelectedGen != 2 || res.State.Kind() != fsm.TransferKindCommitted || len(res.PrunedGenerations) != 0 {
+			t.Fatalf("expected gen 2 Committed with gen 1 preserved unpruned, got %+v", res)
+		}
+		assertZeroJournalMutations(t, rig.journals, p0, d0, "preserve lower CommitStarted->Aborted")
+	})
+
+	t.Run("framing_intact_logically_corrupt_lower_gen_fails_closed_before_prune", func(t *testing.T) {
+		id := mustOpID(t, rig)
+		seedGenWithID(t, rig, id, dest, 1, 8, seedStageStreaming)
+		badRec, err := fsm.NewTransferJournalRecord(fsm.TransferJournalRecordSpec{
+			Version: fsm.JournalVersionV2, Generation: 1, Seq: 3, Kind: fsm.JournalRecordChunk,
+			TransferID: id, Offset: 4, Length: 4, TotalBytes: 8,
+			Digest: algebraic.Some(security.DigestBytes([]byte("5678"))), PrevDigest: algebraic.Some(security.DigestBytes([]byte("bad-prev"))),
+		})
+		requireNoErr(t, err, "badRec")
+		requireNoErr(t, rig.journals.inner.Append(ctx, badRec), "append badRec")
+		seedGenWithID(t, rig, id, dest, 2, 8, seedStageCommitted)
+
+		p0, d0 := rig.journals.mutationCounts()
+		_, recErr := rig.svc.RecoverTransfer(ctx, transfer.RecoverTransferRequest{CallBase: rig.callBase(nil), TransferID: id, PruneSuperseded: true})
+		requireErrIs(t, recErr, transfer.ErrCorruptJournal, "framing-intact logically corrupt lower gen must fail closed")
+		assertZeroJournalMutations(t, rig.journals, p0, d0, "logically corrupt lower gen")
+	})
+}
+
+func TestAdvanceTransferFSM_WALFailureMarksSupersededBeforeUnlock(t *testing.T) {
+	defer goleak.VerifyNone(t)
+	rig := newTransferRig(t, rigOptions{omitOperatorRead: true})
+	defer rig.close()
+	ctx := context.Background()
+	requireNoErr(t, rig.remoteFS.MkdirAll(ctx, mustRemotePath(t, "/fenceabort"), 0o755), "MkdirAll")
+
+	dest, err := fsm.NewUploadDest(mustRemotePath(t, "/fenceabort/file.bin"))
+	requireNoErr(t, err, "dest")
+	info, err := rig.svc.StartTransfer(ctx, transfer.StartTransferRequest{
+		CallBase: rig.callBase(nil), Dest: dest, TotalBytes: 8,
+	})
+	requireNoErr(t, err, "StartTransfer")
+
+	abortInAppend := make(chan struct{})
+	releaseAbortAppend := make(chan struct{})
+	rig.journals.mu.Lock()
+	rig.journals.onBeforeAppend = func(_ context.Context, rec fsm.TransferJournalRecord) error {
+		if rec.Kind() == fsm.JournalRecordAborted {
+			close(abortInAppend)
+			<-releaseAbortAppend
+			return errors.New("enospc on abort WAL")
+		}
+		return nil
+	}
+	rig.journals.mu.Unlock()
+	defer func() {
+		rig.journals.mu.Lock()
+		rig.journals.onBeforeAppend = nil
+		rig.journals.mu.Unlock()
+	}()
+
+	var abortErr, chunkErr error
+	err = conc.RunWait(ctx, func(_ context.Context, n *conc.Nursery) error {
+		if gErr := n.Go(func(c context.Context) error {
+			abortErr = rig.svc.AbortTransfer(c, transfer.AbortTransferRequest{
+				CallBase: rig.callBase(nil), Handle: info.Handle, Reason: "cancel",
+			})
+			return nil
+		}); gErr != nil {
+			return gErr
+		}
+		if gErr := n.Go(func(context.Context) error {
+			<-abortInAppend
+			time.Sleep(15 * time.Millisecond)
+			close(releaseAbortAppend)
+			return nil
+		}); gErr != nil {
+			return gErr
+		}
+		return n.Go(func(c context.Context) error {
+			<-abortInAppend
+			_, chunkErr = rig.svc.WriteTransferChunk(c, transfer.WriteTransferChunkRequest{
+				CallBase: rig.callBase(nil), Handle: info.Handle, Offset: 0, Data: []byte("1234"),
+			})
+			return nil
+		})
+	})
+	requireNoErr(t, err, "RunWait")
+	if abortErr == nil {
+		t.Fatal("expected AbortTransfer to fail on WAL append error")
+	}
+	if chunkErr == nil || (!errors.Is(chunkErr, pool.ErrHandleRevoked) && !errors.Is(chunkErr, pool.ErrHandleNotFound)) {
+		t.Fatalf("concurrent waiter after failed advanceTransferFSM must be fenced with ErrHandleRevoked/ErrHandleNotFound, got %v", chunkErr)
+	}
+	snaps, lErr := rig.journals.inner.LoadGenerations(ctx, info.TransferID)
+	requireNoErr(t, lErr, "LoadGenerations")
+	if len(snaps) != 1 || len(snaps[0].Records()) != 1 {
+		t.Fatalf("concurrent waiter must NOT append duplicate seq after failed Abort WAL: snaps=%+v", snaps)
+	}
+}
+
+func assertSingleTransferAudit(
+	t *testing.T,
+	entries []ports.AuditEntry,
+	wantAction string,
+	wantOutcome ports.AuditOutcome,
+	wantCode string,
+) {
+	t.Helper()
+	var matched []ports.AuditEntry
+	for _, e := range entries {
+		if e.Phase() == ports.AuditPhaseFinalized && e.Binding().Tool() == "transfer" && e.Binding().Action() == wantAction {
+			matched = append(matched, e)
+		}
+	}
+	if len(matched) != 1 {
+		t.Fatalf("transfer/%s finalized audit count = %d, want 1", wantAction, len(matched))
+	}
+	got := matched[0]
+	if got.Outcome() != wantOutcome || got.ErrorCode() != wantCode {
+		t.Fatalf("transfer/%s finalized audit = (outcome=%v, code=%q), want (outcome=%v, code=%q)",
+			wantAction, got.Outcome(), got.ErrorCode(), wantOutcome, wantCode)
+	}
+}
+
+func setSpyLoadGenErr(rig *transferTestRig, err error) {
+	rig.journals.mu.Lock()
+	rig.journals.loadGenErr = err
+	rig.journals.mu.Unlock()
+}
+
+func TestInspectTransfer_AuditOutcomeUnknownAndCorruptJournalMatrix(t *testing.T) {
+	defer goleak.VerifyNone(t)
+	ctx := context.Background()
+	dest, err := fsm.NewUploadDest(mustRemotePath(t, "/srv/inspect-audit.bin"))
+	requireNoErr(t, err, "NewUploadDest")
+
+	t.Run("inspect_healthy_and_missing", func(t *testing.T) {
+		assertInspectHealthyAndMissingAudit(t, ctx, dest)
+	})
+	t.Run("inspect_corrupt_journal", func(t *testing.T) {
+		assertInspectCorruptJournalAudit(t, ctx, dest)
+	})
+	t.Run("inspect_uncertain_commit", func(t *testing.T) {
+		assertInspectUncertainCommitAudit(t, ctx, dest)
+	})
+	t.Run("inspect_load_corrupt_data", func(t *testing.T) {
+		assertInspectLoadErrAudit(t, ctx, dest, ports.ErrCorruptData)
+	})
+	t.Run("inspect_load_revision_conflict", func(t *testing.T) {
+		assertInspectLoadErrAudit(t, ctx, dest, ports.ErrRevisionConflict)
+	})
+	t.Run("corrupt_journal_recover_recover_all_resume", func(t *testing.T) {
+		assertCorruptJournalAuditAcrossRecoveryOps(t, ctx, dest)
+	})
+}
+
+func assertInspectHealthyAndMissingAudit(t *testing.T, ctx context.Context, dest fsm.TransferDest) {
+	t.Helper()
+	rig := newTransferRig(t, rigOptions{omitOperatorRead: true})
+	defer rig.close()
+
+	idOK := seedHealthyGen(t, rig, dest, 1, 8, seedStageStreaming)
+	before := len(rig.auditClust.Entries())
+	snap, err := rig.svc.InspectTransfer(ctx, transfer.InspectTransferRequest{CallBase: rig.callBase(nil), TransferID: idOK})
+	requireNoErr(t, err, "InspectTransfer healthy")
+	if snap.StateKind != fsm.TransferKindStreaming {
+		t.Fatalf("healthy snap.StateKind = %v, want Streaming", snap.StateKind)
+	}
+	assertSingleTransferAudit(t, rig.auditClust.Entries()[before:], "inspect", ports.AuditOutcomeSucceeded, "")
+
+	before = len(rig.auditClust.Entries())
+	_, err = rig.svc.InspectTransfer(ctx, transfer.InspectTransferRequest{CallBase: rig.callBase(nil), TransferID: mustOpID(t, rig)})
+	requireErrIs(t, err, transfer.ErrTransferNotFound, "InspectTransfer missing")
+	assertSingleTransferAudit(t, rig.auditClust.Entries()[before:], "inspect", ports.AuditOutcomeFailed, "operation_failed")
+}
+
+func assertInspectCorruptJournalAudit(t *testing.T, ctx context.Context, dest fsm.TransferDest) {
+	t.Helper()
+	rig := newTransferRig(t, rigOptions{omitOperatorRead: true})
+	defer rig.close()
+
+	id := seedHealthyGen(t, rig, dest, 1, 8, seedStageStreaming)
+	rig.journals.inner.CorruptGeneration(id, 1, errors.New("corrupt tail"))
+	before := len(rig.auditClust.Entries())
+	_, err := rig.svc.InspectTransfer(ctx, transfer.InspectTransferRequest{CallBase: rig.callBase(nil), TransferID: id})
+	requireErrIs(t, err, transfer.ErrCorruptJournal, "InspectTransfer corrupt journal")
+	assertSingleTransferAudit(t, rig.auditClust.Entries()[before:], "inspect", ports.AuditOutcomeUnknown, "transfer_uncertain_commit")
+}
+
+func assertInspectUncertainCommitAudit(t *testing.T, ctx context.Context, dest fsm.TransferDest) {
+	t.Helper()
+	rig := newTransferRig(t, rigOptions{omitOperatorRead: true})
+	defer rig.close()
+
+	id := seedHealthyGen(t, rig, dest, 1, 8, seedStageCommitStarted)
+	before := len(rig.auditClust.Entries())
+	snap, err := rig.svc.InspectTransfer(ctx, transfer.InspectTransferRequest{CallBase: rig.callBase(nil), TransferID: id})
+	requireErrIs(t, err, transfer.ErrUncertainCommit, "InspectTransfer uncertain commit")
+	if snap.StateKind != fsm.TransferKindUncertainCommit {
+		t.Fatalf("uncertain snap.StateKind = %v, want UncertainCommit", snap.StateKind)
+	}
+	assertSingleTransferAudit(t, rig.auditClust.Entries()[before:], "inspect", ports.AuditOutcomeUnknown, "transfer_uncertain_commit")
+}
+
+func assertInspectLoadErrAudit(t *testing.T, ctx context.Context, dest fsm.TransferDest, injectedErr error) {
+	t.Helper()
+	rig := newTransferRig(t, rigOptions{omitOperatorRead: true})
+	defer rig.close()
+
+	id := seedHealthyGen(t, rig, dest, 1, 8, seedStageStreaming)
+	setSpyLoadGenErr(rig, injectedErr)
+	defer setSpyLoadGenErr(rig, nil)
+	before := len(rig.auditClust.Entries())
+	_, err := rig.svc.InspectTransfer(ctx, transfer.InspectTransferRequest{CallBase: rig.callBase(nil), TransferID: id})
+	requireErrIs(t, err, injectedErr, "InspectTransfer injected LoadGenerations error")
+	assertSingleTransferAudit(t, rig.auditClust.Entries()[before:], "inspect", ports.AuditOutcomeUnknown, "transfer_uncertain_commit")
+}
+
+func assertCorruptJournalAuditAcrossRecoveryOps(t *testing.T, ctx context.Context, dest fsm.TransferDest) {
+	t.Helper()
+	rig := newTransferRig(t, rigOptions{omitOperatorRead: true})
+	defer rig.close()
+
+	id := seedHealthyGen(t, rig, dest, 1, 8, seedStageStreaming)
+	rig.journals.inner.CorruptGeneration(id, 1, errors.New("corrupt tail"))
+
+	before := len(rig.auditClust.Entries())
+	_, err := rig.svc.RecoverTransfer(ctx, transfer.RecoverTransferRequest{CallBase: rig.callBase(nil), TransferID: id})
+	requireErrIs(t, err, transfer.ErrCorruptJournal, "RecoverTransfer corrupt journal")
+	assertSingleTransferAudit(t, rig.auditClust.Entries()[before:], "recover", ports.AuditOutcomeUnknown, "transfer_uncertain_commit")
+
+	before = len(rig.auditClust.Entries())
+	allRes, err := rig.svc.RecoverAllTransfersAuthorized(ctx, transfer.RecoverAllAuthorizedRequest{})
+	requireNoErr(t, err, "RecoverAllTransfersAuthorized corrupt journal")
+	if len(allRes.Entries) != 1 || !errors.Is(allRes.Entries[0].Err, transfer.ErrCorruptJournal) {
+		t.Fatalf("RecoverAllTransfersAuthorized entries = %+v, want 1 ErrCorruptJournal", allRes.Entries)
+	}
+	assertSingleTransferAudit(t, rig.auditClust.Entries()[before:], "recover_all", ports.AuditOutcomeUnknown, "transfer_uncertain_commit")
+
+	before = len(rig.auditClust.Entries())
+	_, err = rig.svc.ResumeTransfer(ctx, transfer.ResumeTransferRequest{CallBase: rig.callBase(nil), TransferID: id})
+	requireErrIs(t, err, transfer.ErrCorruptJournal, "ResumeTransfer corrupt journal")
+	assertSingleTransferAudit(t, rig.auditClust.Entries()[before:], "resume", ports.AuditOutcomeUnknown, "transfer_uncertain_commit")
 }

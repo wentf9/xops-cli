@@ -231,6 +231,12 @@ func TestTransferDualGenerationCrashRecovery(t *testing.T) {
 	if st, effs, _, err := RecoverTransferFromDualJournal(fullG1, fullG2[:2]); !errors.Is(err, ErrCorruptJournal) || st != nil || len(effs) != 0 {
 		t.Fatalf("低世代 Committed 与高世代 Streaming 脑裂必须失败关闭: st=%v effs=%v err=%v", st, effs, err)
 	}
+	if st, effs, _, err := RecoverTransferFromDualJournal(fullG1, fullG2); !errors.Is(err, ErrCorruptJournal) || st != nil || len(effs) != 0 {
+		t.Fatalf("双世代同为 Committed 脑裂必须失败关闭: st=%v effs=%v err=%v", st, effs, err)
+	}
+	if st, effs, _, err := RecoverTransferFromDualJournal(fullG2, fullG1); !errors.Is(err, ErrCorruptJournal) || st != nil || len(effs) != 0 {
+		t.Fatalf("逆序传入双世代同为 Committed 脑裂必须失败关闭: st=%v effs=%v err=%v", st, effs, err)
+	}
 	if st, effs, _, err := RecoverTransferFromDualJournal(brokenG2, fullG1[:2]); !errors.Is(err, ErrCorruptJournal) || st != nil || len(effs) != 0 {
 		t.Fatalf("高世代 active 损坏严禁回退至低世代 staging: st=%v effs=%v err=%v", st, effs, err)
 	}

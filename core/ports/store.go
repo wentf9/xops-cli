@@ -236,6 +236,7 @@ type JournalStore interface {
 	Load(ctx context.Context, transferID security.OperationID) ([]fsm.TransferJournalRecord, error)
 	LoadGenerations(ctx context.Context, transferID security.OperationID) ([]JournalGenerationSnapshot, error)
 	PruneGeneration(ctx context.Context, transferID security.OperationID, generation uint64) error
+	PruneSupersededGeneration(ctx context.Context, transferID security.OperationID, generation uint64) error
 	ListActive(ctx context.Context) ([]security.OperationID, error)
 	Delete(ctx context.Context, transferID security.OperationID) error
 }

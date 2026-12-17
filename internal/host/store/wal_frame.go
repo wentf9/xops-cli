@@ -26,20 +26,68 @@ func parseWALGenerationBytes(transferID security.OperationID, gen uint64, raw []
 	hasTrailingNL := bytes.HasSuffix(raw, []byte{'\n'})
 	body := bytes.TrimSuffix(raw, []byte{'\n'})
 	lines := bytes.Split(body, []byte{'\n'})
-	prefix := make([]fsm.TransferJournalRecord, 0, len(lines))
+	validRecs := make([]fsm.TransferJournalRecord, 0, len(lines))
+	var firstErr error
 	for i, line := range lines {
 		if i == len(lines)-1 && !hasTrailingNL {
-			cause := domi18n.WrapSentinel(ports.ErrCorruptData, i18n.EF(ErrCorruptJournalFrame, i18n.KeyHostStoreWALTruncatedLine, i18n.Int("line", i+1)))
-			return ports.NewCorruptJournalGenerationSnapshot(gen, cause, sortJournalRecordsStable(prefix)...)
+			if firstErr == nil {
+				firstErr = domi18n.WrapSentinel(ports.ErrCorruptData, i18n.EF(ErrCorruptJournalFrame, i18n.KeyHostStoreWALTruncatedLine, i18n.Int("line", i+1)))
+			}
+			// Preserve commit uncertainty even if only the trailing newline was lost or a torn prefix precedes a valid commit frame.
+			if rec, err := decodeWALFrame(line, transferID, gen); err == nil && isWALCommitMarker(rec) {
+				validRecs = append(validRecs, rec)
+			} else {
+				validRecs = append(validRecs, rescueEmbeddedCommitFrames(line, transferID, gen)...)
+			}
+			continue
 		}
 		rec, err := decodeWALFrame(line, transferID, gen)
 		if err != nil {
-			cause := i18n.WrapS(ports.ErrCorruptData, err, i18n.KeyHostStoreWALLineError, i18n.Int("line", i+1))
-			return ports.NewCorruptJournalGenerationSnapshot(gen, cause, sortJournalRecordsStable(prefix)...)
+			if firstErr == nil {
+				firstErr = i18n.WrapS(ports.ErrCorruptData, err, i18n.KeyHostStoreWALLineError, i18n.Int("line", i+1))
+			}
+			// Continue scanning remaining lines (and embedded frames on torn lines) so mid-file corruption
+			// can never hide downstream CommitStarted/Committed records from recovery uncertainty detection.
+			validRecs = append(validRecs, rescueEmbeddedCommitFrames(line, transferID, gen)...)
+			continue
 		}
-		prefix = append(prefix, rec)
+		validRecs = append(validRecs, rec)
 	}
-	return ports.NewJournalGenerationSnapshot(gen, sortJournalRecordsStable(prefix))
+	sorted := sortJournalRecordsStable(validRecs)
+	if firstErr != nil {
+		return ports.NewCorruptJournalGenerationSnapshot(gen, firstErr, sorted...)
+	}
+	return ports.NewJournalGenerationSnapshot(gen, sorted)
+}
+
+func isWALCommitMarker(rec fsm.TransferJournalRecord) bool {
+	return rec.IsValid() && (rec.Kind() == fsm.JournalRecordCommitStarted || rec.Kind() == fsm.JournalRecordCommitted)
+}
+
+func rescueEmbeddedCommitFrames(line []byte, wantID security.OperationID, wantGen uint64) []fsm.TransferJournalRecord {
+	prefix := []byte(walFrameVersionPrefix)
+	var rescued []fsm.TransferJournalRecord
+	for off := 1; off < len(line); {
+		idx := bytes.Index(line[off:], prefix)
+		if idx < 0 {
+			break
+		}
+		start := off + idx
+		candidate := line[start:]
+		if next := bytes.Index(candidate[len(prefix):], prefix); next >= 0 {
+			if rec, err := decodeWALFrame(candidate[:len(prefix)+next], wantID, wantGen); err == nil && isWALCommitMarker(rec) {
+				rescued = append(rescued, rec)
+				off = start + len(prefix) + next
+				continue
+			}
+		}
+		if rec, err := decodeWALFrame(candidate, wantID, wantGen); err == nil && isWALCommitMarker(rec) {
+			rescued = append(rescued, rec)
+			break
+		}
+		off = start + len(prefix)
+	}
+	return rescued
 }
 
 func sortJournalRecordsStable(in []fsm.TransferJournalRecord) []fsm.TransferJournalRecord {

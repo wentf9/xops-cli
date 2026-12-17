@@ -317,43 +317,69 @@ func (c *sharedRemoteConn) OpenRemoteFS(ctx context.Context) (ports.RemoteFSPort
 }
 
 type spyJournalStore struct {
-	inner            *sim.SimJournalStore
-	mu               sync.Mutex
-	pruneCalls       int
-	deleteCalls      int
-	loadGenCalls     atomic.Int64
-	loadGenErr       error
-	failOnAppendKind fsm.JournalRecordKind
-	appendErr        error
+	inner                  *sim.SimJournalStore
+	mu                     sync.Mutex
+	pruneCalls             int
+	deleteCalls            int
+	loadGenCalls           atomic.Int64
+	loadGenErr             error
+	onAfterLoadGenerations func(ctx context.Context, id security.OperationID, callNum int64)
+	onBeforeAppend         func(ctx context.Context, rec fsm.TransferJournalRecord) error
+	onAfterAppend          func(ctx context.Context, rec fsm.TransferJournalRecord)
+	failOnAppendKind       fsm.JournalRecordKind
+	appendErr              error
 }
 
 func (s *spyJournalStore) Append(ctx context.Context, rec fsm.TransferJournalRecord) error {
 	s.mu.Lock()
-	fk, fe := s.failOnAppendKind, s.appendErr
+	fk, fe, beforeHook, afterHook := s.failOnAppendKind, s.appendErr, s.onBeforeAppend, s.onAfterAppend
 	s.mu.Unlock()
+	if beforeHook != nil {
+		if err := beforeHook(ctx, rec); err != nil {
+			return err
+		}
+	}
 	if fe != nil && rec.Kind() == fk {
 		return fe
 	}
-	return s.inner.Append(ctx, rec)
+	err := s.inner.Append(ctx, rec)
+	if err == nil && afterHook != nil {
+		afterHook(ctx, rec)
+	}
+	return err
 }
 func (s *spyJournalStore) Load(ctx context.Context, id security.OperationID) ([]fsm.TransferJournalRecord, error) {
 	return s.inner.Load(ctx, id)
 }
 func (s *spyJournalStore) LoadGenerations(ctx context.Context, id security.OperationID) ([]ports.JournalGenerationSnapshot, error) {
-	s.loadGenCalls.Add(1)
+	n := s.loadGenCalls.Add(1)
 	s.mu.Lock()
 	le := s.loadGenErr
+	hook := s.onAfterLoadGenerations
 	s.mu.Unlock()
 	if le != nil {
 		return nil, le
 	}
-	return s.inner.LoadGenerations(ctx, id)
+	snaps, err := s.inner.LoadGenerations(ctx, id)
+	if hook != nil {
+		hook(ctx, id, n)
+	}
+	return snaps, err
 }
 func (s *spyJournalStore) PruneGeneration(ctx context.Context, id security.OperationID, gen uint64) error {
 	s.mu.Lock()
 	s.pruneCalls++
 	s.mu.Unlock()
 	return s.inner.PruneGeneration(ctx, id, gen)
+}
+func (s *spyJournalStore) PruneSupersededGeneration(ctx context.Context, id security.OperationID, gen uint64) error {
+	err := s.inner.PruneSupersededGeneration(ctx, id, gen)
+	if err == nil {
+		s.mu.Lock()
+		s.pruneCalls++
+		s.mu.Unlock()
+	}
+	return err
 }
 func (s *spyJournalStore) ListActive(ctx context.Context) ([]security.OperationID, error) {
 	return s.inner.ListActive(ctx)

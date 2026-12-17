@@ -7,6 +7,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/wentf9/xops-cli/core/conc"
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
 	"github.com/wentf9/xops-cli/core/domain/execution"
 	"github.com/wentf9/xops-cli/core/domain/fsm"
@@ -121,7 +122,7 @@ func (e *Emitter) EmitCompleted(ctx context.Context, startedAt time.Time, finalE
 		msg = ErrText(finalErr)
 	}
 	var outcome execution.ExecutionOutcome
-	if errors.Is(finalErr, ErrUncertainCommit) {
+	if errors.Is(finalErr, ErrUncertainCommit) || errors.Is(finalErr, ErrCorruptJournal) {
 		if unk, uErr := execution.NewOutcomeUnknown(execution.ExecPhaseTransportLost, code, msg); uErr == nil {
 			outcome = unk
 		}
@@ -155,36 +156,69 @@ func ReportUnknownOutcome(
 	}
 }
 
+type SessionFence interface {
+	Mu() *conc.CtxMutex
+	State() fsm.TransferState
+	IsCommitInProgress() bool
+	IsCommitUncertain() bool
+	MarkSuperseded()
+}
+
+type HandleEntry struct {
+	Handle plan.ManagedHandle[plan.KindTransfer]
+	Fence  SessionFence
+}
+
 type HandleTable struct {
-	mu    sync.Mutex
-	items map[security.OperationID]plan.ManagedHandle[plan.KindTransfer]
+	mu      sync.Mutex
+	items   map[security.OperationID]HandleEntry
+	pending map[security.OperationID]struct{}
 }
 
 func NewHandleTable() *HandleTable {
-	return &HandleTable{items: map[security.OperationID]plan.ManagedHandle[plan.KindTransfer]{}}
+	return &HandleTable{
+		items:   map[security.OperationID]HandleEntry{},
+		pending: map[security.OperationID]struct{}{},
+	}
 }
 
-func (t *HandleTable) Get(tid security.OperationID) (plan.ManagedHandle[plan.KindTransfer], bool) {
+func (t *HandleTable) TryBeginRegistration(tid security.OperationID) bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	h, ok := t.items[tid]
-	return h, ok
+	if _, busy := t.pending[tid]; busy {
+		return false
+	}
+	t.pending[tid] = struct{}{}
+	return true
 }
 
-func (t *HandleTable) TryPut(tid security.OperationID, h plan.ManagedHandle[plan.KindTransfer]) bool {
+func (t *HandleTable) EndRegistration(tid security.OperationID) {
+	t.mu.Lock()
+	delete(t.pending, tid)
+	t.mu.Unlock()
+}
+
+func (t *HandleTable) Get(tid security.OperationID) (HandleEntry, bool) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	entry, ok := t.items[tid]
+	return entry, ok
+}
+
+func (t *HandleTable) TryPut(tid security.OperationID, h plan.ManagedHandle[plan.KindTransfer], fence SessionFence) bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if _, dup := t.items[tid]; dup {
 		return false
 	}
-	t.items[tid] = h
+	t.items[tid] = HandleEntry{Handle: h, Fence: fence}
 	return true
 }
 
 func (t *HandleTable) Drop(tid security.OperationID, h plan.ManagedHandle[plan.KindTransfer]) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if cur, ok := t.items[tid]; ok && cur.Equal(h) {
+	if cur, ok := t.items[tid]; ok && cur.Handle.Equal(h) {
 		delete(t.items, tid)
 	}
 }

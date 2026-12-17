@@ -24,6 +24,12 @@ import (
 	"github.com/wentf9/xops-cli/core/ports"
 )
 
+const (
+	commitPhaseNone uint32 = iota
+	commitPhaseInFlight
+	commitPhaseUncertain
+)
+
 type ManagedSession struct {
 	mu                       *conc.CtxMutex
 	conn                     ports.TransportConn
@@ -39,13 +45,18 @@ type ManagedSession struct {
 	sourceModTime, startedAt time.Time
 	effectivePerm            fs.FileMode
 	hasher                   hash.Hash
+	superseded               bool
 	valid                    bool
+	commitPhase              atomic.Uint32
 	closed                   atomic.Bool
 	closeOnce                sync.Once
 	closeErr                 error
 }
 
-var _ pool.ManagedResource = (*ManagedSession)(nil)
+var (
+	_ pool.ManagedResource = (*ManagedSession)(nil)
+	_ xfrcore.SessionFence = (*ManagedSession)(nil)
+)
 
 func (m *ManagedSession) IsValid() bool {
 	return m != nil && m.valid && !m.closed.Load() && m.conn != nil && m.rfs != nil && m.mu != nil && m.meta.IsValid()
@@ -65,6 +76,29 @@ func (m *ManagedSession) Mu() *conc.CtxMutex { return m.mu }
 func (m *ManagedSession) Meta() fsm.TransferMeta { return m.meta }
 
 func (m *ManagedSession) State() fsm.TransferState { return m.state }
+
+func (m *ManagedSession) IsSuperseded() bool { return m.superseded }
+
+func (m *ManagedSession) MarkSuperseded() { m.superseded = true }
+
+func (m *ManagedSession) IsCommitInProgress() bool { return m.commitPhase.Load() != commitPhaseNone }
+
+func (m *ManagedSession) IsCommitUncertain() bool {
+	return m.commitPhase.Load() == commitPhaseUncertain
+}
+
+func (m *ManagedSession) checkNotRevoked() error {
+	if m == nil || m.superseded {
+		return pool.ErrHandleRevoked
+	}
+	if m.revokeCtx != nil && m.revokeCtx.Err() != nil {
+		if cause := context.Cause(m.revokeCtx); cause != nil && !errors.Is(cause, context.Canceled) {
+			return cause
+		}
+		return pool.ErrHandleRevoked
+	}
+	return nil
+}
 
 func (m *ManagedSession) SnapshotIfMatches(targetID security.OperationID) (StatusSnapshot, bool) {
 	if meta := fsm.TransferMetaOf(m.state); meta.TransferID().Equal(targetID) {
@@ -248,7 +282,7 @@ func commitLocalScoped(ctx context.Context, env Env, sess *ManagedSession, handl
 	); err != nil {
 		return fsm.DurabilityNotApplied, err.Error(), err
 	}
-	preRejected := false
+	preRejected, renameApplied := false, false
 	if err := env.ScopedFS.WithRoot(lr, func(root ports.RootHandle) error {
 		err := xfrcore.EnsureParentLocalDir(root, finalDest)
 		if err == nil {
@@ -261,12 +295,19 @@ func commitLocalScoped(ctx context.Context, env Env, sess *ManagedSession, handl
 			preRejected = true
 			return err
 		}
+		if err = sess.checkNotRevoked(); err != nil {
+			return err
+		}
 		if err = root.Rename(stageDest, finalDest); err != nil {
 			return err
 		}
+		renameApplied = true
 		applyPostCommitModTime(env, sess, func(mt time.Time) error { return root.Chtimes(finalDest, mt, mt) })
 		return nil
 	}); err != nil {
+		if renameApplied {
+			return fsm.DurabilityAppliedNotDurable, err.Error(), err
+		}
 		return commitErrorDurability(preRejected || xfrcore.IsDeterministicNotAppliedErr(err)), err.Error(), err
 	}
 	return fsm.DurabilityCommitted, "local_root_atomic_rename", nil
@@ -287,6 +328,9 @@ func commitRemoteSFTP(ctx context.Context, env Env, sess *ManagedSession, handle
 	}
 	if err != nil {
 		return fsm.DurabilityNotApplied, err.Error(), err
+	}
+	if err = sess.checkNotRevoked(); err != nil {
+		return fsm.DurabilityOutcomeUnknown, err.Error(), err
 	}
 	if err = sess.rfs.RenameAtomic(ctx, stagePath, finalPath, sess.renameSpec); err != nil {
 		return commitErrorDurability(xfrcore.IsDeterministicNotAppliedErr(err)), err.Error(), err

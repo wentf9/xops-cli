@@ -25,12 +25,27 @@ func DriveCommit(
 	emitter *xfrcore.Emitter,
 	handleBinding security.OperationBinding,
 ) (CommitResult, bool, error) {
+	if err := sess.checkNotRevoked(); err != nil {
+		return CommitResult{}, false, err
+	}
 	if sess.state.Kind() != fsm.TransferKindVerifying {
 		return CommitResult{}, false, domi18n.EF(fsm.ErrIllegalTransition, domi18n.KeyCommonStateForbidden, domi18n.Str("action", "commit"), domi18n.Str("state", sess.state.Kind().String()))
 	}
+	sess.commitPhase.Store(commitPhaseInFlight)
+	defer func() {
+		switch sess.state.Kind() {
+		case fsm.TransferKindVerifying, fsm.TransferKindCommitted, fsm.TransferKindAborted:
+			sess.commitPhase.Store(commitPhaseNone)
+		case fsm.TransferKindCommitting, fsm.TransferKindUncertainCommit:
+			sess.commitPhase.Store(commitPhaseUncertain)
+		}
+	}()
 	out := CommitResult{TransferID: sess.meta.TransferID(), Generation: sess.meta.Generation()}
 	actualDig, vErr := VerifyStagedDigest(ctx, env, sess)
-	if vErr != nil && !errors.Is(vErr, io.ErrUnexpectedEOF) && !errors.Is(vErr, ports.ErrNotRegularFile) && !errors.Is(vErr, ports.ErrNotFound) {
+	if revErr := sess.checkNotRevoked(); revErr != nil {
+		return CommitResult{}, false, revErr
+	}
+	if vErr != nil && !errors.Is(vErr, io.ErrUnexpectedEOF) && !errors.Is(vErr, ports.ErrLimitExceeded) && !errors.Is(vErr, ports.ErrNotRegularFile) && !errors.Is(vErr, ports.ErrNotFound) {
 		return CommitResult{}, false, vErr
 	}
 	verifyIn, inErr := fsm.TransferInputVerifyResult(vErr == nil, actualDig, xfrcore.ErrText(vErr))
@@ -48,7 +63,16 @@ func DriveCommit(
 	if sess.meta.Direction() == fsm.TransferDirectionDownload {
 		commitFn = commitLocalScoped
 	}
-	dur, reason, commitErr := commitFn(ctx, env, sess, handleBinding)
+	var (
+		dur       fsm.DurabilityStatus
+		reason    string
+		commitErr error
+	)
+	if revErr := sess.checkNotRevoked(); revErr != nil {
+		dur, reason, commitErr = fsm.DurabilityOutcomeUnknown, revErr.Error(), revErr
+	} else {
+		dur, reason, commitErr = commitFn(ctx, env, sess, handleBinding)
+	}
 	comIn, inErr := fsm.TransferInputCommitResult(dur, reason)
 	endSt, journalFailed, err := advanceTransferFSM(ctx, env.Journals, sess, emitter, comIn, inErr)
 	if err != nil {
@@ -111,6 +135,9 @@ func finalizeCommitState(
 }
 
 func AbortSession(ctx context.Context, env Env, sess *ManagedSession, emitter *xfrcore.Emitter, reason string) (bool, error) {
+	if err := sess.checkNotRevoked(); err != nil {
+		return false, err
+	}
 	if _, jFail, aErr := advanceTransferFSM(ctx, env.Journals, sess, emitter, fsm.TransferInputAbort(reason), nil); aErr != nil {
 		return jFail, aErr
 	}
@@ -126,30 +153,33 @@ func WriteUploadChunk(
 	handleBinding security.OperationBinding,
 	offset uint64,
 	data []byte,
-) (WriteChunkResult, error) {
+) (WriteChunkResult, bool, error) {
+	if err := sess.checkNotRevoked(); err != nil {
+		return WriteChunkResult{}, false, err
+	}
 	stagePath, okS := sess.remoteStagePath.Get()
 	finalPath, okF := sess.meta.Dest().Remote().Get()
 	if sess.meta.Direction() != fsm.TransferDirectionUpload || !okS || !okF {
 		if sess.meta.Direction() != fsm.TransferDirectionUpload {
-			return WriteChunkResult{}, domi18n.EF(
+			return WriteChunkResult{}, false, domi18n.EF(
 				xfrcore.ErrTransferHandleMismatch,
 				domi18n.KeyCommonStateForbidden,
 				domi18n.Str("action", "write_chunk"),
 				domi18n.Str("state", sess.meta.Direction().String()),
 			)
 		}
-		return WriteChunkResult{}, xfrcore.ErrInvalidRequest
+		return WriteChunkResult{}, false, xfrcore.ErrInvalidRequest
 	}
 	if dErr := remotecanon.VerifyPathAuthorized(ctx, env.StrictPaths, sess.rfs, handleBinding, finalPath, canonSentinels()); dErr != nil {
-		return WriteChunkResult{}, dErr
+		return WriteChunkResult{}, false, dErr
 	}
-	off, chunkDig, kind, aErr := applyChunkWithWriter(ctx, env.Journals, sess, emitter, offset, data, "streaming", func() error {
+	off, chunkDig, kind, jFail, aErr := applyChunkWithWriter(ctx, env.Journals, sess, emitter, offset, data, "streaming", func() error {
 		return sess.rfs.WriteChunk(ctx, stagePath, int64(offset), bytes.NewReader(data), int64(len(data)))
 	})
 	if aErr != nil {
-		return WriteChunkResult{}, aErr
+		return WriteChunkResult{}, jFail, aErr
 	}
-	return WriteChunkResult{TransferID: sess.meta.TransferID(), NextOffset: off, TotalBytes: sess.meta.TotalBytes(), ChunkDigest: chunkDig, StateKind: kind}, nil
+	return WriteChunkResult{TransferID: sess.meta.TransferID(), NextOffset: off, TotalBytes: sess.meta.TotalBytes(), ChunkDigest: chunkDig, StateKind: kind}, false, nil
 }
 
 func PullDownloadChunk(
@@ -159,24 +189,27 @@ func PullDownloadChunk(
 	emitter *xfrcore.Emitter,
 	maxChunk uint64,
 	handleBinding security.OperationBinding,
-) (PullChunkResult, error) {
+) (PullChunkResult, bool, error) {
+	if err := sess.checkNotRevoked(); err != nil {
+		return PullChunkResult{}, false, err
+	}
 	streamSt, ok := sess.state.(*fsm.TransferStreaming)
 	if sess.meta.Direction() != fsm.TransferDirectionDownload || !ok {
 		if sess.meta.Direction() != fsm.TransferDirectionDownload {
-			return PullChunkResult{}, domi18n.EF(
+			return PullChunkResult{}, false, domi18n.EF(
 				xfrcore.ErrTransferHandleMismatch,
 				domi18n.KeyCommonStateForbidden,
 				domi18n.Str("action", "pull_chunk"),
 				domi18n.Str("state", sess.meta.Direction().String()),
 			)
 		}
-		return PullChunkResult{}, domi18n.EF(fsm.ErrIllegalTransition, domi18n.KeyCommonStateForbidden, domi18n.Str("action", "pull_chunk"), domi18n.Str("state", sess.state.Kind().String()))
+		return PullChunkResult{}, false, domi18n.EF(fsm.ErrIllegalTransition, domi18n.KeyCommonStateForbidden, domi18n.Str("action", "pull_chunk"), domi18n.Str("state", sess.state.Kind().String()))
 	}
 	rs, okR := sess.opts.RemoteSource.Get()
 	lr, okL := sess.opts.LocalRoot.Get()
 	stageDest, okS := sess.localStageDest.Get()
 	if !okR || !okL || !okS {
-		return PullChunkResult{}, xfrcore.ErrInvalidRequest
+		return PullChunkResult{}, false, xfrcore.ErrInvalidRequest
 	}
 	if err := remotecanon.VerifyDownloadSource(
 		ctx,
@@ -189,14 +222,14 @@ func PullDownloadChunk(
 		sess.sourceModTime,
 		canonSentinels(),
 	); err != nil {
-		return PullChunkResult{}, err
+		return PullChunkResult{}, false, err
 	}
 	offset, want := streamSt.Offset(), min(maxChunk, sess.meta.TotalBytes()-streamSt.Offset())
 	data, err := remotecanon.ReadChunkExact(ctx, sess.rfs, rs, int64(offset), int64(want))
 	if err != nil {
-		return PullChunkResult{}, err
+		return PullChunkResult{}, false, err
 	}
-	off, chunkDig, kind, err := applyChunkWithWriter(ctx, env.Journals, sess, emitter, offset, data, "downloading", func() error {
+	off, chunkDig, kind, jFail, err := applyChunkWithWriter(ctx, env.Journals, sess, emitter, offset, data, "downloading", func() error {
 		return env.ScopedFS.WithRoot(lr, func(root ports.RootHandle) error {
 			if e := xfrcore.EnsureParentLocalDir(root, stageDest); e != nil {
 				return e
@@ -206,9 +239,12 @@ func PullDownloadChunk(
 		})
 	})
 	if err != nil {
-		return PullChunkResult{}, err
+		return PullChunkResult{}, jFail, err
 	}
-	return PullChunkResult{TransferID: sess.meta.TransferID(), Offset: offset, BytesPulled: want, NextOffset: off, TotalBytes: sess.meta.TotalBytes(), ChunkDigest: chunkDig, StateKind: kind}, nil
+	return PullChunkResult{
+		TransferID: sess.meta.TransferID(), Offset: offset, BytesPulled: want, NextOffset: off,
+		TotalBytes: sess.meta.TotalBytes(), ChunkDigest: chunkDig, StateKind: kind,
+	}, false, nil
 }
 
 //xops:syncclosure
@@ -221,21 +257,26 @@ func applyChunkWithWriter(
 	data []byte,
 	stage string,
 	writeData func() error,
-) (uint64, security.Digest, fsm.TransferStateKind, error) {
+) (uint64, security.Digest, fsm.TransferStateKind, bool, error) {
 	chunkDig, prevKind := security.DigestBytes(data), sess.state.Kind()
 	chunkIn, err := fsm.TransferInputChunk(offset, uint64(len(data)), chunkDig)
 	if err != nil {
-		return 0, algebraic.Zero[security.Digest](), fsm.TransferKindInvalid, err
+		return 0, algebraic.Zero[security.Digest](), fsm.TransferKindInvalid, false, err
 	}
 	nextSt, effs, evs, err := fsm.TransitionTransfer(sess.state, chunkIn)
 	if err == nil {
-		err = writeData()
+		err = sess.checkNotRevoked()
 	}
 	if err == nil {
-		err = PersistJournalEffects(ctx, journals, effs)
+		err = writeData()
 	}
 	if err != nil {
-		return 0, algebraic.Zero[security.Digest](), fsm.TransferKindInvalid, err
+		return 0, algebraic.Zero[security.Digest](), fsm.TransferKindInvalid, false, err
+	}
+	if jErr := PersistJournalEffects(ctx, journals, sess, effs); jErr != nil {
+		// Fence this session immediately so callers cannot continue appending past a failed/possibly torn WAL write.
+		sess.MarkSuperseded()
+		return 0, algebraic.Zero[security.Digest](), fsm.TransferKindInvalid, true, jErr
 	}
 	sess.state = nextSt
 	if sess.hasher != nil {
@@ -244,7 +285,7 @@ func applyChunkWithWriter(
 	off, chunks := xfrcore.TransferProgressOf(nextSt)
 	emitter.EmitFSMTransitions(ctx, prevKind, nextSt, evs)
 	emitter.EmitProgress(ctx, sess.meta.TransferID(), sess.meta.Direction(), off, sess.meta.TotalBytes(), chunks, sess.startedAt, stage)
-	return off, chunkDig, nextSt.Kind(), nil
+	return off, chunkDig, nextSt.Kind(), false, nil
 }
 
 func advanceTransferFSM(
@@ -263,7 +304,9 @@ func advanceTransferFSM(
 	if err != nil {
 		return nil, false, err
 	}
-	if err = PersistJournalEffects(ctx, journals, effs); err != nil {
+	if err = PersistJournalEffects(ctx, journals, sess, effs); err != nil {
+		// Fence this session immediately so concurrent callers waiting on sess.Mu() cannot append duplicate seq before dropActiveHandle runs.
+		sess.MarkSuperseded()
 		return nil, true, err
 	}
 	sess.state = nextSt
@@ -271,9 +314,12 @@ func advanceTransferFSM(
 	return nextSt, false, nil
 }
 
-func PersistJournalEffects(ctx context.Context, journals ports.JournalStore, effs []fsm.TransferEffect) error {
+func PersistJournalEffects(ctx context.Context, journals ports.JournalStore, sess *ManagedSession, effs []fsm.TransferEffect) error {
 	for _, eff := range effs {
 		if eff.Kind() == fsm.TransferEffectWriteJournal {
+			if err := sess.checkNotRevoked(); err != nil {
+				return err
+			}
 			if rec, ok := eff.Record().Get(); !ok || !rec.IsValid() {
 				return fsm.ErrInvalidJournal
 			} else if err := journals.Append(ctx, rec); err != nil {

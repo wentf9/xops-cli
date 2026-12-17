@@ -96,8 +96,8 @@ func (s *Service) InspectTransfer(ctx context.Context, req InspectTransferReques
 		defaultRisk: security.RiskSafe,
 		summary:     "transfer inspect " + req.TransferID.String(),
 	}
-	return runAuthorizedVal[security.CapTransfer](ctx, s, spec, func(authCtx context.Context, _ gate.Authorized[security.CapTransfer], _ *xfrcore.Emitter) (TransferStatusSnapshot, error) {
-		return s.inspectAuthorizedTransfer(authCtx, req)
+	return runAuthorizedVal[security.CapTransfer](ctx, s, spec, func(authCtx context.Context, auth gate.Authorized[security.CapTransfer], _ *xfrcore.Emitter) (TransferStatusSnapshot, error) {
+		return s.inspectAuthorizedTransfer(authCtx, auth, req)
 	})
 }
 
@@ -120,10 +120,13 @@ func (s *Service) validateInspectCall(ctx context.Context, req InspectTransferRe
 	return hop, nil
 }
 
-func (s *Service) inspectAuthorizedTransfer(ctx context.Context, req InspectTransferRequest) (TransferStatusSnapshot, error) {
+func (s *Service) inspectAuthorizedTransfer(ctx context.Context, auth gate.Authorized[security.CapTransfer], req InspectTransferRequest) (TransferStatusSnapshot, error) {
 	handle, hasHandle := req.Handle.Get()
+	var fence xfrcore.SessionFence
 	if !hasHandle {
-		handle, hasHandle = s.handles.Get(req.TransferID)
+		if entry, ok := s.handles.Get(req.TransferID); ok {
+			handle, fence, hasHandle = entry.Handle, entry.Fence, true
+		}
 	}
 	if hasHandle {
 		if !handle.MatchesPlan(req.Plan.PlanDigest()) {
@@ -131,7 +134,9 @@ func (s *Service) inspectAuthorizedTransfer(ctx context.Context, req InspectTran
 		}
 		var snap TransferStatusSnapshot
 		err := pool.WithManagedHandle[plan.KindTransfer, *xfrstream.ManagedSession](ctx, s.pool, handle, func(hCtx context.Context, sess *xfrstream.ManagedSession) error {
-			return sess.Mu().WithLock(hCtx, func() error {
+			acquired := false
+			lErr := sess.Mu().WithLock(hCtx, func() error {
+				acquired = true
 				var ok bool
 				snap, ok = sess.SnapshotIfMatches(req.TransferID)
 				if !ok {
@@ -139,9 +144,16 @@ func (s *Service) inspectAuthorizedTransfer(ctx context.Context, req InspectTran
 				}
 				return nil
 			})
+			if !acquired {
+				return s.normalizeHandleLockErr(ctx, hCtx, lErr)
+			}
+			return lErr
 		})
-		if !errors.Is(err, pool.ErrHandleNotFound) || req.Handle.IsSome() {
+		if !s.isStaleHandleErr(err, ctx.Err() == nil) || req.Handle.IsSome() {
 			return snap, err
+		}
+		if fErr := s.drainRevokedSessionForInspect(ctx, fence); fErr != nil {
+			return TransferStatusSnapshot{}, fErr
 		}
 		s.handles.Drop(req.TransferID, handle)
 	}
@@ -151,6 +163,9 @@ func (s *Service) inspectAuthorizedTransfer(ctx context.Context, req InspectTran
 	rec, err := s.recoverFromStore(ctx, req.TransferID, false)
 	if errors.Is(err, ports.ErrNotFound) {
 		return TransferStatusSnapshot{}, ErrTransferNotFound
+	}
+	if shouldReportUnknownRecovery(rec, err) {
+		xfrcore.ReportUnknownOutcome(auth, "transfer_uncertain_commit", xfrcore.ErrText(err))
 	}
 	if rec.State == nil || !rec.State.IsValid() {
 		return TransferStatusSnapshot{}, err
@@ -220,7 +235,16 @@ func runAuthorizedHandleVal[T any](
 	}
 	return runAuthorizedVal[security.CapTransfer](ctx, s, spec, func(authCtx context.Context, auth gate.Authorized[security.CapTransfer], emitter *xfrcore.Emitter) (out T, err error) {
 		return out, pool.WithManagedHandle[plan.KindTransfer, *xfrstream.ManagedSession](authCtx, s.pool, handle, func(hCtx context.Context, sess *xfrstream.ManagedSession) error {
-			return sess.Mu().WithLock(hCtx, func() error { out, err = fn(hCtx, auth, sess, emitter); return err })
+			acquired := false
+			lErr := sess.Mu().WithLock(hCtx, func() error {
+				acquired = true
+				out, err = fn(hCtx, auth, sess, emitter)
+				return err
+			})
+			if !acquired {
+				return s.normalizeHandleLockErr(authCtx, hCtx, lErr)
+			}
+			return lErr
 		})
 	})
 }

@@ -1,10 +1,12 @@
 package store
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"hash/crc32"
+	"io"
 	"maps"
 	"slices"
 
@@ -98,9 +100,166 @@ func (s *WALJournalStore) Append(ctx context.Context, record fsm.TransferJournal
 			return mErr
 		}
 		return osfs.WithSidecarLock(ctx, root, lockTarget, ports.LockExclusive, storeFilePerm, func(ports.LockedFile) error {
-			return root.AppendLine(walDest, storeFilePerm, frame)
+			return s.appendLocked(root, record, walDest, frame)
 		})
 	})
+}
+
+func (s *WALJournalStore) appendLocked(root ports.RootHandle, record fsm.TransferJournalRecord, walDest pathalg.LocalRootedDest, frame []byte) error {
+	exists, cErr := checkLstatRegular(root, walDest)
+	if cErr != nil {
+		return cErr
+	}
+	if record.Seq() == 1 {
+		if exists {
+			return ports.ErrRevisionConflict
+		}
+		if err := s.verifyInitGenerationBarrierLocked(root, record.TransferID(), record.Generation()); err != nil {
+			return err
+		}
+		lineFrame := append(bytes.Clone(frame), '\n')
+		err := root.CreateExclusive(walDest, storeFilePerm, func(w io.Writer) error {
+			return writeAll(w, lineFrame)
+		})
+		if errors.Is(err, ports.ErrAlreadyExists) {
+			return domi18n.WrapSentinel(ports.ErrRevisionConflict, err)
+		}
+		return err
+	}
+	// Seq > 1 MUST NEVER silently recreate a missing/pruned WAL file via O_CREAT.
+	if !exists {
+		return ports.ErrRevisionConflict
+	}
+	curSnap, sErr := s.readSingleGenerationLocked(root, record.TransferID(), record.Generation())
+	if errors.Is(sErr, ports.ErrNotFound) {
+		return ports.ErrRevisionConflict
+	}
+	if sErr != nil {
+		return sErr
+	}
+	if err := verifySameGenAppendLocked(curSnap, record); err != nil {
+		return err
+	}
+	if record.Kind() == fsm.JournalRecordCommitStarted {
+		if err := s.verifyCommitBarrierLocked(root, record.TransferID(), record.Generation()); err != nil {
+			return err
+		}
+	}
+	err := osfs.AppendLineExisting(root, walDest, storeFilePerm, frame)
+	if errors.Is(err, ports.ErrNotFound) {
+		return domi18n.WrapSentinel(ports.ErrRevisionConflict, err)
+	}
+	return err
+}
+
+// verifySameGenAppendLocked serializes same-generation cross-process writers under the
+// exclusive stripe lock by requiring strict monotonic Seq, valid V2 PrevDigest chaining,
+// and a valid FSM transition from the current non-corrupt, non-terminal generation log.
+func verifySameGenAppendLocked(snap ports.JournalGenerationSnapshot, record fsm.TransferJournalRecord) error {
+	if snap.Corrupt() {
+		return ports.ErrRevisionConflict
+	}
+	recs := snap.Records()
+	if len(recs) == 0 {
+		return ports.ErrRevisionConflict
+	}
+	candidate := make([]fsm.TransferJournalRecord, len(recs)+1)
+	copy(candidate, recs)
+	candidate[len(recs)] = record
+	if _, _, _, rErr := fsm.RecoverTransferFromJournal(candidate); rErr != nil {
+		return ports.ErrRevisionConflict
+	}
+	return nil
+}
+
+// verifyInitGenerationBarrierLocked rejects creating a lower/equal generation once a higher
+// generation exists on disk (preventing delayed Seq==1 Init resurrection of pruned superseded WALs)
+// and rejects creating a higher generation when any existing generation is Committed,
+// UncertainCommit, or unsafe-corrupt (preventing dual-gen split-brain poisoning).
+func (s *WALJournalStore) verifyInitGenerationBarrierLocked(root ports.RootHandle, transferID security.OperationID, gen uint64) error {
+	gens, err := s.listGenerationsLocked(root, transferID)
+	if err != nil || len(gens) == 0 {
+		return err
+	}
+	if gens[len(gens)-1] >= gen {
+		return ports.ErrRevisionConflict
+	}
+	zeroMeta := algebraic.Zero[fsm.TransferMeta]()
+	for _, existing := range gens {
+		snap, sErr := s.readSingleGenerationLocked(root, transferID, existing)
+		if sErr != nil {
+			return sErr
+		}
+		if bErr := verifyPeerSafeForCommitBarrier(snap, zeroMeta, false); bErr != nil {
+			return bErr
+		}
+	}
+	return nil
+}
+
+// verifyCommitBarrierLocked enforces cross-generation and same-generation mutual exclusion under the
+// exclusive sidecar lock before persisting CommitStarted, refusing to enter commit if any generation
+// has unclosed CommitStarted, Committed, logical corruption, unsafe physical corruption, or if the
+// target generation is already terminal (including Aborted).
+func (s *WALJournalStore) verifyCommitBarrierLocked(root ports.RootHandle, transferID security.OperationID, gen uint64) error {
+	snaps, err := s.loadGenerationsLocked(root, transferID)
+	if err != nil {
+		return err
+	}
+	var (
+		targetMeta    fsm.TransferMeta
+		hasTargetMeta bool
+	)
+	for _, snap := range snaps {
+		if snap.Generation() != gen {
+			continue
+		}
+		if snap.Corrupt() {
+			return ports.ErrRevisionConflict
+		}
+		st, _, _, rErr := fsm.RecoverTransferFromJournal(snap.Records())
+		if rErr != nil || st == nil || st.Kind() == fsm.TransferKindUncertainCommit ||
+			st.Kind() == fsm.TransferKindCommitted || st.Kind() == fsm.TransferKindAborted {
+			return ports.ErrRevisionConflict
+		}
+		targetMeta = fsm.TransferMetaOf(st)
+		hasTargetMeta = true
+		break
+	}
+	for _, snap := range snaps {
+		if snap.Generation() == gen {
+			continue
+		}
+		if err := verifyPeerSafeForCommitBarrier(snap, targetMeta, hasTargetMeta); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func verifyPeerSafeForCommitBarrier(snap ports.JournalGenerationSnapshot, targetMeta fsm.TransferMeta, hasTargetMeta bool) error {
+	var (
+		st   fsm.TransferState
+		rErr error
+	)
+	if snap.Corrupt() {
+		if errors.Is(snap.Err(), ports.ErrLimitExceeded) || slices.ContainsFunc(snap.PartialRecords(), isWALCommitMarker) {
+			return ports.ErrRevisionConflict
+		}
+		st, _, _, rErr = fsm.RecoverTransferFromJournal(snap.PartialRecords())
+		if rErr != nil || st == nil || st.Kind() != fsm.TransferKindAborted {
+			return ports.ErrRevisionConflict
+		}
+	} else {
+		st, _, _, rErr = fsm.RecoverTransferFromJournal(snap.Records())
+		if rErr != nil || st == nil || st.Kind() == fsm.TransferKindUncertainCommit || st.Kind() == fsm.TransferKindCommitted {
+			return ports.ErrRevisionConflict
+		}
+	}
+	if hasTargetMeta && !sameTransferMetaIdentity(fsm.TransferMetaOf(st), targetMeta) {
+		return ports.ErrRevisionConflict
+	}
+	return nil
 }
 
 func (s *WALJournalStore) Load(ctx context.Context, transferID security.OperationID) ([]fsm.TransferJournalRecord, error) {
@@ -182,6 +341,146 @@ func (s *WALJournalStore) pruneInRoot(ctx context.Context, root ports.RootHandle
 	return osfs.WithSidecarLock(ctx, root, lockTarget, ports.LockExclusive, storeFilePerm, func(ports.LockedFile) error {
 		return root.Remove(walDest)
 	})
+}
+
+// PruneSupersededGeneration 在排他条带锁内原子重读并复核目标世代仍严格低于磁盘最高世代、
+// 不含 CommitStarted/Committed 标记且无不确定/不可验证状态后才执行删除，根除 LoadGenerations -> PruneGeneration TOCTOU。
+func (s *WALJournalStore) PruneSupersededGeneration(ctx context.Context, transferID security.OperationID, generation uint64) error {
+	lockTarget, err := s.prepareTransferOp(ctx, transferID)
+	if err != nil {
+		return err
+	}
+	if generation == 0 {
+		return i18n.EF(ports.ErrInvalidArgument, i18n.KeyHostValueMustBeNonZero, i18n.Str("field", "generation"))
+	}
+	walDest, err := s.walFileDest(transferID, generation)
+	if err != nil {
+		return err
+	}
+	return s.fs.WithRoot(s.rootDir, func(root ports.RootHandle) error {
+		return s.pruneSupersededInRoot(ctx, root, transferID, generation, lockTarget, walDest)
+	})
+}
+
+func (s *WALJournalStore) pruneSupersededInRoot(
+	ctx context.Context,
+	root ports.RootHandle,
+	transferID security.OperationID,
+	generation uint64,
+	lockTarget, walDest pathalg.LocalRootedDest,
+) error {
+	if err := s.requireJournalDir(root); err != nil {
+		return err
+	}
+	if exists, cErr := checkLstatRegular(root, walDest); cErr != nil {
+		return cErr
+	} else if !exists {
+		return ports.ErrNotFound
+	}
+	return osfs.WithSidecarLock(ctx, root, lockTarget, ports.LockExclusive, storeFilePerm, func(ports.LockedFile) error {
+		snaps, lErr := s.loadGenerationsLocked(root, transferID)
+		if lErr != nil {
+			return lErr
+		}
+		if err := verifySafeToPruneSupersededLocked(transferID, generation, snaps); err != nil {
+			return err
+		}
+		return root.Remove(walDest)
+	})
+}
+
+func verifySafeToPruneSupersededLocked(transferID security.OperationID, targetGen uint64, snaps []ports.JournalGenerationSnapshot) error {
+	if len(snaps) == 0 {
+		return ports.ErrNotFound
+	}
+	targetIdx := slices.IndexFunc(snaps, func(s ports.JournalGenerationSnapshot) bool { return s.Generation() == targetGen })
+	if targetIdx < 0 {
+		return ports.ErrNotFound
+	}
+	highest := snaps[len(snaps)-1]
+	if targetGen >= highest.Generation() || highest.Corrupt() {
+		return ports.ErrRevisionConflict
+	}
+	for _, snap := range snaps {
+		if err := verifySnapNoUncertaintyForPrune(snap); err != nil {
+			return err
+		}
+	}
+	hiRecs := highest.Records()
+	hiSt, _, _, hiErr := fsm.RecoverTransferFromJournal(hiRecs)
+	if hiErr != nil || hiSt == nil || !fsm.TransferMetaOf(hiSt).TransferID().Equal(transferID) {
+		return ports.ErrRevisionConflict
+	}
+	hiMeta := fsm.TransferMetaOf(hiSt)
+	for _, lo := range snaps[:len(snaps)-1] {
+		if err := verifyLowerSafeToSupersedeLocked(lo, lo.Generation() == targetGen, hiRecs, hiMeta); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func verifySnapNoUncertaintyForPrune(snap ports.JournalGenerationSnapshot) error {
+	if snap.Corrupt() {
+		if errors.Is(snap.Err(), ports.ErrLimitExceeded) || slices.ContainsFunc(snap.PartialRecords(), isWALCommitMarker) {
+			return ports.ErrRevisionConflict
+		}
+		if st, _, _, rErr := fsm.RecoverTransferFromJournal(snap.PartialRecords()); rErr == nil && st != nil && st.Kind() == fsm.TransferKindVerifying {
+			return ports.ErrRevisionConflict
+		}
+		return nil
+	}
+	if st, _, _, rErr := fsm.RecoverTransferFromJournal(snap.Records()); rErr != nil || st == nil || st.Kind() == fsm.TransferKindUncertainCommit {
+		return ports.ErrRevisionConflict
+	}
+	return nil
+}
+
+func verifyLowerSafeToSupersedeLocked(
+	lo ports.JournalGenerationSnapshot,
+	isTarget bool,
+	hiRecs []fsm.TransferJournalRecord,
+	hiMeta fsm.TransferMeta,
+) error {
+	if lo.Corrupt() {
+		return verifyCorruptLowerSafeToSupersedeLocked(lo, hiMeta)
+	}
+	recs := lo.Records()
+	if isTarget && slices.ContainsFunc(recs, isWALCommitMarker) {
+		return ports.ErrRevisionConflict
+	}
+	if _, _, _, dErr := fsm.RecoverTransferFromDualJournal(recs, hiRecs); dErr != nil {
+		return ports.ErrRevisionConflict
+	}
+	return nil
+}
+
+// verifyCorruptLowerSafeToSupersedeLocked permits superseding a corrupt lower generation ONLY when
+// its intact prefix validly replays to pre-commit TransferKindAborted with matching transfer identity,
+// proving the corrupted tail could never have held CommitStarted/Committed.
+func verifyCorruptLowerSafeToSupersedeLocked(lo ports.JournalGenerationSnapshot, hiMeta fsm.TransferMeta) error {
+	partial := lo.PartialRecords()
+	if len(partial) == 0 || slices.ContainsFunc(partial, isWALCommitMarker) {
+		return ports.ErrRevisionConflict
+	}
+	loSt, _, _, loErr := fsm.RecoverTransferFromJournal(partial)
+	if loErr != nil || loSt == nil || loSt.Kind() != fsm.TransferKindAborted {
+		return ports.ErrRevisionConflict
+	}
+	loMeta := fsm.TransferMetaOf(loSt)
+	if loMeta.Generation() != lo.Generation() || !sameTransferMetaIdentity(loMeta, hiMeta) {
+		return ports.ErrRevisionConflict
+	}
+	return nil
+}
+
+func sameTransferMetaIdentity(a, b fsm.TransferMeta) bool {
+	expA, okA := a.ExpectedDigest().Get()
+	expB, okB := b.ExpectedDigest().Get()
+	return a.TransferID().Equal(b.TransferID()) &&
+		a.Dest().Equal(b.Dest()) &&
+		a.TotalBytes() == b.TotalBytes() &&
+		okA == okB && (!okA || expA.Equal(expB))
 }
 
 func (s *WALJournalStore) ListActive(ctx context.Context) ([]security.OperationID, error) {

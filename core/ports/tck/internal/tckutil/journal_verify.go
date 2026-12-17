@@ -46,12 +46,13 @@ func VerifyJournalDualGenAndPrune(t *testing.T, store ports.JournalStore) {
 	RequireNoErr(t, err, "NewOperationIDFrom")
 	gen1 := MustV2JournalChainGen(t, id, 1)[:2]
 	gen2 := MustV2JournalChainGen(t, id, 2)
+	// Create gen1 Seq==1 before gen2 (lower-gen Seq==1 must not resurrect after a higher gen exists),
+	// while still appending gen1[1] after gen2 to verify Load returns (Generation asc, Seq asc).
+	RequireNoErr(t, store.Append(ctx, gen1[0]), "Append(gen1[0])")
 	for _, rec := range gen2 {
 		RequireNoErr(t, store.Append(ctx, rec), "Append(gen2)")
 	}
-	for _, rec := range gen1 {
-		RequireNoErr(t, store.Append(ctx, rec), "Append(gen1)")
-	}
+	RequireNoErr(t, store.Append(ctx, gen1[1]), "Append(gen1[1])")
 	wantAll := append(slices.Clone(gen1), gen2...)
 	loaded, err := store.Load(ctx, id)
 	RequireNoErr(t, err, "Load(dual)")

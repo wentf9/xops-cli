@@ -198,6 +198,32 @@ func (s *memJournalStore) PruneGeneration(ctx context.Context, id security.Opera
 	return nil
 }
 
+func (s *memJournalStore) PruneSupersededGeneration(ctx context.Context, id security.OperationID, gen uint64) error {
+	if ctx == nil {
+		return ports.ErrNilContext
+	}
+	if !id.IsValid() || gen == 0 {
+		return ports.ErrInvalidArgument
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	gens, ok := s.data[id]
+	if !ok || gens[gen] == nil {
+		return ports.ErrNotFound
+	}
+	var maxGen uint64
+	for g := range gens {
+		if g > maxGen {
+			maxGen = g
+		}
+	}
+	if gen >= maxGen || gens[maxGen].corrupt != nil {
+		return ports.ErrRevisionConflict
+	}
+	delete(gens, gen)
+	return nil
+}
+
 func (s *memJournalStore) ListActive(ctx context.Context) ([]security.OperationID, error) {
 	if ctx == nil {
 		return nil, ports.ErrNilContext
