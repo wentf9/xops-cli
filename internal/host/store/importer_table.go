@@ -18,26 +18,32 @@ import (
 	"github.com/wentf9/xops-cli/internal/i18n"
 )
 
-const maxTableRowProfiles = 8
+const (
+	maxTableRowProfiles       = 8
+	enrollPlaceholderStore    = "xops-enroll-tmp"
+	enrollPlaceholderItemPref = "p-"
+)
 
 type tableBundleInput struct {
-	format        string
-	cols          tablecodec.ColumnMap
-	rows          [][]string
-	encoding      string
-	transcoded    bool
-	selectedSheet string
-	otherSheets   []string
-	defaultPort   uint16
-	syncKey       string
-	originFile    string
-	tabOpts       ports.TabularImportOptions
+	format              string
+	cols                tablecodec.ColumnMap
+	rows                [][]string
+	encoding            string
+	transcoded          bool
+	selectedSheet       string
+	otherSheets         []string
+	defaultPort         uint16
+	syncKey             string
+	originFile          string
+	tabOpts             ports.TabularImportOptions
+	allowPasswordEnroll bool
 }
 
 type tableRowIdentityDecision struct {
 	identRef      algebraic.Option[inventory.IdentityID]
 	ident         algebraic.Option[inventory.Identity]
 	preferProfile bool
+	enrollSecret  *ports.PasswordEnrollSecret
 }
 
 func mapTableCodecErr(err error) error {
@@ -66,21 +72,49 @@ func mapTableCodecErr(err error) error {
 }
 
 func buildBundleFromTable(in tableBundleInput) (inventory.ImportBundle, error) {
+	in.allowPasswordEnroll = false
+	payload, err := buildBundleAndSecretsFromTable(in)
+	if err != nil {
+		payload.Clear()
+		return algebraic.Zero[inventory.ImportBundle](), err
+	}
+	if len(payload.Secrets) > 0 {
+		payload.Clear()
+		return algebraic.Zero[inventory.ImportBundle](), i18n.EF(ErrPlaintextSecretForbidden, i18n.KeyHostStoreTablePasswordColHint, i18n.Str("column", "password"))
+	}
+	return payload.Bundle, nil
+}
+
+func buildEnrollmentPayloadFromTable(in tableBundleInput) (payload ports.PasswordEnrollmentPayload, err error) {
+	in.allowPasswordEnroll = true
+	return buildBundleAndSecretsFromTable(in)
+}
+
+func buildBundleAndSecretsFromTable(in tableBundleInput) (payload ports.PasswordEnrollmentPayload, err error) {
 	spec := inventory.ImportBundleSpec{
 		SourceFormat: in.format,
 		Hosts:        make([]inventory.Host, 0, len(in.rows)),
 		Identities:   make([]inventory.Identity, 0, len(in.rows)),
 		Nodes:        make([]inventory.Node, 0, len(in.rows)),
 	}
+	var secrets []ports.PasswordEnrollSecret
+	defer func() {
+		if err != nil {
+			for i := range secrets {
+				secrets[i].Clear()
+			}
+		}
+	}()
 	appendTableMetaWarnings(&spec, in)
 	usedIDs := preallocateTableNodeIDs(in.cols, in.rows)
+	pwSeq := 0
 	for rowIdx, rec := range in.rows {
-		if err := validateTableRowWidth(in.format, in.cols, rec, rowIdx+1); err != nil {
-			return algebraic.Zero[inventory.ImportBundle](), err
+		if err = validateTableRowWidth(in.format, in.cols, rec, rowIdx+1); err != nil {
+			return payload, err
 		}
-		h, idOpt, n, preferProf, err := decodeTableRow(&spec, in, rec, rowIdx+1, usedIDs)
-		if err != nil {
-			return algebraic.Zero[inventory.ImportBundle](), err
+		h, idOpt, n, preferProf, secOpt, rErr := decodeTableRow(&spec, in, rec, rowIdx+1, usedIDs, &pwSeq)
+		if rErr != nil {
+			return payload, rErr
 		}
 		spec.Hosts = append(spec.Hosts, h)
 		if id, ok := idOpt.Get(); ok {
@@ -90,8 +124,15 @@ func buildBundleFromTable(in tableBundleInput) (inventory.ImportBundle, error) {
 		if preferProf {
 			spec.PreferProfileIdentityNodes = append(spec.PreferProfileIdentityNodes, n.ID())
 		}
+		if secOpt != nil {
+			secrets = append(secrets, *secOpt)
+		}
 	}
-	return inventory.NewImportBundle(spec)
+	bundle, bErr := inventory.NewImportBundle(spec)
+	if bErr != nil {
+		return payload, bErr
+	}
+	return ports.PasswordEnrollmentPayload{Bundle: bundle, Secrets: secrets}, nil
 }
 
 func appendTableMetaWarnings(spec *inventory.ImportBundleSpec, in tableBundleInput) {
@@ -155,34 +196,39 @@ func decodeTableRow(
 	rec []string,
 	rowNo int,
 	usedIDs map[string]bool,
-) (h inventory.Host, idOpt algebraic.Option[inventory.Identity], n inventory.Node, preferProf bool, err error) {
+	pwSeq *int,
+) (h inventory.Host, idOpt algebraic.Option[inventory.Identity], n inventory.Node, preferProf bool, enrollSec *ports.PasswordEnrollSecret, err error) {
 	rawHost := tablecodec.Cell(rec, in.cols.Host)
 	ep, err := parseTableEndpoint(rawHost, tablecodec.Cell(rec, in.cols.Port), in.defaultPort)
 	if err != nil {
-		return h, idOpt, n, false, rowFieldErr(rowNo, "endpoint", err)
+		return h, idOpt, n, false, nil, rowFieldErr(rowNo, "endpoint", err)
 	}
 	nid, err := resolveTableNodeID(spec, in.cols, rec, rawHost, ep, rowNo, usedIDs)
 	if err != nil {
-		return h, idOpt, n, false, err
+		return h, idOpt, n, false, nil, err
 	}
 	profiles, err := parseTableRowProfiles(tablecodec.Cell(rec, in.cols.Profiles), in.tabOpts)
 	if err != nil {
-		return h, idOpt, n, false, rowFieldErr(rowNo, "profiles", err)
+		return h, idOpt, n, false, nil, rowFieldErr(rowNo, "profiles", err)
 	}
 	syncSrc, err := buildOptionalSyncSource(in.format, in.syncKey, nid.String(), in.originFile)
 	if err != nil {
-		return h, idOpt, n, false, err
+		return h, idOpt, n, false, nil, err
 	}
 	h, err = buildImportedHost(nid, ep, syncSrc)
 	if err != nil {
-		return h, idOpt, n, false, err
+		return h, idOpt, n, false, nil, err
 	}
-	dec, err := resolveTableRowIdentity(nid, in.cols, rec, in.tabOpts, profiles, syncSrc, rowNo)
+	dec, err := resolveTableRowIdentity(nid, in.cols, rec, in.tabOpts, profiles, syncSrc, rowNo, in.allowPasswordEnroll, pwSeq)
 	if err != nil {
-		return h, idOpt, n, false, err
+		return h, idOpt, n, false, nil, err
 	}
 	n, err = buildTableNode(nid, h.ID(), dec.identRef, profiles, in.cols, rec, rowNo, syncSrc)
-	return h, dec.ident, n, dec.preferProfile, err
+	if err != nil && dec.enrollSecret != nil {
+		dec.enrollSecret.Clear()
+		dec.enrollSecret = nil
+	}
+	return h, dec.ident, n, dec.preferProfile, dec.enrollSecret, err
 }
 
 func rowFieldErr(rowNo int, field string, err error) error {
@@ -299,6 +345,8 @@ func resolveTableRowIdentity(
 	profiles []inventory.ProfileID,
 	syncSrc algebraic.Option[inventory.SyncSource],
 	rowNo int,
+	allowPasswordEnroll bool,
+	pwSeq *int,
 ) (tableRowIdentityDecision, error) {
 	rawUser := tablecodec.Cell(rec, cols.User)
 	rawIdent := tablecodec.Cell(rec, cols.Identity)
@@ -306,10 +354,24 @@ func resolveTableRowIdentity(
 	rawCert := tablecodec.Cell(rec, cols.CertPath)
 	rawPWRef := tablecodec.Cell(rec, cols.PasswordRef)
 	rawAuthRaw := tablecodec.Cell(rec, cols.AuthKind)
+	rawPW := ""
+	if allowPasswordEnroll && cols.Password >= 0 {
+		cand := tablecodec.RawCell(rec, cols.Password)
+		if strings.TrimSpace(cand) != "" {
+			rawPW = cand
+		}
+	}
 
 	authKind, err := normalizeTableAuthKind(rawAuthRaw)
 	if err != nil {
 		return tableRowIdentityDecision{}, rowFieldErr(rowNo, "auth_kind", err)
+	}
+	if rawPW != "" {
+		userOpt, uErr := resolveTableRowUser(rawUser, tabOpts, rowNo)
+		if uErr != nil {
+			return tableRowIdentityDecision{}, uErr
+		}
+		return buildEnrollPasswordRowIdentity(nid, userOpt, authKind, rawIdent, rawKey, rawCert, rawPWRef, rawPW, syncSrc, rowNo, pwSeq)
 	}
 	hasExplicitCred := rawKey != "" || rawCert != "" || rawPWRef != "" || authKind != ""
 	if rawIdent != "" && hasExplicitCred {
@@ -330,6 +392,56 @@ func resolveTableRowIdentity(
 		return tableRowIdentityDecision{identRef: algebraic.Some(rid)}, nil
 	}
 	return buildDefaultOrProfileRowIdentity(nid, userOpt, profiles, tabOpts.DefaultAuthKind(), syncSrc, rowNo)
+}
+
+func buildEnrollPasswordRowIdentity(
+	nid inventory.NodeID,
+	userOpt algebraic.Option[option.Username],
+	authKind, rawIdent, rawKey, rawCert, rawPWRef, rawPW string,
+	syncSrc algebraic.Option[inventory.SyncSource],
+	rowNo int,
+	pwSeq *int,
+) (tableRowIdentityDecision, error) {
+	if rawIdent != "" {
+		return tableRowIdentityDecision{}, rowFieldErr(rowNo, "auth", tableAuthConflictErr("identity+password"))
+	}
+	if rawPWRef != "" {
+		return tableRowIdentityDecision{}, rowFieldErr(rowNo, "auth", tableAuthConflictErr("password+password_ref"))
+	}
+	if rawKey != "" || rawCert != "" {
+		return tableRowIdentityDecision{}, rowFieldErr(rowNo, "auth", tableAuthConflictErr("password+key_path"))
+	}
+	if authKind != "" && authKind != "password" {
+		return tableRowIdentityDecision{}, rowFieldErr(rowNo, "auth", tableAuthConflictErr("password+auth_kind"))
+	}
+	user, ok := userOpt.Get()
+	if !ok {
+		_, err := option.ParseUsername("")
+		return tableRowIdentityDecision{}, rowFieldErr(rowNo, "user", err)
+	}
+	*pwSeq++
+	placeholder, err := secret.NewRef(enrollPlaceholderStore, enrollPlaceholderItemPref+strconv.Itoa(*pwSeq))
+	if err != nil {
+		return tableRowIdentityDecision{}, err
+	}
+	auth, err := inventory.NewAuthPassword(placeholder)
+	if err != nil {
+		return tableRowIdentityDecision{}, err
+	}
+	id, err := buildImportedIdentity(nid, user, auth, syncSrc)
+	if err != nil {
+		return tableRowIdentityDecision{}, err
+	}
+	sec := &ports.PasswordEnrollSecret{
+		IdentityID:     id.ID(),
+		PlaceholderRef: placeholder,
+		Raw:            []byte(rawPW),
+	}
+	return tableRowIdentityDecision{
+		identRef:     algebraic.Some(id.ID()),
+		ident:        algebraic.Some(id),
+		enrollSecret: sec,
+	}, nil
 }
 
 func resolveTableRowUser(rawUser string, tabOpts ports.TabularImportOptions, rowNo int) (algebraic.Option[option.Username], error) {

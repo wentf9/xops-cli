@@ -14,6 +14,7 @@ import (
 type ColumnOptions struct {
 	IgnoreUnknownColumns bool
 	ColumnMap            map[string]string
+	AllowPasswordColumn  bool
 }
 
 type ColumnMap struct {
@@ -27,6 +28,7 @@ type ColumnMap struct {
 	Identity            int
 	Profiles            int
 	PasswordRef         int
+	Password            int
 	KeyPath             int
 	CertPath            int
 	ProxyJump           int
@@ -72,7 +74,7 @@ func alwaysForbiddenSecretColumns() []string {
 func DefaultHeaderlessColumns() ColumnMap {
 	return ColumnMap{
 		Name: 0, Host: 1, Port: 2, User: 3,
-		AuthKind: -1, Identity: -1, Profiles: -1, PasswordRef: -1,
+		AuthKind: -1, Identity: -1, Profiles: -1, PasswordRef: -1, Password: -1,
 		KeyPath: -1, CertPath: -1, ProxyJump: -1, Aliases: -1, Tags: -1, Description: -1,
 	}
 }
@@ -82,7 +84,7 @@ func newHeaderColumnMap(headerLen int) ColumnMap {
 		HasHeader: true,
 		HeaderLen: headerLen,
 		Name:      -1, Host: -1, Port: -1, User: -1,
-		AuthKind: -1, Identity: -1, Profiles: -1, PasswordRef: -1,
+		AuthKind: -1, Identity: -1, Profiles: -1, PasswordRef: -1, Password: -1,
 		KeyPath: -1, CertPath: -1, ProxyJump: -1, Aliases: -1, Tags: -1, Description: -1,
 	}
 }
@@ -120,10 +122,22 @@ func lookupColumnSpec(key string) (columnSpec, bool) {
 // NormalizeColumnMap validates and lowercases user-supplied source=target column mappings.
 // Forbidden secret columns can never be remapped away or used as mapping targets.
 func NormalizeColumnMap(raw map[string]string) (map[string]string, error) {
+	return normalizeColumnMapWithOptions(raw, false)
+}
+
+// NormalizeColumnMapWithOptions validates source=target mappings while honoring opts.AllowPasswordColumn.
+// Always-forbidden secret columns are rejected regardless of opts, and controlled password columns
+// can never be remapped to a non-password column.
+func NormalizeColumnMapWithOptions(raw map[string]string, opts ColumnOptions) (map[string]string, error) {
+	return normalizeColumnMapWithOptions(raw, opts.AllowPasswordColumn)
+}
+
+func normalizeColumnMapWithOptions(raw map[string]string, allowPassword bool) (map[string]string, error) {
 	if len(raw) == 0 {
 		return nil, nil
 	}
 	out := make(map[string]string, len(raw))
+	pwCanon := i18n.TableColumnCanonical(i18n.KeyHostStoreTableAliasForbiddenPassword)
 	for _, srcRaw := range slices.Sorted(maps.Keys(raw)) {
 		dstRaw := raw[srcRaw]
 		src := NormalizeHeader(srcRaw)
@@ -132,21 +146,46 @@ func NormalizeColumnMap(raw map[string]string) (map[string]string, error) {
 		if src == "" || dst == "" {
 			return nil, invalidColumnMapErr(mapping)
 		}
-		if err := rejectForbiddenColumn(src, srcRaw); err != nil {
+		normDst, err := validateColumnMapPair(src, srcRaw, dst, dstRaw, allowPassword, mapping, pwCanon)
+		if err != nil {
 			return nil, err
-		}
-		if err := rejectForbiddenColumn(dst, dstRaw); err != nil {
-			return nil, err
-		}
-		if !IsKnownHeaderColumn(dst) {
-			return nil, invalidColumnMapErr(mapping)
 		}
 		if _, dup := out[src]; dup {
 			return nil, invalidColumnMapErr(mapping)
 		}
-		out[src] = dst
+		out[src] = normDst
 	}
 	return out, nil
+}
+
+func validateColumnMapPair(src, srcRaw, dst, dstRaw string, allowPassword bool, mapping, pwCanon string) (string, error) {
+	if IsAlwaysForbiddenSecretColumn(src) {
+		return "", rejectForbiddenColumn(src, srcRaw)
+	}
+	if IsAlwaysForbiddenSecretColumn(dst) {
+		return "", rejectForbiddenColumn(dst, dstRaw)
+	}
+	srcIsPW := IsControlledPasswordColumn(src)
+	dstIsPW := IsControlledPasswordColumn(dst)
+	if !allowPassword {
+		if srcIsPW {
+			return "", rejectForbiddenColumn(src, srcRaw)
+		}
+		if dstIsPW {
+			return "", rejectForbiddenColumn(dst, dstRaw)
+		}
+	} else {
+		if srcIsPW && !dstIsPW {
+			return "", rejectForbiddenColumn(src, srcRaw)
+		}
+		if dstIsPW {
+			return pwCanon, nil
+		}
+	}
+	if !IsKnownHeaderColumn(dst) {
+		return "", invalidColumnMapErr(mapping)
+	}
+	return dst, nil
 }
 
 func invalidColumnMapErr(mapping string) error {
@@ -166,17 +205,17 @@ func rejectForbiddenColumn(key, rawLabel string) error {
 // ScanHeaderRow scans up to MaxHeaderScanRows non-empty rows to locate a header row.
 // When no row matches header heuristics, rows are treated as 4-column headerless records.
 func ScanHeaderRow(rows [][]string, opts ColumnOptions) (ColumnMap, [][]string, error) {
-	normMap, err := NormalizeColumnMap(opts.ColumnMap)
+	normMap, err := normalizeColumnMapWithOptions(opts.ColumnMap, opts.AllowPasswordColumn)
 	if err != nil {
 		return ColumnMap{}, nil, err
 	}
 	limit := min(len(rows), MaxHeaderScanRows)
 	var firstErr error
 	for i := range limit {
-		if !isHeaderRow(rows[i], normMap) {
+		if !isHeaderRow(rows[i], normMap, opts.AllowPasswordColumn) {
 			continue
 		}
-		cols, pErr := parseHeaderNormalized(rows[i], opts.IgnoreUnknownColumns, normMap)
+		cols, pErr := parseHeaderNormalized(rows[i], opts.IgnoreUnknownColumns, opts.AllowPasswordColumn, normMap)
 		if pErr != nil {
 			if errors.Is(pErr, ErrPlaintextSecretForbidden) {
 				return ColumnMap{}, nil, pErr
@@ -196,32 +235,38 @@ func ScanHeaderRow(rows [][]string, opts ColumnOptions) (ColumnMap, [][]string, 
 }
 
 func ParseHeader(header []string, opts ColumnOptions) (ColumnMap, error) {
-	normMap, err := NormalizeColumnMap(opts.ColumnMap)
+	normMap, err := normalizeColumnMapWithOptions(opts.ColumnMap, opts.AllowPasswordColumn)
 	if err != nil {
 		return ColumnMap{}, err
 	}
-	return parseHeaderNormalized(header, opts.IgnoreUnknownColumns, normMap)
+	return parseHeaderNormalized(header, opts.IgnoreUnknownColumns, opts.AllowPasswordColumn, normMap)
 }
 
-func rejectForbiddenHeaderColumns(header []string, normMap map[string]string) error {
+func rejectForbiddenHeaderColumns(header []string, normMap map[string]string, allowPassword bool) error {
 	for _, raw := range header {
 		origKey := NormalizeHeader(raw)
-		if err := rejectForbiddenColumn(origKey, raw); err != nil {
-			return err
+		if IsAlwaysForbiddenSecretColumn(origKey) {
+			return rejectForbiddenColumn(origKey, raw)
+		}
+		if !allowPassword && IsControlledPasswordColumn(origKey) {
+			return rejectForbiddenColumn(origKey, raw)
 		}
 		if mapped, ok := normMap[origKey]; ok {
-			if err := rejectForbiddenColumn(mapped, raw); err != nil {
-				return err
+			if IsAlwaysForbiddenSecretColumn(mapped) {
+				return rejectForbiddenColumn(mapped, raw)
+			}
+			if !allowPassword && IsControlledPasswordColumn(mapped) {
+				return rejectForbiddenColumn(mapped, raw)
 			}
 		}
 	}
 	return nil
 }
 
-func parseHeaderNormalized(header []string, ignoreUnknown bool, normMap map[string]string) (ColumnMap, error) {
+func parseHeaderNormalized(header []string, ignoreUnknown, allowPassword bool, normMap map[string]string) (ColumnMap, error) {
 	// Reject forbidden secret columns before checking unknown/duplicate/empty headers so
 	// plaintext secrets always surface ErrPlaintextSecretForbidden even next to extra columns.
-	if err := rejectForbiddenHeaderColumns(header, normMap); err != nil {
+	if err := rejectForbiddenHeaderColumns(header, normMap, allowPassword); err != nil {
 		return ColumnMap{}, err
 	}
 	cols := newHeaderColumnMap(len(header))
@@ -237,6 +282,13 @@ func parseHeaderNormalized(header []string, ignoreUnknown bool, normMap map[stri
 		key := origKey
 		if mapped, ok := normMap[origKey]; ok {
 			key = mapped
+		}
+		if allowPassword && IsControlledPasswordColumn(key) {
+			if cols.Password >= 0 {
+				return ColumnMap{}, dupOrEmptyErr(raw)
+			}
+			cols.Password = idx
+			continue
 		}
 		if seen[key] {
 			return ColumnMap{}, dupOrEmptyErr(raw)
@@ -273,7 +325,7 @@ func dupOrEmptyErr(col string) error {
 	return domi18n.WrapSentinel(ports.ErrCorruptData, i18n.EF(ErrInvalidTable, i18n.KeyHostStoreCSVDupOrEmptyColumn, i18n.BoundStr("column", col)))
 }
 
-func isHeaderRow(row []string, normMap map[string]string) bool {
+func isHeaderRow(row []string, normMap map[string]string, allowPassword bool) bool {
 	if len(row) == 0 {
 		return false
 	}
@@ -285,7 +337,7 @@ func isHeaderRow(row []string, normMap map[string]string) bool {
 		if key == "" {
 			continue
 		}
-		if IsForbiddenSecretColumn(key) {
+		if IsAlwaysForbiddenSecretColumn(key) || (!allowPassword && IsControlledPasswordColumn(key)) {
 			hasForbidden = true
 			nonEmptyCount++
 			continue
@@ -294,7 +346,7 @@ func isHeaderRow(row []string, normMap map[string]string) bool {
 			key = mapped
 		}
 		nonEmptyCount++
-		if IsKnownHeaderColumn(key) {
+		if IsKnownHeaderColumn(key) || (allowPassword && IsControlledPasswordColumn(key)) {
 			knownCount++
 		}
 		if slices.Contains(hostNames, key) {
@@ -339,4 +391,11 @@ func Cell(rec []string, idx int) string {
 		return ""
 	}
 	return strings.TrimSpace(rec[idx])
+}
+
+func RawCell(rec []string, idx int) string {
+	if idx < 0 || idx >= len(rec) {
+		return ""
+	}
+	return rec[idx]
 }

@@ -11,13 +11,14 @@ import (
 )
 
 type ImportPlanOptions struct {
-	SyncMode          ImportSyncMode
-	SyncScope         algebraic.Option[SyncScope]
-	MaxJumpDepth      int // 0 -> DefaultMaxJumpDepth; negative fails closed
-	GlobalProxy       option.ProxyRoute
-	ActiveEnrollNodes map[NodeID]bool
-	AdHocRules        algebraic.Option[AdHocRuleSet]
-	MergePolicy       algebraic.Option[ImportMergePolicy] // None auto-selects by format (csv syncs native cols; others preserve manual)
+	SyncMode                 ImportSyncMode
+	SyncScope                algebraic.Option[SyncScope]
+	MaxJumpDepth             int // 0 -> DefaultMaxJumpDepth; negative fails closed
+	GlobalProxy              option.ProxyRoute
+	ActiveEnrollNodes        map[NodeID]bool
+	AdHocRules               algebraic.Option[AdHocRuleSet]
+	MergePolicy              algebraic.Option[ImportMergePolicy] // None auto-selects by format (csv syncs native cols; others preserve manual)
+	AllowPasswordRefRotation bool                                // Opt-in for credenrollbatch: allows replacing AuthPassword(ref) -> AuthPassword(ref) only
 }
 
 type ImportPlanResult struct {
@@ -194,7 +195,11 @@ func computeSyncImportPlan(existing Graph, bundle ImportBundle, opts ImportPlanO
 		assetKind: "identity", keyOf: Identity.ID, strOf: IdentityID.String, originOf: func(i Identity) (syncOriginKey, bool) { return originKeyOf(i.syncSource) },
 		hasSource: func(i Identity) bool { return i.syncSource.IsSome() }, equal: Identity.Equal,
 		merge:          func(p, c Identity) (Identity, error) { return mergeSyncedIdentity(p, c, st.pol) },
-		isManualShared: func(k IdentityID) bool { return manI[k] }, dropsVault: dropsIdentityVaultSecrets, emit: st.emit,
+		isManualShared: func(k IdentityID) bool { return manI[k] },
+		dropsVault: func(prev, next Identity) bool {
+			return dropsIdentityVaultSecretsForPlan(prev, next, st.opts.AllowPasswordRefRotation)
+		},
+		emit: st.emit,
 	})
 	st.updN, st.nPend = runNodeSync(bundle.nodes, st.nIdx, st.nodes, syncNodeOps[Node, NodeID]{
 		keyOf: Node.ID, strOf: NodeID.String, originOf: func(n Node) (syncOriginKey, bool) { return originKeyOf(n.syncSource) },
@@ -466,6 +471,22 @@ func rewriteProxyMap(route option.ProxyRoute, nRemap map[string]string) (option.
 func dropsIdentityVaultSecrets(prev, next Identity) bool {
 	pRefs := collectIdentitySecretSet(prev)
 	return len(pRefs) > 0 && dropsAnyKey(pRefs, collectIdentitySecretSet(next))
+}
+func dropsIdentityVaultSecretsForPlan(prev, next Identity, allowPasswordRotation bool) bool {
+	if allowPasswordRotation && isPasswordRefRotation(prev.auth, next.auth) {
+		return false
+	}
+	return dropsIdentityVaultSecrets(prev, next)
+}
+func isPasswordRefRotation(prevAuth, nextAuth AuthMethod) bool {
+	prevPW, okP := prevAuth.(*AuthPassword)
+	nextPW, okN := nextAuth.(*AuthPassword)
+	if !okP || !okN {
+		return false
+	}
+	pRef, hasP := prevPW.PasswordRef().Get()
+	nRef, hasN := nextPW.PasswordRef().Get()
+	return hasP && hasN && pRef.IsValid() && nRef.IsValid()
 }
 func collectIdentitySecretSet(id Identity) map[secret.Ref]bool {
 	var refs []SecretReference

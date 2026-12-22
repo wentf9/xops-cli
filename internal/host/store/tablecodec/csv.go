@@ -35,10 +35,13 @@ func ReadCSVBytes(ctx context.Context, raw []byte, maxRows int) (CSVReadResult, 
 	if err != nil {
 		return CSVReadResult{}, err
 	}
+	if dec.Transcoded {
+		defer clear(dec.Data)
+	}
 	cr := csv.NewReader(bytes.NewReader(dec.Data))
 	cr.Comment = '#'
 	cr.FieldsPerRecord = -1
-	cr.TrimLeadingSpace = true
+	cr.TrimLeadingSpace = false
 
 	rows, err := readNonBlankCSVRows(ctx, cr, maxRows)
 	if err != nil {

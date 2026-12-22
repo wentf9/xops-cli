@@ -734,6 +734,8 @@ cli.help.config: |
     --identity <id>            Reuse existing identity ID for imported rows
     --auth-kind <kind>         Default row auth: agent | password_prompt | private_key
     --default-user <user>      Fallback SSH user when omitted by table rows
+    --enroll-passwords         Encrypt CSV/XLSX password column into vault (CLI only)
+    --store <store>            Target vault store for --enroll-passwords
     --ignore-unknown-columns   Skip unknown non-secret columns (with warning)
     --column-map <src=dst>     Remap table headers (repeatable, e.g. server_ip=host)
 
@@ -1202,6 +1204,8 @@ cli.help.config.import: |
     --identity <id>           Reuse existing inventory identity ID
     --auth-kind <kind>        Default auth: agent | password_prompt | private_key
     --default-user <user>     Fallback SSH user when table rows omit user
+    --enroll-passwords        Encrypt CSV/XLSX password column into vault (CLI only)
+    --store <store>           Target vault store for --enroll-passwords
     --ignore-unknown-columns  Skip unknown non-secret columns (secret columns always fail)
     --column-map <src=dst>    Remap custom headers (repeatable, e.g. server_ip=host)
 

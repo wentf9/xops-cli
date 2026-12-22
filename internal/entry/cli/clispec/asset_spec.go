@@ -214,6 +214,8 @@ func Config() cliflag.CommandSpec {
 			boolFlag("prune"),
 			boolFlag("stdin"),
 			boolFlag("ignore-unknown-columns"),
+			boolFlag("enroll-passwords"),
+			valFlag("store"),
 			valFlag("format"),
 			valFlag("file"),
 			valFlag("source-name"),

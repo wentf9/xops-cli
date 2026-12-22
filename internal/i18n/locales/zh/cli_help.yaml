@@ -734,6 +734,8 @@ cli.help.config: |
     --identity <id>            为导入行复用已有身份 ID
     --auth-kind <类型>         默认认证：agent | password_prompt | private_key
     --default-user <用户>      表格行省略用户名时的回退登录用户
+    --enroll-passwords         将 CSV/XLSX 密码列加密录入凭据库（仅 CLI）
+    --store <存储>             --enroll-passwords 目标凭据存储
     --ignore-unknown-columns   忽略表格中的未知非机密列（并发警告）
     --column-map <源=目标>     重映射表格列名（可重复，如 机器IP=host）
 
@@ -1199,6 +1201,8 @@ cli.help.config.import: |
     --identity <id>           复用已有资产身份 ID
     --auth-kind <类型>        默认认证：agent | password_prompt | private_key
     --default-user <用户>     表格行省略 user 时的回退用户名
+    --enroll-passwords        将 CSV/XLSX 密码列加密录入凭据库（仅 CLI）
+    --store <存储>            --enroll-passwords 目标凭据存储
     --ignore-unknown-columns  忽略未知非机密列（并发警告，高危机密列永不忽略）
     --column-map <源=目标>    重映射自定义列名（可重复，如 机器IP=host）
 

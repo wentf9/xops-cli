@@ -39,6 +39,9 @@ type importArgs struct {
 	planOnly             bool
 	dryRun               bool
 	ignoreUnknownColumns bool
+	enrollPasswords      bool
+	targetStore          string
+	targetStoreSet       bool
 	columnMap            map[string]string
 	columnMapSeen        map[string]bool
 	defaultProfiles      []inventory.ProfileID
@@ -79,13 +82,22 @@ func RunImport(ctx context.Context, rt *clikit.Runtime, args []string, helpFn fu
 		return lr.ExitCode
 	}
 	rt, jsonOut := lr.RT, lr.JSONOut
-	req, err := buildConfigImportRequest(ctx, rt, parsed)
+	if parsed.enrollPasswords && rt.EffectiveInitOptionsFromCommon(parsed.common).PolicyProfile == engine.PolicyProfileStrictAgent {
+		return rt.Fail(clikit.ExitSSHError, jsonOut, engine.ErrAuthorizationDenied)
+	}
+	req, cleanup, err := buildConfigImportRequest(ctx, rt, parsed)
+	if cleanup != nil {
+		defer cleanup()
+	}
 	if err != nil {
 		code := clikit.ExitGeneral
 		if errors.Is(err, clikit.ErrUsage) {
 			code = clikit.ExitUsage
 		}
 		return rt.Fail(code, jsonOut, err)
+	}
+	if parsed.enrollPasswords {
+		return runConfigImportEnroll(ctx, rt, parsed, req, jsonOut)
 	}
 	initOpts := rt.EffectiveInitOptionsFromCommon(parsed.common)
 	return rt.WithEngine(ctx, initOpts, clikit.ExitGeneral, jsonOut, func(clients clikit.EngineClients) int {
@@ -108,13 +120,13 @@ func RunImport(ctx context.Context, rt *clikit.Runtime, args []string, helpFn fu
 	})
 }
 
-func buildConfigImportRequest(ctx context.Context, rt *clikit.Runtime, parsed importArgs) (engine.ImportRequest, error) {
+func buildConfigImportRequest(ctx context.Context, rt *clikit.Runtime, parsed importArgs) (req engine.ImportRequest, cleanup func(), err error) {
 	expRev, err := assetfmt.ParseOptionalRevision(parsed.expRevRaw)
 	if err != nil {
-		return engine.ImportRequest{}, err
+		return engine.ImportRequest{}, nil, err
 	}
 	mode := resolveImportSyncMode(parsed)
-	req := engine.ImportRequest{
+	req = engine.ImportRequest{
 		FollowIncludes:       parsed.followIncludes,
 		SyncMode:             mode,
 		ExpectedRevision:     expRev,
@@ -130,48 +142,54 @@ func buildConfigImportRequest(ctx context.Context, rt *clikit.Runtime, parsed im
 	if isImportStdinArgs(parsed) {
 		raw, inferredName, rErr := rt.ReadLocalInput(ctx, "-", pathalg.SymlinkReject, maxConfigImportBytes)
 		if rErr != nil {
-			return engine.ImportRequest{}, rErr
+			return engine.ImportRequest{}, nil, rErr
 		}
+		rawCleanup := func() { clear(raw) }
+		defer func() {
+			if err != nil {
+				rawCleanup()
+			}
+		}()
 		if parsed.format == "" {
 			if assetfmt.IsOLE2Content(raw) {
-				return engine.ImportRequest{}, i18n.EF(clikit.ErrUsage, i18n.KeyCLIConfigImportXLSUnsupported)
+				return engine.ImportRequest{}, nil, i18n.EF(clikit.ErrUsage, i18n.KeyCLIConfigImportXLSUnsupported)
 			}
 			parsed.format = assetfmt.DetectImportFormatFromContent(raw)
 		}
 		if parsed.format == "" {
-			return engine.ImportRequest{}, i18n.EF(clikit.ErrUsage, i18n.KeyCLIConfigImportFormatUndetected)
+			return engine.ImportRequest{}, nil, i18n.EF(clikit.ErrUsage, i18n.KeyCLIConfigImportFormatUndetected)
 		}
 		syncScopeOpt, sErr := resolveImportSyncScope(parsed)
 		if sErr != nil {
-			return engine.ImportRequest{}, sErr
+			return engine.ImportRequest{}, nil, sErr
 		}
 		req.Format = parsed.format
 		req.SyncScope = syncScopeOpt
 		req.SourceName = pickNonEmpty(strings.TrimSpace(parsed.sourceName), inferredName)
 		req.Reader = bytes.NewReader(raw)
-		return req, nil
+		return req, rawCleanup, nil
 	}
 	fp, fErr := resolveImportFilePath(rt, parsed.filePath)
 	if fErr != nil {
-		return engine.ImportRequest{}, fErr
+		return engine.ImportRequest{}, nil, fErr
 	}
 	if parsed.format == "" {
 		detected, dErr := detectImportFormatForFile(ctx, rt, fp, parsed.symlinkPolicy)
 		if dErr != nil {
-			return engine.ImportRequest{}, dErr
+			return engine.ImportRequest{}, nil, dErr
 		}
 		parsed.format = detected
 	}
 	syncScopeOpt, sErr := resolveImportSyncScope(parsed)
 	if sErr != nil {
-		return engine.ImportRequest{}, sErr
+		return engine.ImportRequest{}, nil, sErr
 	}
 	req.Format = parsed.format
 	req.SyncScope = syncScopeOpt
 	req.FilePath = algebraic.Some(fp)
 	req.SymlinkPolicy = parsed.symlinkPolicy
 	req.SourceName = pickNonEmpty(strings.TrimSpace(parsed.sourceName), fp.String())
-	return req, nil
+	return req, nil, nil
 }
 
 func detectImportFormatForFile(ctx context.Context, rt *clikit.Runtime, fp pathalg.LocalSourcePath, symPol pathalg.SymlinkPolicy) (string, error) {
@@ -347,7 +365,7 @@ func validateImportArgs(out importArgs) error {
 	if out.defaultIdentity.IsSome() && out.defaultAuthKind != "" {
 		return i18n.EF(clikit.ErrUsage, i18n.KeyCLIMutuallyExclusiveFlags, i18n.Str("flag_a", "--identity"), i18n.Str("flag_b", "--auth-kind"))
 	}
-	return nil
+	return validateImportEnrollArgs(out)
 }
 
 func applyImportOccurrence(occ cliflag.Occurrence, out *importArgs) error {
@@ -366,6 +384,11 @@ func applyImportOccurrence(occ cliflag.Occurrence, out *importArgs) error {
 		out.explicitStdin = occ.BoolVal
 	case "ignore-unknown-columns":
 		out.ignoreUnknownColumns = occ.BoolVal
+	case "enroll-passwords":
+		out.enrollPasswords = occ.BoolVal
+	case "store":
+		out.targetStore = occ.Value
+		out.targetStoreSet = true
 	case "column-map":
 		return applyImportColumnMap(occ.Value, out)
 	case "profile":

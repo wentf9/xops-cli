@@ -14,6 +14,7 @@ import (
 	"github.com/wentf9/xops-cli/core/domain/inventory"
 	"github.com/wentf9/xops-cli/core/domain/option"
 	"github.com/wentf9/xops-cli/core/domain/pathalg"
+	"github.com/wentf9/xops-cli/core/domain/secret"
 	"github.com/wentf9/xops-cli/core/domain/security"
 )
 
@@ -410,6 +411,47 @@ type TabularFormatImporter interface {
 	FormatImporter
 	ImportWithOptions(ctx context.Context, sourceName string, r io.Reader, opts TabularImportOptions) (inventory.ImportBundle, error)
 	ImportFileWithOptions(ctx context.Context, path pathalg.LocalSourcePath, fileOpts FileImportOptions, tabOpts TabularImportOptions) (inventory.ImportBundle, error)
+}
+
+// PasswordEnrollSecret holds a transient raw password extracted for one imported identity.
+// Callers must Clear it on every exit path and never log, serialize, or persist Raw.
+type PasswordEnrollSecret struct {
+	IdentityID     inventory.IdentityID
+	PlaceholderRef secret.Ref
+	Raw            []byte
+}
+
+func (s *PasswordEnrollSecret) Clear() {
+	if s == nil {
+		return
+	}
+	clear(s.Raw)
+	s.Raw = nil
+}
+
+// PasswordEnrollmentPayload pairs a password-free ImportBundle (holding only placeholder refs)
+// with transient per-identity raw password buffers for local CLI enrollment.
+type PasswordEnrollmentPayload struct {
+	Bundle  inventory.ImportBundle
+	Secrets []PasswordEnrollSecret
+}
+
+func (p *PasswordEnrollmentPayload) Clear() {
+	if p == nil {
+		return
+	}
+	for i := range p.Secrets {
+		p.Secrets[i].Clear()
+	}
+	p.Secrets = nil
+}
+
+// PasswordEnrollFormatImporter is an opt-in seam implemented only by local CLI tabular importers.
+// Plain Import and ImportFile never extract password columns.
+type PasswordEnrollFormatImporter interface {
+	TabularFormatImporter
+	ImportWithPasswordEnroll(ctx context.Context, sourceName string, r io.Reader, tabOpts TabularImportOptions) (PasswordEnrollmentPayload, error)
+	ImportFileWithPasswordEnroll(ctx context.Context, path pathalg.LocalSourcePath, fileOpts FileImportOptions, tabOpts TabularImportOptions) (PasswordEnrollmentPayload, error)
 }
 
 func ImportWithTabularOptions(
