@@ -83,7 +83,8 @@ xops hosts check-secret-refs --store offline
 xops hosts identity add --id id-deploy --user deploy --auth-kind private_key --key-path ~/.ssh/id_ed25519
 xops hosts default-identity id-deploy
 
-# 2. 管理复用模板（profile|profiles：list | get | add|create | update | delete）
+# 2. 管理复用模板（profile|profiles：list | get | add|create | update | delete | attach | detach）
+# 注：add/update 的 --tag 是附加给挂载节点的继承标签，不会按标签自动匹配已有节点
 xops hosts profile add --id prod-bastion \
   --jump bastion \
   --dialect posix --interpreter bash --login disabled \
@@ -95,15 +96,35 @@ xops hosts profile get prod-bastion --json
 
 # 局部更新模板（未传入的字段如 options 和 priv-password-ref 保持不变）
 xops hosts profile update prod-bastion --tag prod,managed --gc-old-secrets
+xops hosts profile attach prod-bastion --tag prod --clear-identity --dry-run
+xops hosts profile detach prod-bastion --nodes web-01,web-02
 xops hosts profile delete --delete-unused-secrets --require-unreferenced prod-bastion
 
 # 3. 快捷添加节点（自动派生 Host 与 Node；--verify 先测连通再落盘）
 xops hosts add web-01 192.0.2.10 --profile prod-bastion --tag web
 xops hosts add web-02 192.0.2.12 --user deploy --tag web
+xops hosts add web-03 root@192.0.2.13 --auth-kind password            # 交互 TTY 直录 Vault，非 TTY/--json 回落 password_prompt
 xops hosts add --profile prod-bastion --verify deploy@192.0.2.11:2222
 ```
 
 使用 `hosts add` 时，若省略 `--identity`，会自动继承 `--profile` 或 `default_identity`。
+
+### 批量挂载与解绑模板（`hosts profile attach|detach`）
+
+`hosts profile add|update` 的 `--tag` 仅定义附加给挂载节点的**继承标签**，不会按标签自动匹配已有节点。如需为现有节点批量绑定或解绑模板，请使用 `attach` / `detach`（或在 TUI 主机视图按大写 **`P`**）：
+
+```bash
+# 按生效标签（OR 匹配）或节点 ID/别名批量挂载模板，并可选先 --dry-run 预览
+xops hosts profile attach prod-bastion --tag prod,web --clear-identity --dry-run
+xops hosts profile attach prod-bastion --nodes web-01,web-02 --expected-revision <rev>
+
+# 批量解绑模板（校验解绑后节点仍具备有效身份且代理 DAG 无环）
+xops hosts profile detach prod-bastion --nodes web-01,web-02
+```
+
+- `--clear-identity`（仅 `attach` 支持）：清除节点原有的直接身份引用以改继承模板身份；变为孤儿的**无密身份**会被自动裁剪，**持有 Vault 密文的孤儿身份**会被保留并打印告警。
+- **身份遮蔽告警**：若目标节点仍保留直接身份而目标模板也定义了 `identity`，`attach`（含 `--dry-run`）会告警列出被遮蔽的节点 ID（JSON `shadowed_nodes`）。
+- 同样校验单节点模板上限（8 个）、`ValidateProxyDAG` 与 `--expected-revision`。
 
 ### 多模板继承与提权配对规则
 
@@ -143,7 +164,8 @@ xops hosts identity add --id id-agent --user deploy --auth-kind agent
 xops hosts identity add --id id-key --user deploy --auth-kind private_key \
   --key-path ~/.ssh/id_ed25519 --cert-path ~/.ssh/id_ed25519-cert.pub
 xops hosts identity add --id id-pass --user app --auth-kind password --password-ref offline/app-login
-xops hosts identity add --id id-pass-prompt --user app --auth-kind password
+xops hosts identity add --id id-pass-live --user app --auth-kind password --store offline   # 交互掩码直录 Vault（也可用 --enroll）
+xops hosts identity add --id id-pass-prompt --user app --auth-kind password --prompt-only   # 仅每次连接手动输入
 
 # 带口令私钥：--passphrase-ref 与 --key-fingerprint 须成对提供（推荐用 xops creds enroll-key）
 xops hosts identity update id-key --passphrase-ref offline/key-pass --key-fingerprint SHA256:... --gc-old-secrets
@@ -162,7 +184,10 @@ xops hosts node add --id edge-01 --address 192.0.2.50:22 --user deploy --auth-ki
 xops hosts node update edge-01 --address 192.0.2.55:22 --user deploy --auth-kind agent --gc-old-secrets
 ```
 
-- 省略 `--password-ref` 创建 `password` 身份时，仅在交互建连时按需提示输入密码。
+- **密码身份统一体验（`hosts identity add|update`、`hosts add`、`hosts node add|update` 内联模式）**：
+  - 当 `--auth-kind password` 且未传 `--password-ref` 与 `--prompt-only` 时：在交互 TTY（非 `--json`）或显式传入 `--enroll` / `--store <store>` 时直接走掩码录密原子写入 Vault 并更新资产图（`hosts add` / `hosts node add` 支持与 `--verify` 协同）；非交互或 `--json` 且未传 `--enroll` / `--store` 时向后兼容创建 `password_prompt`（非 JSON 模式下在 stderr 打印提示）。
+  - `--password-ref`、`--prompt-only` 与 `--store`/`--enroll` 互斥；`--prompt-only`、`--enroll` 与 `--store` 仅适用于 `--auth-kind password`。
+  - `hosts node update` 交互录密暂不支持与 `--new-id`、`--sync-id` 或 `--cascade-refs` 同用；`hosts identity update` 交互录密不支持与 `--sync-node-ids` 同用。
 - 使用 `--address` 内联更新节点时，若原独占 Host 或 Identity 变为孤儿会自动级联清理，并可搭配 `--gc-old-secrets` 回收未引用凭据。
 
 ### 自动记忆、重命名与删除清理
@@ -195,13 +220,13 @@ xops doctor --fix --yes --class orphan_prune
 
 ## 5. 离线配置导入与幂等同步（`xops config import`）
 
-XOps 内置 **`openssh`** 与 **`csv`** 两种离线导入与幂等同步格式（从旧版 `xops_config.yaml` 升级请使用独立的 [`xops-migrate`](./migration)）：
+XOps 内置 **`openssh`**、**`csv`** 与 **`xlsx`** 三种离线导入与幂等同步格式（`.xlsx` 纯标准库零依赖解析，拒绝旧版 `.xls` OLE2 文件；从旧版 `xops_config.yaml` 升级请使用独立的 [`xops-migrate`](./migration)）：
 
 ```bash
-# 查看可用格式与 CSV / OpenSSH 列规范
+# 查看可用格式与 CSV / XLSX / OpenSSH 列规范
 xops config formats
 xops config schema --format csv
-xops config schema --format csv --json
+xops config schema --format xlsx --json
 
 # OpenSSH 离线递归导入与幂等同步（先 --plan 预览，确认后再落盘）
 xops config import ~/.ssh/config --follow-includes --sync --plan
@@ -215,9 +240,15 @@ xops config import ~/.ssh/config --follow-includes --sync --prune
 xops config import --format openssh ~/.ssh/config --follow-includes --sync \
   --sync-source corp-ssh-config --symlink-policy follow_operator_source
 
-# 从 CSV 文件或 stdin 导入（省略 --format 时自动识别）
+# 从 CSV / XLSX 导入（省略 --format 时自动识别）
 xops config import ./hosts.csv --plan
+xops config import ./inventory.xlsx --sheet Servers --profile prod-pw --ignore-unknown-columns --plan
+xops config import ./hosts.csv --column-map "机器IP=host" --default-user deploy --auth-kind password_prompt
 cat ./hosts.csv | xops config import --format csv --stdin --dry-run --json
+
+# 本地 CLI 批量将表格密码列加密录入凭据库（默认无此标志仍严格拒绝明文密码列）
+xops config import ./hosts.xlsx --enroll-passwords --store offline --plan
+xops config import ./hosts.xlsx --enroll-passwords --store offline --sync
 ```
 
 `--stdin` 与文件路径互斥；`--follow-includes` 仅支持本地文件。
@@ -231,20 +262,43 @@ cat ./hosts.csv | xops config import --format csv --stdin --dry-run --json
   - `--sync` 仅更新同源导入的托管资产，**完整保留手工维护的 `tags`、`aliases`、`profiles`、`execution`、`privilege`、`privilege_password_ref`、`description` 与手工改绑的 `identity`**；手工资产或被手工节点共享引用的实体会标记冲突防止误改。
   - `--prune`（须配合 `--sync`）分两阶段先裁剪节点，再裁剪无引用主机与身份。**凡绑定了 Vault 凭据引用的实体都会标记 `entity_has_vault_secrets` 冲突，绝不静默删除**；空源文件直接报错，防止误清空资产库。
 
-### CSV 导入与同步规则（`--format csv`）
+### CSV 与 XLSX 导入、同步及批量录密规则（`--format csv|xlsx`）
 
-- **无表头紧凑 4 列格式**：`alias,address,port,user`（默认使用 `agent` 认证）。
-- **带表头格式**（列名大小写无关，支持 `#` 注释行与 `;` 分隔多值字段）：
-  - 必填列：`name`/`alias`/`id`/`node`/`node_id`、`host`/`address`/`hostname`、`user`/`username`
-  - 可选列：`port`（默认 `22`）、`key_path`/`key_paths`/`identity_file`、`cert_path`/`cert_paths`/`certificate_file`、`proxy_jump`/`jump`、`aliases`、`tags`、`description`/`desc`
-- 同样支持 `--sync [--prune]` 与 `--sync-source`（CSV 同步会同步更新源表中自带的 `tags`/`aliases`/`description` 列）。
-- **零明文拦截**：若表头出现 `password`、`passwd`、`pass`、`passphrase`、`secret`、`token`、`private_key`、`key_content`、`totp_secret`、`sudo_password`、`privilege_password` 任意一列，将**立即拒绝导入**。
+- **编码、表头与格式容错**：
+  - **CSV**：自动识别并转码 `UTF-8`、`UTF-8-BOM`、`UTF-16` 与 `GB18030`（GBK）；自动跳过 `#` 注释行、空行与前置标题/说明行。
+  - **XLSX**：纯标准库解析 `.xlsx`（明确拒绝 `.xls` OLE2 文件），支持 `--sheet <名称|从1开始的序号>`（默认读第 1 张表；存在多张非空表时发出告警）。单包限制：`max_zip_entries: 256`、`max_entry_bytes: 32 MiB`、`max_total_bytes: 64 MiB`、`max_rows: 10000`、`max_columns: 128`。
+- **无表头紧凑 4 列格式**：`alias,host,port,user`（默认使用 `agent` 认证）。
+- **带表头格式**（列名大小写无关、支持中英文别名、顺序任意；多值字段 `key_path`/`cert_path`/`aliases` 用 `;`，`tags`/`profiles` 用 `;` 或 `,`）：
+  - **必填列**：`host`（英文别名：`address`/`hostname`/`addr`/`ip`/`ip_address`/`host_ip`/`endpoint`；中文别名：`地址`/`主机地址`/`ip地址`/`服务器地址`/`内网ip`/`公网ip`；支持 `host:port`）。
+  - **可选列**：
+    - `name`（`alias`/`id`/`node`/`node_id`/`server`；`名称`/`节点`/`节点名`/`主机名`/`别名`/`服务器名`）— 省略时按主机确定性派生节点 ID 并发出告警。
+    - `user`（`username`/`login`/`login_user`/`account`；`用户`/`用户名`/`账号`/`登录用户`）— 可由 `identity`、`profiles`、`--identity`、`--profile`、`--default-user` 或 `default_identity` 提供时省略（支持单列 `host` 清单）。
+    - `port`（`ssh_port`；`端口`/`端口号`，默认 `22`）
+    - `auth_kind`（`auth`/`auth_type`；`认证方式`/`认证类型`）：`agent` | `password_prompt` | `private_key` | `password`（`password` 须配 `password_ref`，或在 `--enroll-passwords` 下配密码列，二者互斥）
+    - `identity`（`identity_id`；`身份`/`身份id`）：复用已有身份 ID（与行内显式认证列互斥）
+    - `profiles`（`profile`/`template`/`templates`；`模板`/`复用模板`）：最多 8 个模板 ID
+    - `password_ref`（`secret_ref`；`密码引用`/`凭据引用`）：Vault `<store>/<item>` 引用（非明文密码）
+    - `key_path`（`key_paths`/`identity_file`；`私钥`/`私钥路径`）、`cert_path`（`cert_paths`/`certificate_file`；`证书`/`证书路径`）、`proxy_jump`（`jump`/`bastion`；`跳板机`/`跳板`）、`aliases`（`附加别名`）、`tags`（`tag`；`标签`/`分组`）、`description`（`desc`/`remark`/`remarks`/`note`/`notes`/`comment`；`描述`/`备注`/`说明`）
+- **导入期常用选项与模板解耦**：
+  - `--sheet <名称|序号>`：选择 XLSX 工作表。
+  - `--ignore-unknown-columns`：跳过未知非机密列并发出告警（高危机密列永不忽略）。
+  - `--column-map <源=目标>`：可重复，将自定义表头重映射为规范列（如 `机器IP=host`）；永禁机密列绝不可作为源或目标参与映射；未传 `--enroll-passwords` 时受控密码列也不可参与映射；传 `--enroll-passwords` 时受控密码列不可映射为非密码列（仅可保持/映射为 `password`）。
+  - `--profile <id,...>`（可重复，上限 8）、`--identity <id>`、`--auth-kind <agent|password_prompt|private_key>`、`--default-user <用户>`：导入行未显式覆写身份时，挂载含 `identity` 的 `--profile` 会直接继承模板身份，不再生成遮蔽性的 `ident-<node>(agent)`。
+- **同步与零明文默认拦截**：
+  - 同样支持 `--sync [--prune]` 与 `--sync-source`（表格同步会同步更新源表中自带的 `tags`/`aliases`/`description` 列，且源表 `profiles` 非空时也会同步更新 `profiles`）。
+  - **默认禁止明文列**：未传 `--enroll-passwords` 时，表头出现受控密码列（`password`/`passwd`/`pass`、`密码`/`口令`/`登录密码`）或永禁机密列（`passphrase`/`secret`/`token`/`private_key`/`key_content`/`totp_secret`/`sudo_password`/`privilege_password`、`私钥内容`）均立即拒绝导入。
+- **本地 CLI 批量录入密码（`--enroll-passwords [--store <store>]`）**：
+  - **仅限 CLI `csv`/`xlsx`**：拒绝 `openssh` 与 `--follow-includes`；`--store` 必须与 `--enroll-passwords` 同用；**在 MCP 与 `--policy strict_agent` 中物理禁用**。
+  - **受控范围与零明文落盘**：仅允许受控密码列，永禁机密列即使加上 `--enroll-passwords` 或 `--ignore-unknown-columns` 仍被拒绝；支持同一表格混排有密码行与无密码行；`config.yaml`、审计参数与日志中绝不含明文密码（仅记录 `<store>/<item>` 引用）。
+  - **只读预览（`--plan` / `--dry-run`）**：不解锁凭据库、不写入 Vault，仅报告 `passwords_to_enroll`。
+  - **幂等 `--sync` 复用与轮换**：同 `--store` 下以常量时间比对未变化密码并复用原引用（`reused_passwords`），密码变更时轮换并回收旧条目；跨 `--store` 时写入目标存储并在提交成功后回收旧条目（按 `SyncSource` 识别重命名的同步身份）。若发生 `uncertain_durability`，绝不自动删除或重试。
+  - **源表清理提醒**：从本地文件实际提交且 `enrolled_passwords > 0` 后，会向 `stderr` 打印提醒，提示安全删除本地明文表格。
 
 ```csv
-name,address,port,user,key_path,proxy_jump,tags,description
-bastion,bastion.example.com,22,deploy,~/.ssh/id_ed25519,,infra,Jump bastion
-web-01,192.0.2.10,22,deploy,~/.ssh/id_ed25519,bastion,prod;web,Web server 1
-web-02,192.0.2.11,22,deploy,~/.ssh/id_ed25519,bastion,prod;web,Web server 2
+name,host,port,user,profiles,auth_kind,tags,description
+bastion,bastion.example.com,22,deploy,,agent,infra,Jump bastion
+web-01,192.0.2.10,22,,prod-pw,,prod;web,Web server 1
+web-02,192.0.2.11,2222,ops,,password_prompt,prod;web,Web server 2
 ```
 
 ## 6. OpenSSH 56 项选项优先级模型

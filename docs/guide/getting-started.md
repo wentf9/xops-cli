@@ -160,26 +160,26 @@ xops init --store offline --key-file ~/.xops/vault.key --json
   - **`[2] key_file`（密钥文件自动解锁）**：自动生成仅属主可读（Unix `0600` / Windows 仅当前用户 ACL）的 32 字节密钥文件（默认 `~/.xops/vault.key`），适合无头服务器、定时任务与无人值守 MCP。**风险**：明文密钥保存在本机磁盘，安全性依赖操作系统账户隔离与全盘加密；当前用户账户被攻破或密钥文件泄漏将直接暴露离线库密文。
 - **重复初始化与密文保护（`--force`）**：当 `config.yaml` 已存在时，传 `--force` 仅重建 `config.yaml`，**不会删除或覆盖已有的 `vault.meta.json`**。如需在 `passphrase` 与 `key_file` 间切换而不重新录入密文，请运行 `xops creds rewrap`。
 
-### 导入现有 `~/.ssh/config` 或 CSV
+### 导入现有 `~/.ssh/config`、CSV 或 XLSX
 
 `xops config import` 纯离线解析本地文件，不发起远端连接，并支持 `--plan` 先预览变更与告警再落盘：
 
 ```bash
-# 查看支持的导入格式（内置 openssh、csv）
+# 查看支持的导入格式（内置 openssh、csv、xlsx）
 xops config formats
 
 # 预览并同步 ~/.ssh/config（自动识别格式，--plan 不写盘）
 xops config import ~/.ssh/config --follow-includes --sync --plan
 xops config import ~/.ssh/config --follow-includes --sync
 
-# 从 CSV 导入（自动识别格式，拒绝明文 password/passphrase/secret 列）
+# 从 CSV / XLSX 导入（默认拒绝明文密码列；仅本地 CLI 可显式传 --enroll-passwords 加密入库）
 xops config import ./hosts.csv --plan
-xops config import ./hosts.csv
+xops config import ./hosts.xlsx --enroll-passwords --store offline --plan
 ```
 
 ### 手动添加主机
 
-也可以先创建默认认证身份，再用 `hosts add` 添加节点：
+也可以先创建默认认证身份，再用 `hosts add` 添加节点（在交互终端使用 `--auth-kind password` 可直接掩码录密入库，也可用 `xops hosts profile attach` 批量挂载模板）：
 
 ```bash
 xops hosts identity add --id id-deploy --user deploy --auth-kind private_key --key-path ~/.ssh/id_ed25519

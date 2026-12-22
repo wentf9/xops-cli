@@ -116,9 +116,11 @@ xops creds gc offline/cand-1 offline/cand-2 --json
 XOps 禁止通过命令行参数传递明文密码。所有录入与轮换均通过交互提示采集机密，并在写入后执行原子校验：
 
 ```bash
-# 录入登录密码并创建或替换密码身份（省略 --store/--ref 默认写入 default_store；--replace 记录旧引用）
+# 录入登录密码并创建、原地升级无密身份或替换有密身份（省略 --store/--ref 默认写入 default_store）
 xops creds enroll-password --id id-app --user app --desc "App login" --tag prod
-xops creds enroll-password --id id-app --user app --ref os_keychain/app-login --replace
+xops creds enroll-password --id existing-agent-id                       # 无密身份（agent/password_prompt）免 --replace 原地升级并保留原元数据
+xops creds enroll-password --id id-app --ref os_keychain/app-login --replace  # 已持 Vault 密文的身份仍需 --replace 回收旧密文
+xops creds enroll-password --node web-01 --store offline               # 按节点快捷绑定（独占原地升级，共享/继承派生 id-<node> 并改绑）
 
 # 录入加密私钥口令（本地校验解密并自动绑定 key_fingerprint）
 xops creds enroll-key --id id-deploy --user deploy --key-path ~/.ssh/id_ed25519
@@ -142,6 +144,12 @@ xops creds rotate offline/old-pass --new-ref os_keychain/new-pass --expected-rev
 ```
 
 `rotate` 会同步替换资产图中全部 6 类引用位置（登录密码、私钥口令、节点提权、Profile 提权、TOTP 与质询规则）。
+
+- **`enroll-password` 升级、防擦除与 `--node` 快捷绑定**：
+  - **原地升级无密身份**：若目标 `--id` 已存在且不持有任何 Vault 密文引用（如 `agent` 或 `password_prompt`），无需 `--replace` 即可原地绑定密码并保留原元数据；若已持有 Vault 密文引用，仍须传入 `--replace` 以回收旧密文。
+  - **保留元数据**：原地升级或 `--replace` 时，未显式传入的 `--user`、`--desc`、`--tag` 与 `sync_source` 均保持不变（新建身份时 `--user` 仍必填）。
+  - **`--node <id|别名>`（与 `--id` 互斥）**：节点独占身份时原地升级/替换；共享或继承自模板/`default_identity` 时自动派生 `id-<node>` 独占身份并原子改绑该节点。
+  - **其他录密入口**：交互终端下也可直接运行 `xops hosts identity add --auth-kind password` / `xops hosts add --auth-kind password`（详见 [主机资产、复用模板与配置同步](./hosts)），或在 [终端工作台 (TUI)](./tui) 节点表单选择 `password` 掩码直录，或通过 CLI `xops config import --enroll-passwords` 批量导入 CSV/XLSX 密码列。
 
 - **自动记忆（`vault.remember_prompted`）**：在 `ssh`、`exec`、`scp`、`sftp`、`tunnel` 交互认证或提权成功后，XOps 按 `vault.remember_prompted`（`always | ask | never`）决定是否保存未入库节点与已验凭据。交互 CLI 默认为 `ask`，MCP、`strict_agent` 与 `BatchMode` 强制为 `never`，且从不保存失败凭据或 OTP/TOTP。单次调用可用 `--remember [--alias]` 或 `--no-remember` 覆盖；用户拒绝或写库报错不会中断当前会话。
 - **离线库维护与 `pass` 集成**：`offline_aead` 的 `inspect`、`rewrap`、`reencrypt`、`clone`、`restore` 与 `prune` 命令见 [离线加密凭据库](./offline-store)。XOps 不内置 `pass` 直连后端，如需对接 `pass` 请使用下方的 `external_helper` 协议。

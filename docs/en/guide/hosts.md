@@ -83,7 +83,8 @@ Define a default identity and per-environment profiles first, then add hosts wit
 xops hosts identity add --id id-deploy --user deploy --auth-kind private_key --key-path ~/.ssh/id_ed25519
 xops hosts default-identity id-deploy
 
-# 2. Manage named reusable profiles (profile|profiles: list | get | add|create | update | delete)
+# 2. Manage named reusable profiles (profile|profiles: list | get | add|create | update | delete | attach | detach)
+# Note: --tag on add/update sets inherited tags for attached nodes; it does NOT auto-match existing nodes
 xops hosts profile add --id prod-bastion \
   --jump bastion \
   --dialect posix --interpreter bash --login disabled \
@@ -95,15 +96,35 @@ xops hosts profile get prod-bastion --json
 
 # Partial updates preserve unspecified fields (including options and priv-password-ref)
 xops hosts profile update prod-bastion --tag prod,managed --gc-old-secrets
+xops hosts profile attach prod-bastion --tag prod --clear-identity --dry-run
+xops hosts profile detach prod-bastion --nodes web-01,web-02
 xops hosts profile delete --delete-unused-secrets --require-unreferenced prod-bastion
 
 # 3. Quick add (derives Host & Node automatically; --verify tests SSH before saving)
 xops hosts add web-01 192.0.2.10 --profile prod-bastion --tag web
 xops hosts add web-02 192.0.2.12 --user deploy --tag web
+xops hosts add web-03 root@192.0.2.13 --auth-kind password            # interactive TTY enrolls to Vault; non-TTY/--json falls back to password_prompt
 xops hosts add --profile prod-bastion --verify deploy@192.0.2.11:2222
 ```
 
 When `--identity` is omitted in `hosts add`, the node inherits its identity from `--profile` or `default_identity`.
+
+### Batch Profile Attach and Detach (`hosts profile attach|detach`)
+
+`--tag` on `hosts profile add|update` defines **inherited tags** added to attached nodes; it does **not** auto-match existing nodes. To bind or unbind a profile across existing nodes, use `attach` / `detach` (or press uppercase **`P`** in the TUI Hosts view):
+
+```bash
+# Attach by effective tag (OR match) or node IDs/aliases; preview safely with --dry-run
+xops hosts profile attach prod-bastion --tag prod,web --clear-identity --dry-run
+xops hosts profile attach prod-bastion --nodes web-01,web-02 --expected-revision <rev>
+
+# Detach in bulk (checks effective identity remains valid and proxy DAG stays acyclic)
+xops hosts profile detach prod-bastion --nodes web-01,web-02
+```
+
+- `--clear-identity` (`attach` only): clears each node's direct identity so it inherits the profile's identity. Newly orphaned **secretless** identities are pruned automatically; orphaned identities **holding Vault secrets** are retained with a warning.
+- **Identity shadowing warning**: when matched nodes retain a direct identity and the target profile also defines an `identity`, `attach` (including `--dry-run`) warns and lists those node IDs (`shadowed_nodes` in JSON).
+- Enforces `MaxNodeProfiles` (8), `ValidateProxyDAG`, and `--expected-revision`.
 
 ### Multi-Profile Composition and Paired Privilege Selection
 
@@ -143,7 +164,8 @@ xops hosts identity add --id id-agent --user deploy --auth-kind agent
 xops hosts identity add --id id-key --user deploy --auth-kind private_key \
   --key-path ~/.ssh/id_ed25519 --cert-path ~/.ssh/id_ed25519-cert.pub
 xops hosts identity add --id id-pass --user app --auth-kind password --password-ref offline/app-login
-xops hosts identity add --id id-pass-prompt --user app --auth-kind password
+xops hosts identity add --id id-pass-live --user app --auth-kind password --store offline   # interactive masked Vault enroll (or --enroll)
+xops hosts identity add --id id-pass-prompt --user app --auth-kind password --prompt-only   # prompt on every connect
 
 # Encrypted keys require paired --passphrase-ref and --key-fingerprint (prefer 'xops creds enroll-key')
 xops hosts identity update id-key --passphrase-ref offline/key-pass --key-fingerprint SHA256:... --gc-old-secrets
@@ -162,7 +184,10 @@ xops hosts node add --id edge-01 --address 192.0.2.50:22 --user deploy --auth-ki
 xops hosts node update edge-01 --address 192.0.2.55:22 --user deploy --auth-kind agent --gc-old-secrets
 ```
 
-- Omitting `--password-ref` creates an interactive password identity that prompts only when connecting.
+- **Unified password identity UX (`hosts identity add|update`, `hosts add`, inline `hosts node add|update`)**:
+  - When `--auth-kind password` is given without `--password-ref` or `--prompt-only`: on an interactive TTY (without `--json`) or when `--enroll` / `--store <store>` is explicitly passed, XOps prompts with masked input and atomically writes to the vault plus updates inventory (`hosts add` and `hosts node add` work together with `--verify`). On non-TTY or `--json` without `--enroll` / `--store`, it falls back to `password_prompt` for backward compatibility (printing a hint to stderr in non-JSON mode).
+  - `--password-ref`, `--prompt-only`, and `--store`/`--enroll` are mutually exclusive; `--prompt-only`, `--enroll`, and `--store` require `--auth-kind password`.
+  - Interactive enrollment on `hosts node update` cannot be combined with `--new-id`, `--sync-id`, or `--cascade-refs`; on `hosts identity update` it cannot be combined with `--sync-node-ids`.
 - Inline node updates passing `--address` automatically prune exclusively-owned orphan Host/Identity entities and support `--gc-old-secrets` to reclaim unreferenced secrets.
 
 ### Remember, Rename, and Delete Assets
@@ -195,13 +220,13 @@ xops doctor --fix --yes --class orphan_prune
 
 ## 5. Offline Config Import and Idempotent Sync (`xops config import`)
 
-XOps includes built-in offline **`openssh`** and **`csv`** importers with idempotent sync (to upgrade legacy `xops_config.yaml`, use standalone [`xops-migrate`](./migration)):
+XOps includes built-in offline **`openssh`**, **`csv`**, and **`xlsx`** importers with idempotent sync (`.xlsx` is parsed with zero external dependencies using the Go standard library; legacy `.xls` OLE2 files are rejected; to upgrade legacy `xops_config.yaml`, use standalone [`xops-migrate`](./migration)):
 
 ```bash
-# List available formats and inspect CSV / OpenSSH column schemas offline
+# List available formats and inspect CSV / XLSX / OpenSSH column schemas offline
 xops config formats
 xops config schema --format csv
-xops config schema --format csv --json
+xops config schema --format xlsx --json
 
 # OpenSSH offline recursive import & idempotent sync (preview with --plan before writing)
 xops config import ~/.ssh/config --follow-includes --sync --plan
@@ -215,9 +240,15 @@ xops config import ~/.ssh/config --follow-includes --sync --prune
 xops config import --format openssh ~/.ssh/config --follow-includes --sync \
   --sync-source corp-ssh-config --symlink-policy follow_operator_source
 
-# Import from CSV file or stdin (format auto-detected when omitted)
+# Import from CSV / XLSX (format auto-detected when omitted)
 xops config import ./hosts.csv --plan
+xops config import ./inventory.xlsx --sheet Servers --profile prod-pw --ignore-unknown-columns --plan
+xops config import ./hosts.csv --column-map server_ip=host --default-user deploy --auth-kind password_prompt
 cat ./hosts.csv | xops config import --format csv --stdin --dry-run --json
+
+# Local CLI batch password enrollment into vault (without this flag, password columns are still rejected)
+xops config import ./hosts.xlsx --enroll-passwords --store offline --plan
+xops config import ./hosts.xlsx --enroll-passwords --store offline --sync
 ```
 
 `--stdin` and file path arguments are mutually exclusive; `--follow-includes` requires a local file.
@@ -231,20 +262,43 @@ cat ./hosts.csv | xops config import --format csv --stdin --dry-run --json
   - `--sync` updates only same-source managed assets and **always preserves manually edited `tags`, `aliases`, `profiles`, `execution`, `privilege`, `privilege_password_ref`, `description`, and manually rebound `identity` references**. Manual entities and shared records report conflicts instead of being overwritten.
   - `--prune` (requires `--sync`) prunes vanished `Nodes` first and then orphaned `Hosts`/`Identities`. **Any entity referencing a Vault secret reports an `entity_has_vault_secrets` conflict and is never silently deleted**; empty sources always fail closed.
 
-### CSV Import and Sync Rules (`--format csv`)
+### CSV and XLSX Import, Sync, and Batch Enrollment Rules (`--format csv|xlsx`)
 
-- **Headerless 4-column format**: `alias,address,port,user` (defaults to `agent` auth).
-- **Header-driven CSV** (case-insensitive headers, `#` comments, `;`-delimited multi-value cells):
-  - Required columns: `name`/`alias`/`id`/`node`/`node_id`, `host`/`address`/`hostname`, `user`/`username`
-  - Optional columns: `port` (default `22`), `key_path`/`key_paths`/`identity_file`, `cert_path`/`cert_paths`/`certificate_file`, `proxy_jump`/`jump`, `aliases`, `tags`, `description`/`desc`
-- Also supports `--sync [--prune]` and `--sync-source` (CSV sync keeps native `tags`/`aliases`/`description` columns updated).
-- **Zero-Plaintext Guard**: Any header named `password`, `passwd`, `pass`, `passphrase`, `secret`, `token`, `private_key`, `key_content`, `totp_secret`, `sudo_password`, or `privilege_password` fails closed immediately.
+- **Encoding, header detection, and workbook limits**:
+  - **CSV**: auto-detects and transcodes `UTF-8`, `UTF-8-BOM`, `UTF-16`, and `GB18030` (GBK); automatically skips `#` comments, blank lines, and preamble title rows.
+  - **XLSX**: pure-stdlib `.xlsx` parser (explicitly rejects legacy `.xls` OLE2 files); select sheets with `--sheet <name|1-based-index>` (defaults to sheet 1 and warns when multiple non-empty sheets exist). Limits: `max_zip_entries: 256`, `max_entry_bytes: 32 MiB`, `max_total_bytes: 64 MiB`, `max_rows: 10000`, `max_columns: 128`.
+- **Headerless 4-column format**: `alias,host,port,user` (defaults to `agent` auth).
+- **Header-driven tables** (case-insensitive bilingual headers, any column order; multi-value delimiters: `;` for `key_path`/`cert_path`/`aliases`, `;` or `,` for `tags`/`profiles`):
+  - **Required column**: `host` (aliases: `address`/`hostname`/`addr`/`ip`/`ip_address`/`host_ip`/`endpoint`; ZH: `地址`/`主机地址`/`ip地址`/`服务器地址`/`内网ip`/`公网ip`; supports `host:port`).
+  - **Optional columns**:
+    - `name` (`alias`/`id`/`node`/`node_id`/`server`; ZH: `名称`/`节点`/`节点名`/`主机名`/`别名`/`服务器名`) — deterministically derived from `host` with a warning when omitted in headered mode.
+    - `user` (`username`/`login`/`login_user`/`account`; ZH: `用户`/`用户名`/`账号`/`登录用户`) — optional when supplied via `identity`, `profiles`, `--identity`, `--profile`, `--default-user`, or `default_identity` (supports single-column `host` tables).
+    - `port` (`ssh_port`; ZH: `端口`/`端口号`; default `22`)
+    - `auth_kind` (`auth`/`auth_type`; ZH: `认证方式`/`认证类型`): `agent` | `password_prompt` | `private_key` | `password` (`password` requires `password_ref`, or a password cell under `--enroll-passwords`; the two are mutually exclusive)
+    - `identity` (`identity_id`; ZH: `身份`/`身份id`): reuse existing identity ID (exclusive with explicit row auth columns)
+    - `profiles` (`profile`/`template`/`templates`; ZH: `模板`/`复用模板`): up to 8 profile IDs
+    - `password_ref` (`secret_ref`; ZH: `密码引用`/`凭据引用`): Vault `<store>/<item>` ref (never plaintext)
+    - `key_path` (`key_paths`/`identity_file`; ZH: `私钥`/`私钥路径`), `cert_path` (`cert_paths`/`certificate_file`; ZH: `证书`/`证书路径`), `proxy_jump` (`jump`/`bastion`; ZH: `跳板机`/`跳板`), `aliases` (ZH: `附加别名`), `tags` (`tag`; ZH: `标签`/`分组`), `description` (`desc`/`remark`/`remarks`/`note`/`notes`/`comment`; ZH: `描述`/`备注`/`说明`)
+- **Import flags and profile/identity decoupling**:
+  - `--sheet <name|index>`: pick an XLSX worksheet.
+  - `--ignore-unknown-columns`: skip unknown non-secret columns with a warning (secret columns always fail).
+  - `--column-map <src=dst>`: repeatable header remapping (e.g. `server_ip=host`); always-forbidden secret columns can never be used as source or target; without `--enroll-passwords`, controlled password columns are also rejected; with `--enroll-passwords`, controlled password columns cannot be remapped to non-password columns (only kept/mapped to `password`).
+  - `--profile <id,...>` (repeatable, max 8), `--identity <id>`, `--auth-kind <agent|password_prompt|private_key>`, `--default-user <user>`: when rows omit per-row auth/identity overrides, mounting a `--profile` that carries an `identity` inherits it directly instead of creating a shadowing `ident-<node>(agent)`.
+- **Sync and default zero-plaintext guard**:
+  - Supports `--sync [--prune]` and `--sync-source` (table sync updates native `tags`/`aliases`/`description` columns, and also updates `profiles` when non-empty in the source table).
+  - **Default refusal**: without `--enroll-passwords`, any controlled password column (`password`/`passwd`/`pass`; ZH: `密码`/`口令`/`登录密码`) or always-forbidden secret column (`passphrase`/`secret`/`token`/`private_key`/`key_content`/`totp_secret`/`sudo_password`/`privilege_password`; ZH: `私钥内容`) fails closed immediately.
+- **Local CLI batch password enrollment (`--enroll-passwords [--store <store>]`)**:
+  - **CLI `csv`/`xlsx` only**: rejects `openssh` and `--follow-includes`; `--store` requires `--enroll-passwords`; **physically disabled in MCP and `--policy strict_agent`**.
+  - **Strict scope and zero plaintext persistence**: allows only controlled password columns (always-forbidden columns remain rejected even with `--enroll-passwords` or `--ignore-unknown-columns`); mixed tables (rows with and without passwords) are supported; `config.yaml`, audit parameters, and logs contain zero plaintext (only `<store>/<item>` refs).
+  - **Read-only preview (`--plan` / `--dry-run`)**: zero vault unlocks and zero vault writes; reports `passwords_to_enroll`.
+  - **Idempotent `--sync` reuse and rotation**: on the same `--store`, unchanged passwords compare in constant time and reuse existing refs (`reused_passwords`), while changed passwords rotate and recycle old items; across different `--store`s, new entries are written to the target store and old refs are recycled after commit (matching renamed synced identities via `SyncSource`). `uncertain_durability` never deletes secrets or auto-retries.
+  - **Cleanup reminder**: after a live file apply with `enrolled_passwords > 0`, XOps warns on `stderr` to securely delete the local plaintext spreadsheet.
 
 ```csv
-name,address,port,user,key_path,proxy_jump,tags,description
-bastion,bastion.example.com,22,deploy,~/.ssh/id_ed25519,,infra,Jump bastion
-web-01,192.0.2.10,22,deploy,~/.ssh/id_ed25519,bastion,prod;web,Web server 1
-web-02,192.0.2.11,22,deploy,~/.ssh/id_ed25519,bastion,prod;web,Web server 2
+name,host,port,user,profiles,auth_kind,tags,description
+bastion,bastion.example.com,22,deploy,,agent,infra,Jump bastion
+web-01,192.0.2.10,22,,prod-pw,,prod;web,Web server 1
+web-02,192.0.2.11,2222,ops,,password_prompt,prod;web,Web server 2
 ```
 
 ## 6. Precedence for All 56 OpenSSH Options

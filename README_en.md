@@ -104,7 +104,7 @@ Run `xops init` before first use to create `~/.xops/config.yaml` and your defaul
 # Initialize and connect to any host
 xops init && xops ssh user@host
 
-# Preview and import ~/.ssh/config (does not modify the original file)
+# Preview and import ~/.ssh/config, CSV, or XLSX (does not modify the original file)
 xops config import ~/.ssh/config --follow-includes --sync --plan
 xops config import ~/.ssh/config --follow-includes --sync
 
@@ -125,7 +125,7 @@ xops tui
 
 Manage hosts, view system metrics, and tail logs in one terminal UI without remote agents:
 
-- **`1:Hosts`**: Filter nodes (`/`), add/edit/delete or bulk-tag entries, and press `Enter` to open an interactive SSH session (returns to the TUI on exit).
+- **`1:Hosts`**: Filter nodes (`/`), add/edit/delete entries (including masked `password` enrollment straight into the vault), bulk-tag (`g`), batch-attach profiles (`P`), and press `Enter` to open an interactive SSH session (returns to the TUI on exit).
 - **`2:Metrics`**: Live CPU, memory, disk, load averages, and top processes (sortable by CPU, memory, or PID; pause/resume).
 - **`3:Logs`**: Stream remote log files (`l`) or select a remote Docker container (`c`) to tail logs with search, filtering, and highlighting.
 - Keys: `Ctrl+U` unlocks an offline vault, uppercase `L` toggles English/Chinese live, `?` shows all keybindings.
@@ -164,9 +164,10 @@ Inventory is split into Hosts, Identities, Profiles, and Nodes so jump chains, t
 xops creds enroll-key --id id-deploy --user deploy --key-path ~/.ssh/id_ed25519
 xops hosts default-identity id-deploy
 
-# Create a reusable profile and add a node
+# Create a reusable profile, add a node, or attach profiles in bulk
 xops hosts profile add --id prod-bastion --jump bastion --privilege sudo --tag prod
 xops hosts add web-01 192.0.2.10 --profile prod-bastion --tag web
+xops hosts profile attach prod-bastion --tag prod --clear-identity --dry-run
 
 # Probe connectivity and check config/vault health
 xops hosts probe web-01 web-02

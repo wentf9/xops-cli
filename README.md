@@ -104,7 +104,7 @@ git clone https://github.com/wentf9/xops-cli.git && cd xops-cli && make build
 # 初始化并连接任意主机
 xops init && xops ssh user@host
 
-# 预览并导入现有 ~/.ssh/config（不改动原文件，支持 --follow-includes）
+# 预览并导入现有 ~/.ssh/config、CSV 或 XLSX（不改动原文件，支持 --follow-includes / --enroll-passwords）
 xops config import ~/.ssh/config --follow-includes --sync --plan
 xops config import ~/.ssh/config --follow-includes --sync
 
@@ -125,7 +125,7 @@ xops tui
 
 在一个终端界面中集中管理主机、查看监控与日志，无需远端 Agent：
 
-- **`1:主机`**：搜索过滤（`/`）、增改删节点、多选批量打标，按 `Enter` 直接进入交互式 SSH，退出后回到工作台。
+- **`1:主机`**：搜索过滤（`/`）、增改删节点（支持 `password` 掩码直录凭据库）、多选批量打标（`g`）与批量挂载模板（`P`），按 `Enter` 直接进入交互式 SSH，退出后回到工作台。
 - **`2:指标`**：实时展示远端 CPU、内存、磁盘、负载与 Top 进程（支持按 CPU / 内存 / PID 排序与暂停）。
 - **`3:日志`**：按 `l` 追踪远端日志文件，或按 `c` 选择远端 Docker 容器查看日志流，支持搜索过滤和高亮。
 - 常用键位：`Ctrl+U` 解锁离线凭据库，大写 `L` 实时切换中英文界面，`?` 查看完整快捷键。
@@ -164,9 +164,10 @@ xops sftp web-01
 xops creds enroll-key --id id-deploy --user deploy --key-path ~/.ssh/id_ed25519
 xops hosts default-identity id-deploy
 
-# 定义复用模板并添加节点
+# 定义复用模板、快捷添加节点或批量挂载模板
 xops hosts profile add --id prod-bastion --jump bastion --privilege sudo --tag prod
 xops hosts add web-01 192.0.2.10 --profile prod-bastion --tag web
+xops hosts profile attach prod-bastion --tag prod --clear-identity --dry-run
 
 # 并发探测连通性与运行只读健康检查
 xops hosts probe web-01 web-02

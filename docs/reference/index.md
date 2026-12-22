@@ -139,7 +139,7 @@ xops config init [--store auto|os_keychain|offline] [--unlock passphrase|key_fil
 xops hosts list|ls [--wide] [--kind nodes|hosts|identities|profiles|all] [--tag <tag>]
 xops hosts get|show [--kind node|host|identity|profile] <id|alias>
 xops hosts add [--id <id> | --name <id>] [--user <name>] [--auth-kind agent|password|private_key] [--key-path <p>...] [--cert-path <p>...]
-               [--password-ref <s/i>] [--passphrase-ref <s/i> --key-fingerprint <fp>] [--agent-spec <spec>]
+               [--password-ref <s/i> | --prompt-only | [--enroll] [--store <store>]] [--passphrase-ref <s/i> --key-fingerprint <fp>] [--agent-spec <spec>]
                [--profile <id>...] [--profiles <id,...>] [--identity <id>] [--tag <t>...] [--alias <a>...] [--desc <d>] [--verify] [--expected-revision <rev>]
                [<name>] [user@]host[:port]
 xops hosts resolve [ssh-flags] [--no-dns | --resolve-dns] <target>
@@ -151,8 +151,8 @@ xops hosts default-identity (<identity_id> | --clear) [--expected-revision <rev>
 # 正交资源组（支持单复数：node|nodes、host|hosts、identity|identities、profile|profiles；add 支持位置 [<id>] 或 --id；update 支持局部更新）
 xops hosts node list|ls [--wide] [--tag <tag>]
 xops hosts node get|show <id|alias>
-xops hosts node add|create [<id>] [--id <id>] (--host <h> | --address <host:port> [--user <u>] [--auth-kind <k>] ...) [--identity <i>] [--profile <id>...] [--profiles <id,...>] [--verify] ...
-xops hosts node update [<id|alias>] [--id <id>] [--new-id <id> | --sync-id] [--keep-alias] [--cascade-refs] [--host <h>] [--identity <i>] [--profile <id>...] [--profiles <id,...>] [--address <host:port> ...]
+xops hosts node add|create [<id>] [--id <id>] (--host <h> | --address <host:port> [--user <u>] [--auth-kind <k>] [--password-ref <s/i> | --prompt-only | [--enroll] [--store <store>]] ...) [--identity <i>] [--profile <id>...] [--profiles <id,...>] [--verify] ...
+xops hosts node update [<id|alias>] [--id <id>] [--new-id <id> | --sync-id] [--keep-alias] [--cascade-refs] [--host <h>] [--identity <i>] [--profile <id>...] [--profiles <id,...>] [--address <host:port> [--password-ref <s/i> | --prompt-only | [--enroll] [--store <store>]] ...]
                        [--alias <a>...] [--tag <t>] [--jump <hops>] [--proxy-command <cmd>]
                        [--dialect <d>] [--interpreter <i>] [--login <m>]
                        [--privilege none|sudo|su|doas|auto] [--privilege-non-interactive] [--privilege-prompt-pattern <regex>] [--priv-password-ref <s/i>] [--gc-old-secrets]
@@ -167,8 +167,8 @@ xops hosts host delete|rm [--expected-revision <rev>] <id|alias>
 
 xops hosts identity list|ls [--wide] [--tag <tag>]
 xops hosts identity get|show <id>
-xops hosts identity add|create [<id>] [--id <id>] --user <u> [--auth-kind agent|password|private_key] [--password-ref <s/i>] [auth-flags]   # --auth-kind 默认 agent
-xops hosts identity update [<id>] [--id <id>] [--user <u>] [--auth-kind agent|password|private_key] [--password-ref <s/i>] [auth-flags] [--sync-node-ids] [--gc-old-secrets]
+xops hosts identity add|create [<id>] [--id <id>] --user <u> [--auth-kind agent|password|private_key] [--password-ref <s/i> | --prompt-only | [--enroll] [--store <store>]] [auth-flags]   # --auth-kind 默认 agent
+xops hosts identity update [<id>] [--id <id>] [--user <u>] [--auth-kind agent|password|private_key] [--password-ref <s/i> | --prompt-only | [--enroll] [--store <store>]] [auth-flags] [--sync-node-ids] [--gc-old-secrets]
 xops hosts identity delete|rm [--delete-unused-secrets] [--require-unreferenced] [--expected-revision <rev>] <id>
 
 xops hosts profile list|ls [--wide] [--tag <tag>]
@@ -182,6 +182,8 @@ xops hosts profile update [<id>] [--id <id>] [--identity <id>] [--jump <hops>] [
                           [--privilege none|sudo|su|doas|auto] [--privilege-non-interactive] [--privilege-prompt-pattern <regex>] [--priv-password-ref <s/i>]
                           [--tag <t>...] [--desc <d>] [--gc-old-secrets] [--expected-revision <rev>]
 xops hosts profile delete|rm [--delete-unused-secrets] [--require-unreferenced] [--expected-revision <rev>] <id>
+xops hosts profile attach <id> (--tag <t,...> | --nodes <n,...>) [--clear-identity] [--dry-run] [--expected-revision <rev>]
+xops hosts profile detach <id> (--tag <t,...> | --nodes <n,...>) [--dry-run] [--expected-revision <rev>]
 
 xops creds status|init|unlock|lock [--store <store>]
   # 首次建库请用 'xops init'；creds init 用于额外自定义离线库；CLI passphrase 下 unlock/lock 联动同 UID 本地解锁代理（run/va.sock）
@@ -190,7 +192,7 @@ xops creds refs <store>/<item>
 xops creds delete|rm <store>/<item>
 xops creds gc <store>/<item> [...]
 xops creds enroll-key --id <id> --user <u> --key-path <path> [--store <store>] [--cert-path <p>] [--fingerprint <fp>] [--replace]
-xops creds enroll-password --id <id> --user <u> [--store <store> | --ref <store>/<item>] [--replace] [--desc <d>] [--tag <tags>]
+xops creds enroll-password (--id <id> | --node <id|alias>) [--user <u>] [--store <store> | --ref <store>/<item>] [--replace] [--desc <d>] [--tag <tags>] [--expected-revision <rev>]
 xops creds enroll-totp (<identity> | --id <id> | --identity-id <id>) [--store <store> | --ref <store>/<item>] [--issuer <s>] [--account <s>] [--algorithm SHA1|SHA256|SHA512] [--digits N] [--period N] [--replace] [--expected-revision <rev>] [--gc-old-secrets]
 xops creds enroll-challenge (<identity> | --id <id> | --identity-id <id>) --rule-kind secret_ref|command|login_password|totp --pattern <regex> [--instruction-pattern <regex>] [--name <n>] [--secret-ref <s/i>] [--command <path>] [--arg <a>...] [--timeout <dur>] [--replace] [--expected-revision <rev>] [--gc-old-secrets]
   # --rule-kind secret_ref 时 --name 与 --secret-ref 必填
@@ -206,8 +208,11 @@ xops creds prune [--store <store>] [--dry-run]
 
 xops config init [--store auto|os_keychain|offline] [--unlock passphrase|key_file] [--key-file <path>] [--force] [--json]
 xops config formats [--json]   # 离线执行，无需已有 config.yaml
-xops config schema [--format csv|openssh] [--json]   # 离线执行，无需已有 config.yaml
-xops config import [<file>] [--format openssh|csv] [--file <path> | --stdin] [--follow-includes] [--sync] [--prune] [--sync-source <key>] [--plan] [--dry-run] [--expected-revision <rev>] [--source-name <name>] [--symlink-policy <policy>]
+xops config schema [--format csv|xlsx|openssh] [--json]   # 离线执行，无需已有 config.yaml
+xops config import [<file>] [--format openssh|csv|xlsx] [--file <path> | --stdin] [--sheet <name|index>]
+                   [--profile <id,...>] [--identity <id>] [--auth-kind agent|password_prompt|private_key] [--default-user <u>]
+                   [--ignore-unknown-columns] [--column-map <src=dst>] [--enroll-passwords [--store <store>]]
+                   [--follow-includes] [--sync] [--prune] [--sync-source <key>] [--plan] [--dry-run] [--expected-revision <rev>] [--source-name <name>] [--symlink-policy <policy>]
 ```
 
 ### `playbook`、`doctor`、`audit`、`mcp`、`tui`

@@ -160,26 +160,26 @@ xops init --store offline --key-file ~/.xops/vault.key --json
   - **`[2] key_file`**: Generates a 32-byte owner-only (`0600` on Unix / current-user ACL on Windows) key file (default `~/.xops/vault.key`) for headless servers, cron jobs, and unattended MCP. **Risk**: the plaintext key stays on local disk, so protection relies on OS account isolation and full-disk encryption; compromising the local user account or leaking the key file exposes vault ciphertexts.
 - **Safe re-initialization (`--force`)**: When `config.yaml` already exists, `--force` recreates `config.yaml` only and **never deletes or overwrites an existing `vault.meta.json`**. To switch between `passphrase` and `key_file` without re-entering secrets, run `xops creds rewrap`.
 
-### Import Existing `~/.ssh/config` or CSV
+### Import Existing `~/.ssh/config`, CSV, or XLSX
 
 `xops config import` parses local files offline without making remote connections, and supports `--plan` to preview changes and warnings before writing:
 
 ```bash
-# List available import formats (built-in: openssh, csv)
+# List available import formats (built-in: openssh, csv, xlsx)
 xops config formats
 
 # Preview and sync ~/.ssh/config (format auto-detected; --plan makes no disk writes)
 xops config import ~/.ssh/config --follow-includes --sync --plan
 xops config import ~/.ssh/config --follow-includes --sync
 
-# Import from CSV (format auto-detected; rejects plaintext password/passphrase/secret columns)
+# Import from CSV / XLSX (plaintext password columns rejected by default; local CLI accepts --enroll-passwords)
 xops config import ./hosts.csv --plan
-xops config import ./hosts.csv
+xops config import ./hosts.xlsx --enroll-passwords --store offline --plan
 ```
 
 ### Add Hosts Manually
 
-You can also create a default identity and add hosts directly with `hosts add`:
+You can also create a default identity and add hosts directly with `hosts add` (on an interactive TTY, `--auth-kind password` enrolls straight into the vault; use `xops hosts profile attach` to bind profiles in bulk):
 
 ```bash
 xops hosts identity add --id id-deploy --user deploy --auth-kind private_key --key-path ~/.ssh/id_ed25519

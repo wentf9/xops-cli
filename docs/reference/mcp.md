@@ -68,8 +68,8 @@ XOps MCP 运行时优先协商协议版本 **`2025-11-25`**，同时兼容 **`20
 - **节点过滤（`action: "list_nodes"`）**：可选 `tag`（精确匹配有效标签）、`query`（对 `id`/`aliases`/`host`/`endpoint`/`description` 大小写不敏感子串过滤）、`include_resolved`（默认 `false`；设为 `true` 时附加只读 `endpoint` 与 `user`，不暴露任何凭据或引用）。
 - **目标解析（`action: "resolve"`）**：在 `node_id`/`origin_kind`/`plan_digest`/`hop_count`/`endpoints`/`trace` 基础上，附加末跳只读摘要 `user`、`auth_kind`、`execution` 与 `privilege`（不暴露凭据，且不触发外发 DNS 探测）。
 - **只读健康诊断（`action: "doctor"`）**：仅接受 `check_vault_secrets` 与 `check_private_keys`。MCP 沙箱下 `check_private_keys: true` 会发出 `key_signer_unavailable` 警告但不会使 `healthy` 变 `false`；仅在显式传 `check_vault_secrets: true` 且凭据库锁定时输出 `vault_locked` 跳过警告。
-- **沙箱内联导入与同步**：`format`（`openssh` \| `csv`）、`source_name`、`content`（内联文本，不读本地文件）、`bundle`、`sync_mode`（`add_only` 默认 \| `upsert`，`upsert` 必填 `sync_source`）、`sync_source`、`merge_policy`（`preserve_manual` \| `sync_native_metadata`）、`dry_run`。
-- **MCP 限制**：手工 CRUD 中 `sync_source` 只读（更新时自动保留）；禁止 `file_path`、`follow_includes`、`sync_mode=prune` 及修改/删除被 `adhoc_rules` 引用的 Profile。
+- **沙箱内联导入与同步**：`format`（`openssh` \| `csv`；`list_import_formats` 亦返回已注册的 `xlsx`，而内联文本 `content` 面向 `openssh`/`csv`）、`source_name`、`content`（内联文本，不读本地文件）、`bundle`、`sync_mode`（`add_only` 默认 \| `upsert`，`upsert` 必填 `sync_source`）、`sync_source`、`merge_policy`（`preserve_manual` \| `sync_native_metadata`）、`dry_run`。
+- **MCP 限制**：手工 CRUD 中 `sync_source` 只读（更新时自动保留）；禁止 `file_path`、`follow_includes`、`sync_mode=prune`、修改/删除被 `adhoc_rules` 引用的 Profile，以及 `--enroll-passwords` / 明文密码列批量录入。
 
 ### `terminal_exec`
 

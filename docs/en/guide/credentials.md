@@ -116,9 +116,11 @@ These behaviors apply to CLI `offline_aead` stores with `unlock: passphrase` and
 XOps never accepts plaintext secrets in CLI flags. Enrollment and rotation capture secrets interactively and verify writes atomically:
 
 ```bash
-# Enroll a login password and create or replace an identity (uses default_store by default; --replace records old ref)
+# Enroll a login password to create, upgrade in place, or replace an identity (uses default_store by default)
 xops creds enroll-password --id id-app --user app --desc "App login" --tag prod
-xops creds enroll-password --id id-app --user app --ref os_keychain/app-login --replace
+xops creds enroll-password --id existing-agent-id                       # secretless identity upgrades in place without --replace, preserving metadata
+xops creds enroll-password --id id-app --ref os_keychain/app-login --replace  # secret-bearing identity still requires --replace to recycle old refs
+xops creds enroll-password --node web-01 --store offline               # node shortcut (in-place if exclusive; forks id-<node> & rebinds if shared/inherited)
 
 # Enroll an encrypted private key passphrase (verifies decryption locally and binds key_fingerprint)
 xops creds enroll-key --id id-deploy --user deploy --key-path ~/.ssh/id_ed25519
@@ -142,6 +144,12 @@ xops creds rotate offline/old-pass --new-ref os_keychain/new-pass --expected-rev
 ```
 
 `rotate` updates all 6 inventory reference locations (login password, key passphrase, node privilege, profile privilege, TOTP, and challenge rules).
+
+- **`enroll-password` in-place upgrade, metadata preservation, and `--node` shortcut**:
+  - **Secretless upgrade without `--replace`**: if `--id` already exists without any Vault secret reference (e.g., `agent` or `password_prompt`), it upgrades in place without `--replace`; identities already holding Vault secrets still require `--replace` to recycle old refs.
+  - **Metadata preservation**: on upgrade or `--replace`, omitted `--user`, `--desc`, `--tag`, and `sync_source` are preserved (`--user` remains required for brand-new identities).
+  - **`--node <id|alias>` (exclusive with `--id`)**: upgrades an exclusive identity in place, or forks a dedicated `id-<node>` identity and atomically rebinds the node when its current identity is shared or inherited from a profile/`default_identity`.
+  - **Other enrollment paths**: on an interactive TTY you can also run `xops hosts identity add --auth-kind password` or `xops hosts add --auth-kind password` (see [Hosts, Profiles, and Offline Sync](./hosts)), choose `password` inside the [TUI Workbench](./tui) node form, or batch-enroll CSV/XLSX password columns via CLI `xops config import --enroll-passwords`.
 
 - **Auto-remember (`vault.remember_prompted`)**: After successful interactive authentication or privilege escalation in `ssh`, `exec`, `scp`, `sftp`, or `tunnel`, XOps saves unsaved targets and verified credentials according to `vault.remember_prompted` (`always | ask | never`). Interactive CLI defaults to `ask`; MCP, `strict_agent`, and `BatchMode` force `never`. Failed credentials and OTP/TOTP codes are never saved. Override per call with `--remember [--alias]` or `--no-remember`; declining or hitting a vault write error never interrupts a live session.
 - **Offline vault maintenance and `pass`**: For `offline_aead`, maintenance commands (`inspect`, `rewrap`, `reencrypt`, `clone`, `restore`, `prune`) are covered in [Offline Encrypted Vault](./offline-store). XOps does not include a built-in `pass` backend; integrate `pass` through `external_helper` below.
