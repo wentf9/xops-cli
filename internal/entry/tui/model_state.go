@@ -129,9 +129,10 @@ type telemetryState struct {
 
 // modalState holds all active/inactive workbench modal sub-models by value.
 type modalState struct {
-	vault     tuiform.MaskedInputModal
-	nodeForm  tuiform.NodeForm
-	confirm   tuiform.ConfirmModal
-	batchTag  tuiform.BatchTagModal
-	logSource tuiform.LogSourceModal
+	vault        tuiform.MaskedInputModal
+	nodeForm     tuiform.NodeForm
+	confirm      tuiform.ConfirmModal
+	batchTag     tuiform.BatchTagModal
+	profileBatch tuiform.ProfileBatchModal
+	logSource    tuiform.LogSourceModal
 }

@@ -101,6 +101,8 @@ type (
 	HostMutationRequest              = ucinv.HostMutationRequest
 	IdentityMutationRequest          = ucinv.IdentityMutationRequest
 	ProfileMutationRequest           = ucinv.ProfileMutationRequest
+	BatchProfileRequest              = ucinv.BatchProfileRequest
+	BatchProfileResult               = ucinv.BatchProfileResult
 	SetDefaultIdentityRequest        = ucinv.SetDefaultIdentityRequest
 	NodeMutationRequest              = ucinv.NodeMutationRequest
 	RenameNodeRequest                = ucinv.RenameNodeRequest

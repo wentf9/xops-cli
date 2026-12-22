@@ -631,7 +631,7 @@ cli.help.hosts: |
     node    <list|get|add|update|rename|delete>  管理节点（update 支持局部修改）
     host    <list|get|add|update|delete>         管理底层主机地址端点
     identity <list|get|add|update|delete>        管理登录身份与认证方式
-    profile <list|get|add|update|delete>         管理可复用连接与提权模板
+    profile <list|get|add|update|delete|attach|detach>   管理可复用连接与提权模板
 
   诊断与默认设置：
     validate-dag          校验跳板机拓扑无环与引用完整性
@@ -1138,6 +1138,8 @@ cli.help.hosts.identity: |
 
 cli.help.hosts.profile: |
   管理可复用的连接、执行与提权模板（别名：profiles；update 支持局部修改）。
+  说明：add/update 的 --tag 是附加给挂载节点的继承标签，不会按标签自动匹配已有节点；
+  如需批量绑定或解绑已有节点，请使用 attach / detach 子命令。
 
   用法：
     xops hosts profile list   [--wide] [--tag <标签>]
@@ -1145,8 +1147,10 @@ cli.help.hosts.profile: |
     xops hosts profile add    [<id>] [选项]
     xops hosts profile update [<id>] [选项]
     xops hosts profile delete [--delete-unused-secrets] [--require-unreferenced] <id>
+    xops hosts profile attach <id> (--tag <标签,...> | --nodes <节点,...>) [选项]
+    xops hosts profile detach <id> (--tag <标签,...> | --nodes <节点,...>) [选项]
 
-  常用选项：
+  常用选项（add/update）：
     --id <id>                 模板 ID（也可作为位置参数传入）
     --identity <id>           默认登录身份 ID
     --jump <跳板链>           ProxyJump 跳板链路（与 --proxy-command 互斥）
@@ -1155,12 +1159,21 @@ cli.help.hosts.profile: |
     --login <模式>            登录模式：disabled | login | inherit
     --privilege <方式>        提权策略：none | sudo | su | doas | auto
     --priv-password-ref <s/i> 提权密码凭据引用
-    --tag <t,...>             标签列表（update 传空字符串清空）
+    --tag <t,...>             附加给挂载节点的继承标签（update 传空字符串清空）
     --desc <描述>             备注说明
+
+  批量选项（attach/detach）：
+    --tag <标签,...>          按生效标签匹配受管节点（任一命中）
+    --nodes <节点,...>        按节点 ID 或别名选择受管节点
+    --clear-identity          （仅 attach）清除直接身份以继承模板身份
+    --dry-run                 只读预览变更与遮蔽告警，不写入配置
+    --expected-revision <rev> 预期配置版本（并发冲突检测）
 
   示例：
     xops hosts profile add prod --identity ops --privilege sudo --tag prod
     xops hosts profile update prod --jump bastion
+    xops hosts profile attach prod --tag prod --clear-identity --dry-run
+    xops hosts profile detach prod --nodes web-1,web-2
 
 cli.help.config.import: |
   将 OpenSSH 配置文件、CSV 或 XLSX 主机清单导入或声明式同步到资产目录。

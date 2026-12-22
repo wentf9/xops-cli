@@ -185,6 +185,14 @@ func (f *InventoryFacade) DeleteProfile(ctx context.Context, req DeleteAssetRequ
 	})
 }
 
+func (f *InventoryFacade) BatchAttachProfile(ctx context.Context, req BatchProfileRequest) (BatchProfileResult, error) {
+	return callInv(f.engine(), ctx, req.OperationStream, (*ucinv.Service).BatchAttachProfile, req)
+}
+
+func (f *InventoryFacade) BatchDetachProfile(ctx context.Context, req BatchProfileRequest) (BatchProfileResult, error) {
+	return callInv(f.engine(), ctx, req.OperationStream, (*ucinv.Service).BatchDetachProfile, req)
+}
+
 func (f *InventoryFacade) SetDefaultIdentity(ctx context.Context, req SetDefaultIdentityRequest) (MutationResult, error) {
 	return callInv(f.engine(), ctx, req.OperationStream, (*ucinv.Service).SetDefaultIdentity, req)
 }

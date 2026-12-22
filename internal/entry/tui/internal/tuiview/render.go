@@ -91,6 +91,7 @@ type Snapshot struct {
 	NodeForm           *tuiform.NodeForm
 	ConfirmModal       *tuiform.ConfirmModal
 	BatchTagModal      *tuiform.BatchTagModal
+	ProfileBatchModal  *tuiform.ProfileBatchModal
 	LogSourceModal     *tuiform.LogSourceModal
 }
 

@@ -54,6 +54,8 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.applyProbeResult(v)
 	case BatchTagResultMsg:
 		m.applyBatchTagResult(v)
+	case ProfileBatchResultMsg:
+		m.applyProfileBatchResult(v)
 	case DockerContainersMsg:
 		m.applyDockerContainers(v)
 	}

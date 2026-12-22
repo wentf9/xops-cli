@@ -49,6 +49,10 @@ func RunHostsProfiles(ctx context.Context, rt *clikit.Runtime, args []string, he
 		return runProfileUpsert(ctx, rt, true, rest, helpText)
 	case "delete", "rm":
 		return runProfileDelete(ctx, rt, rest, helpText)
+	case "attach":
+		return runProfileBatch(ctx, rt, false, rest, helpText)
+	case "detach":
+		return runProfileBatch(ctx, rt, true, rest, helpText)
 	default:
 		return rt.Fail(
 			clikit.ExitUsage,

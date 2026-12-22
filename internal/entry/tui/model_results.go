@@ -78,17 +78,35 @@ func (m *Model) invertVisibleNodeSelection() {
 }
 
 func (m *Model) openBatchTagModal() {
-	ids := m.SelectedNodeIDs()
-	if len(ids) == 0 {
-		item, ok := m.selectedHostItem()
-		if !ok || !item.CanMutate() {
-			m.chrome.lastErr = i18n.E(i18n.KeyTUIErrNoManagedNodeSelected)
-			return
-		}
-		ids = []string{item.NodeID}
+	ids, err := m.resolveBatchTargetNodeIDs()
+	if err != nil {
+		m.chrome.lastErr = err
+		return
 	}
 	m.chrome.lastErr = nil
 	m.modals.batchTag.Open(ids)
+}
+
+func (m *Model) openProfileBatchModal() {
+	ids, err := m.resolveBatchTargetNodeIDs()
+	if err != nil {
+		m.chrome.lastErr = err
+		return
+	}
+	m.chrome.lastErr = nil
+	m.modals.profileBatch.Open(ids)
+}
+
+func (m *Model) resolveBatchTargetNodeIDs() ([]string, error) {
+	ids := m.SelectedNodeIDs()
+	if len(ids) > 0 {
+		return ids, nil
+	}
+	item, ok := m.selectedHostItem()
+	if !ok || !item.CanMutate() {
+		return nil, i18n.E(i18n.KeyTUIErrNoManagedNodeSelected)
+	}
+	return []string{item.NodeID}, nil
 }
 
 func (m *Model) triggerVaultLock() {
@@ -234,6 +252,33 @@ func (m *Model) applyBatchTagResult(msg BatchTagResultMsg) {
 		clear(m.hosts.selectedNodes)
 	}
 	m.chrome.statusMsg = i18n.NewMessage(i18n.KeyTUIStatusBatchTagDone, i18n.Int("ok", msg.Succeeded), i18n.Int("failed", msg.Failed))
+}
+
+func (m *Model) applyProfileBatchResult(msg ProfileBatchResultMsg) {
+	if msg.Refreshed != nil && msg.Refreshed.Err == nil {
+		m.applyInventoryLoaded(*msg.Refreshed)
+	}
+	m.modals.profileBatch.SetResult(msg.Err)
+	if msg.Err != nil {
+		m.chrome.lastErr = i18n.Wrap(msg.Err, i18n.KeyTUIErrProfileBatch)
+		return
+	}
+	m.chrome.lastErr = nil
+	clear(m.hosts.selectedNodes)
+	if len(msg.Shadowed) > 0 {
+		m.chrome.statusMsg = i18n.NewMessage(
+			i18n.KeyTUIStatusProfileBatchShadowed,
+			i18n.Int("updated", msg.Updated),
+			i18n.Int("unchanged", msg.Unchanged),
+			i18n.Int("shadowed", len(msg.Shadowed)),
+		)
+		return
+	}
+	m.chrome.statusMsg = i18n.NewMessage(
+		i18n.KeyTUIStatusProfileBatchDone,
+		i18n.Int("updated", msg.Updated),
+		i18n.Int("unchanged", msg.Unchanged),
+	)
 }
 
 func (m *Model) applyDockerContainers(msg DockerContainersMsg) {

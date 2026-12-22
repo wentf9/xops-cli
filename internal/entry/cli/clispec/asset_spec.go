@@ -82,6 +82,19 @@ func HostsProfile() cliflag.CommandSpec {
 		leafCmd("add", []string{"create"}, profUpsert...),
 		leafCmd("update", nil, profUpsert...),
 		leafCmd("delete", []string{"rm"}, assetDel...),
+		leafCmd("attach", nil,
+			valFlag("tag", "tags"),
+			valFlag("nodes"),
+			boolFlag("clear-identity"),
+			boolFlag("dry-run"),
+			valFlag("expected-revision"),
+		),
+		leafCmd("detach", nil,
+			valFlag("tag", "tags"),
+			valFlag("nodes"),
+			boolFlag("dry-run"),
+			valFlag("expected-revision"),
+		),
 	)
 }
 

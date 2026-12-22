@@ -114,6 +114,17 @@ type (
 		Err       error
 	}
 
+	ProfileBatchResultMsg struct {
+		Profiles  []string
+		Updated   int
+		Unchanged int
+		Shadowed  []string
+		Pruned    []string
+		Retained  []string
+		Refreshed *InventoryLoadedMsg
+		Err       error
+	}
+
 	DockerContainersMsg struct {
 		Target     string
 		Containers []engine.DockerContainerSummary
@@ -145,6 +156,7 @@ const (
 	actionDeleteHost
 	actionProbeShell
 	actionBatchTag
+	actionBatchAttachProfile
 	actionListDockerContainers
 )
 
@@ -163,4 +175,6 @@ type actionRequest struct {
 	nodeIDs        []string
 	addTags        []inventory.Tag
 	removeTags     []inventory.Tag
+	profileIDs     []inventory.ProfileID
+	clearIdentity  bool
 }

@@ -40,6 +40,8 @@ tui.err.node_delete: "删除节点（{target}）"
 tui.err.probe: "探测（{target}）"
 tui.err.batch_tag_empty: "请至少填写一个待新增或待移除的标签"
 tui.err.batch_tag: "批量标签更新"
+tui.err.profile_batch_empty: "请至少填写一个复用模板 ID"
+tui.err.profile_batch: "批量挂载模板"
 tui.err.log_source_invalid: "日志源配置无效"
 tui.err.docker_list: "列举 Docker 容器（{target}）"
 tui.stream_kind.metrics: "指标"
@@ -143,6 +145,9 @@ tui.status.probing: "正在探测 {target} 的 Shell 环境..."
 tui.status.probe_ok: "探测成功（{target}）：方言={dialect} 解释器={interp} 系统={os}"
 tui.status.batch_tagging: "正在批量更新 {count} 个节点的标签..."
 tui.status.batch_tag_done: "批量标签更新完成：成功 {ok}，失败 {failed}"
+tui.status.profile_batch_applying: "正在为 {count} 个节点挂载复用模板..."
+tui.status.profile_batch_done: "模板挂载完成：更新 {updated}，未变 {unchanged}"
+tui.status.profile_batch_shadowed: "模板已挂载（更新 {updated}，未变 {unchanged}）；警告：{shadowed} 个节点仍保留直接身份遮蔽模板身份"
 tui.status.vault_locking: "正在锁定凭据库..."
 tui.status.vault_locked: "凭据库已锁定"
 tui.status.vault_unlocking: "正在解锁凭据库..."
@@ -192,6 +197,10 @@ tui.modal.batch_tag.title: "批量更新标签（{count} 个节点）"
 tui.modal.batch_tag.add: "新增标签（逗号分隔）"
 tui.modal.batch_tag.remove: "移除标签（逗号分隔）"
 tui.modal.batch_tag.hint: "Tab 切换字段 | Enter 应用 | Esc 取消"
+tui.modal.profile_batch.title: "批量挂载复用模板（{count} 个节点）"
+tui.modal.profile_batch.profiles: "复用模板（逗号分隔）"
+tui.modal.profile_batch.clear_identity: "清除节点独立身份以继承模板身份"
+tui.modal.profile_batch.hint: "Tab 切换字段 | Space 切换勾选 | Enter 应用 | Esc 取消"
 tui.modal.logs.title: "选择日志源 — {target}"
 tui.modal.logs.tab_file: "[远端文件路径]"
 tui.modal.logs.tab_docker: "[Docker 容器]"
@@ -202,7 +211,7 @@ tui.modal.logs.hint: "Tab 切换来源 | j/k 选择 | Enter 启动 | Esc 取消"
 tui.help.extended: |-
     n / e / d（主机视图）      : 新建 / 编辑 / 删除托管节点（并发冲突保护）
     Ctrl+T（主机 / 表单）      : 探测目标 SSH 连通性与 Shell 方言
-    Space / a / v / g（主机）  : 勾选 / 全选 / 反选 / 批量更新标签
+    Space / a / v / g / P（主机） : 勾选 / 全选 / 反选 / 批量打标 / 批量挂载模板
     Ctrl+U / Ctrl+L           : 解锁凭据库（安全掩码输入或密钥文件）/ 锁定凭据库
     p / Space / o（指标视图）  : 暂停或恢复刷新 / 切换升降序（s 轮换 CPU/内存/PID）
     l / c（日志视图）          : 打开日志源选择器（远端文件路径或 Docker 容器）

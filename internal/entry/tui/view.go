@@ -78,6 +78,7 @@ func (m Model) viewSnapshot() tuiview.Snapshot {
 		NodeForm:           &m.modals.nodeForm,
 		ConfirmModal:       &m.modals.confirm,
 		BatchTagModal:      &m.modals.batchTag,
+		ProfileBatchModal:  &m.modals.profileBatch,
 		LogSourceModal:     &m.modals.logSource,
 	}
 }

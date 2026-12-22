@@ -75,6 +75,10 @@ type HostDeleterClient interface {
 	DeleteHost(ctx context.Context, req engine.DeleteAssetRequest) (engine.MutationResult, error)
 }
 
+type ProfileBatchClient interface {
+	BatchAttachProfile(ctx context.Context, req engine.BatchProfileRequest) (engine.BatchProfileResult, error)
+}
+
 type ShellProbeClient interface {
 	ProbeShell(ctx context.Context, req engine.ProbeShellRequest) (engine.ShellProbeResult, error)
 }
@@ -105,6 +109,7 @@ var (
 	_ InventorySnapshotClient = (*engine.InventoryFacade)(nil)
 	_ InventoryMutatorClient  = (*engine.InventoryFacade)(nil)
 	_ HostDeleterClient       = (*engine.InventoryFacade)(nil)
+	_ ProfileBatchClient      = (*engine.InventoryFacade)(nil)
 	_ ShellProbeClient        = (*engine.SessionFacade)(nil)
 	_ VaultControlClient      = (*engine.VaultFacade)(nil)
 	_ VaultSagaClient         = (*engine.VaultFacade)(nil)
@@ -128,6 +133,7 @@ type Config struct {
 	InventorySnap    InventorySnapshotClient
 	InventoryMutator InventoryMutatorClient
 	HostDeleter      HostDeleterClient
+	ProfileBatch     ProfileBatchClient
 	Vault            VaultControlClient
 	VaultSaga        VaultSagaClient
 	Probe            ShellProbeClient
@@ -194,6 +200,9 @@ func BindEngine(cfg *Config, eng *engine.Engine) {
 	if cfg.HostDeleter == nil {
 		cfg.HostDeleter = eng.Inventory()
 	}
+	if cfg.ProfileBatch == nil {
+		cfg.ProfileBatch = eng.Inventory()
+	}
 	if cfg.Vault == nil {
 		cfg.Vault = eng.Vault()
 	}
@@ -219,8 +228,8 @@ func (c *Config) bindConcreteEngine() {
 
 func (c Config) hasAnyBackend() bool {
 	return c.Engine != nil || c.Inventory != nil || c.InventorySnap != nil ||
-		c.InventoryMutator != nil || c.HostDeleter != nil || c.Vault != nil ||
-		c.VaultSaga != nil || c.Probe != nil || c.Observability != nil || c.Docker != nil
+		c.InventoryMutator != nil || c.HostDeleter != nil || c.ProfileBatch != nil ||
+		c.Vault != nil || c.VaultSaga != nil || c.Probe != nil || c.Observability != nil || c.Docker != nil
 }
 
 func validateConfig(cfg Config) error {

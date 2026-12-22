@@ -145,6 +145,7 @@ func (m Model) VaultModalByteLen() int                 { return m.modals.vault.B
 func (m Model) NodeFormActive() bool                   { return m.modals.nodeForm.Active() }
 func (m Model) ConfirmModalActive() bool               { return m.modals.confirm.Active() }
 func (m Model) BatchTagModalActive() bool              { return m.modals.batchTag.Active() }
+func (m Model) ProfileBatchModalActive() bool          { return m.modals.profileBatch.Active() }
 func (m Model) LogSourceModalActive() bool             { return m.modals.logSource.Active() }
 
 func (m Model) SelectedNodeIDs() []string {

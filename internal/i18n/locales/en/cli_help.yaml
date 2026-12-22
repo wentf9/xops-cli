@@ -631,7 +631,7 @@ cli.help.hosts: |
     node     <list|get|add|update|rename|delete>  Manage nodes (partial update)
     host     <list|get|add|update|delete>         Manage host endpoints
     identity <list|get|add|update|delete>         Manage login identities & auth
-    profile  <list|get|add|update|delete>         Manage reusable profiles
+    profile  <list|get|add|update|delete|attach|detach>  Manage reusable profiles
 
   Diagnostics & Defaults:
     validate-dag          Verify jump-host DAG is acyclic and references are valid
@@ -1141,6 +1141,8 @@ cli.help.hosts.identity: |
 
 cli.help.hosts.profile: |
   Manage reusable connection & privilege profiles (alias: profiles; partial update).
+  Note: --tag on add/update sets inherited tags for attached nodes; it does NOT
+  auto-match existing nodes. Use attach/detach to bind profiles to nodes in bulk.
 
   Usage:
     xops hosts profile list   [--wide] [--tag <tag>]
@@ -1148,8 +1150,10 @@ cli.help.hosts.profile: |
     xops hosts profile add    [<id>] [flags]
     xops hosts profile update [<id>] [flags]
     xops hosts profile delete [--delete-unused-secrets] [--require-unreferenced] <id>
+    xops hosts profile attach <id> (--tag <t,...> | --nodes <n,...>) [flags]
+    xops hosts profile detach <id> (--tag <t,...> | --nodes <n,...>) [flags]
 
-  Key Flags:
+  Key Flags (add/update):
     --id <id>                 Profile ID (or pass positionally)
     --identity <id>           Default login identity ID
     --jump <hops>             ProxyJump chain (mutually exclusive with --proxy-command)
@@ -1158,12 +1162,21 @@ cli.help.hosts.profile: |
     --login <mode>            Login mode: disabled | login | inherit
     --privilege <method>      Privilege policy: none | sudo | su | doas | auto
     --priv-password-ref <s/i> Privilege password vault reference
-    --tag <t,...>             Tags (pass "" on update to clear)
+    --tag <t,...>             Inherited tags added to attached nodes ("" clears on update)
     --desc <text>             Description
+
+  Batch Flags (attach/detach):
+    --tag <t,...>             Select managed nodes by effective tag (OR match)
+    --nodes <n,...>           Select managed nodes by ID or alias
+    --clear-identity          (attach only) Clear direct identity so nodes inherit profile
+    --dry-run                 Preview changes and shadowed nodes without writing config
+    --expected-revision <rev> Conflict-safe expected inventory revision
 
   Examples:
     xops hosts profile add prod --identity ops --privilege sudo --tag prod
     xops hosts profile update prod --jump bastion
+    xops hosts profile attach prod --tag prod --clear-identity --dry-run
+    xops hosts profile detach prod --nodes web-1,web-2
 
 cli.help.config.import: |
   Import or declaratively sync hosts from an OpenSSH config, CSV, or XLSX inventory.

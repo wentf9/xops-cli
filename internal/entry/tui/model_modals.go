@@ -12,7 +12,7 @@ import (
 
 func (m Model) hasActiveModal() bool {
 	return m.modals.vault.Active() || m.modals.nodeForm.Active() || m.modals.confirm.Active() ||
-		m.modals.batchTag.Active() || m.modals.logSource.Active()
+		m.modals.batchTag.Active() || m.modals.profileBatch.Active() || m.modals.logSource.Active()
 }
 
 func (m Model) handleModalKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
@@ -25,6 +25,8 @@ func (m Model) handleModalKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		m.stepConfirmModal(msg)
 	case m.modals.batchTag.Active():
 		m.stepBatchTagModal(msg)
+	case m.modals.profileBatch.Active():
+		m.stepProfileBatchModal(msg)
 	case m.modals.logSource.Active():
 		m.stepLogSourceModal(msg)
 	}
@@ -41,6 +43,8 @@ func (m *Model) handleModalPaste(content string) {
 		return
 	case m.modals.batchTag.Active():
 		m.modals.batchTag.HandlePaste(content)
+	case m.modals.profileBatch.Active():
+		m.modals.profileBatch.HandlePaste(content)
 	case m.modals.logSource.Active():
 		m.modals.logSource.HandlePaste(content)
 	}
@@ -140,6 +144,27 @@ func (m *Model) stepBatchTagModal(msg tea.KeyPressMsg) {
 	}
 }
 
+func (m *Model) stepProfileBatchModal(msg tea.KeyPressMsg) {
+	if m.modals.profileBatch.HandleKey(msg) != tuiform.ModalSubmitted {
+		return
+	}
+	profiles, err := m.modals.profileBatch.ParseProfiles()
+	if err != nil {
+		m.chrome.lastErr = err
+		return
+	}
+	ids := m.modals.profileBatch.NodeIDs()
+	clearIdent := m.modals.profileBatch.ClearIdentity()
+	m.chrome.statusMsg = i18n.NewMessage(i18n.KeyTUIStatusProfileBatchApplying, i18n.Int("count", len(ids)))
+	req := actionRequest{
+		kind: actionBatchAttachProfile, nodeIDs: ids, profileIDs: profiles,
+		clearIdentity: clearIdent, expectedRev: m.hosts.rev,
+	}
+	if err := m.dispatchActionChecked(req); err != nil {
+		m.modals.profileBatch.SetResult(err)
+	}
+}
+
 func (m *Model) stepLogSourceModal(msg tea.KeyPressMsg) {
 	switch m.modals.logSource.HandleKey(msg) {
 	case tuiform.ModalReloadDocker:
@@ -230,6 +255,8 @@ func (m *Model) handleHostsKey(key string) {
 		m.invertVisibleNodeSelection()
 	case "g":
 		m.openBatchTagModal()
+	case "P":
+		m.openProfileBatchModal()
 	case "esc":
 		if len(m.hosts.selectedNodes) > 0 {
 			clear(m.hosts.selectedNodes)

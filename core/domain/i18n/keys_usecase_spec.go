@@ -171,6 +171,12 @@ const (
 	KeyUCInvRememberAuthForbidden     MessageID = "uc.inventory.remember_auth_forbidden"
 	KeyUCInvChallengeRuleExists       MessageID = "uc.inventory.challenge_rule_exists"
 	KeyUCInvChallengeRuleInvalid      MessageID = "uc.inventory.challenge_rule_invalid"
+	KeyUCInvProfileLimitExceeded      MessageID = "uc.inventory.profile_limit_exceeded"
+	KeyUCInvClearIdentityNoFallback   MessageID = "uc.inventory.clear_identity_no_fallback"
+	KeyUCInvDetachLosesIdentity       MessageID = "uc.inventory.detach_loses_identity"
+	KeyUCInvBatchProfileNodeReadOnly  MessageID = "uc.inventory.batch_profile_node_readonly"
+	KeyUCInvBatchProfileUnknownNode   MessageID = "uc.inventory.batch_profile_unknown_node"
+	KeyUCInvBatchProfileAmbiguousNode MessageID = "uc.inventory.batch_profile_ambiguous_node"
 
 	KeyUCObsNilContext         MessageID = "uc.observability.nil_context"
 	KeyUCObsInvalidConfig      MessageID = "uc.observability.invalid_config"

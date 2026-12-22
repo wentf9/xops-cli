@@ -24,7 +24,16 @@ func SelectImportBoundNodeIDs(
 	effRisk security.RiskLevel,
 	maxCount int,
 ) ([]string, int, bool) {
-	ids := collectUniqueBundleNodeIDs(bundle)
+	return SelectNodeIDsForGate(collectUniqueBundleNodeIDs(bundle), pol, effRisk, maxCount)
+}
+
+func SelectNodeIDsForGate(
+	rawIDs []string,
+	pol gate.GuardrailPolicy,
+	effRisk security.RiskLevel,
+	maxCount int,
+) ([]string, int, bool) {
+	ids := dedupSortedStrings(rawIDs)
 	total := len(ids)
 	if total == 0 {
 		return nil, 0, false
@@ -45,6 +54,20 @@ func SelectImportBoundNodeIDs(
 	}
 	slices.Sort(out)
 	return out, total, true
+}
+
+func dedupSortedStrings(raw []string) []string {
+	var ids []string
+	for _, s := range raw {
+		if s != "" {
+			ids = append(ids, s)
+		}
+	}
+	if len(ids) == 0 {
+		return nil
+	}
+	slices.Sort(ids)
+	return slices.Compact(ids)
 }
 
 func BuildImportGateBinding(

@@ -40,6 +40,8 @@ tui.err.node_delete: "delete node ({target})"
 tui.err.probe: "probe ({target})"
 tui.err.batch_tag_empty: "specify at least one tag to add or remove"
 tui.err.batch_tag: "batch tag update"
+tui.err.profile_batch_empty: "specify at least one profile ID"
+tui.err.profile_batch: "batch profile attach"
 tui.err.log_source_invalid: "invalid log source"
 tui.err.docker_list: "list docker containers ({target})"
 tui.stream_kind.metrics: "metrics"
@@ -143,6 +145,9 @@ tui.status.probing: "Probing shell on {target}..."
 tui.status.probe_ok: "Probe OK ({target}): dialect={dialect} interp={interp} os={os}"
 tui.status.batch_tagging: "Updating tags on {count} node(s)..."
 tui.status.batch_tag_done: "Batch tag update complete: {ok} succeeded, {failed} failed"
+tui.status.profile_batch_applying: "Attaching profile(s) to {count} node(s)..."
+tui.status.profile_batch_done: "Profile attach complete: {updated} updated, {unchanged} unchanged"
+tui.status.profile_batch_shadowed: "Profile attached ({updated} updated, {unchanged} unchanged); warning: {shadowed} node(s) keep direct identity"
 tui.status.vault_locking: "Locking credential vault..."
 tui.status.vault_locked: "Credential vault locked"
 tui.status.vault_unlocking: "Unlocking credential vault..."
@@ -192,6 +197,10 @@ tui.modal.batch_tag.title: "Batch Update Tags ({count} nodes)"
 tui.modal.batch_tag.add: "Add tags (comma)"
 tui.modal.batch_tag.remove: "Remove tags (comma)"
 tui.modal.batch_tag.hint: "Tab switch field | Enter apply | Esc cancel"
+tui.modal.profile_batch.title: "Batch Attach Profiles ({count} nodes)"
+tui.modal.profile_batch.profiles: "Profiles (comma)"
+tui.modal.profile_batch.clear_identity: "Clear direct identity to inherit profile"
+tui.modal.profile_batch.hint: "Tab switch field | Space toggle | Enter apply | Esc cancel"
 tui.modal.logs.title: "Select Log Source — {target}"
 tui.modal.logs.tab_file: "[Remote File]"
 tui.modal.logs.tab_docker: "[Docker Container]"
@@ -202,7 +211,7 @@ tui.modal.logs.hint: "Tab switch source | j/k select | Enter start | Esc cancel"
 tui.help.extended: |-
     n / e / d (Hosts)         : New / Edit / Delete managed node (conflict-safe save)
     Ctrl+T (Hosts / Form)     : Probe SSH connectivity & shell dialect
-    Space / a / v / g (Hosts) : Toggle select / Select all / Invert / Batch tag
+    Space / a / v / g / P (Hosts) : Toggle select / Select all / Invert / Batch tag / Attach profile
     Ctrl+U / Ctrl+L           : Unlock Vault (masked input or key file) / Lock Vault
     p / Space / o (Metrics)   : Pause or resume refresh / Toggle sort direction (s cycles CPU/Mem/PID)
     l / c (Logs)              : Open log source picker (remote file or Docker container)

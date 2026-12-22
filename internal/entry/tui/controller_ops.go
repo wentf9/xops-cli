@@ -59,6 +59,8 @@ func (c *workbenchController) runManagedOp(ctx context.Context, req actionReques
 		c.runProbeShell(ctx, req.target)
 	case actionBatchTag:
 		c.runBatchTag(ctx, req)
+	case actionBatchAttachProfile:
+		c.runBatchAttachProfile(ctx, req)
 	case actionListDockerContainers:
 		c.runListDockerContainers(ctx, req.target)
 	}
@@ -391,6 +393,54 @@ func (c *workbenchController) updateSingleNodeTags(
 		return zeroRev, err
 	}
 	return res.Revision(), nil
+}
+
+func (c *workbenchController) runBatchAttachProfile(ctx context.Context, req actionRequest) {
+	pb := c.cfg.ProfileBatch
+	if pb == nil {
+		sendMsg(ctx, c.prog, ProfileBatchResultMsg{Err: i18n.E(i18n.KeyTUIErrInventoryMutUnsupported)})
+		return
+	}
+	expRev, err := tuiform.ParseOptionalRevision(req.expectedRev)
+	if err != nil {
+		sendMsg(ctx, c.prog, ProfileBatchResultMsg{Err: err})
+		return
+	}
+	res, err := pb.BatchAttachProfile(ctx, engine.BatchProfileRequest{
+		ProfileIDs:       req.profileIDs,
+		NodeIDs:          req.nodeIDs,
+		ClearIdentity:    req.clearIdentity,
+		ExpectedRevision: expRev,
+		ScopeSummary:     "tui batch attach profiles",
+	})
+	var msg ProfileBatchResultMsg
+	if err != nil {
+		c.reportHaltedIfNeeded(ctx, err)
+		msg.Err = err
+		if errors.Is(err, engine.ErrRevisionConflict) {
+			loaded := c.loadInventoryMsg(ctx)
+			msg.Refreshed = &loaded
+		}
+		sendMsg(ctx, c.prog, msg)
+		return
+	}
+	for _, pid := range req.profileIDs {
+		msg.Profiles = append(msg.Profiles, pid.String())
+	}
+	msg.Updated = len(res.UpdatedNodeIDs())
+	msg.Unchanged = len(res.UnchangedNodeIDs())
+	for _, id := range res.ShadowedNodeIDs() {
+		msg.Shadowed = append(msg.Shadowed, id.String())
+	}
+	for _, id := range res.PrunedIdentityIDs() {
+		msg.Pruned = append(msg.Pruned, id.String())
+	}
+	for _, id := range res.RetainedIdentityIDs() {
+		msg.Retained = append(msg.Retained, id.String())
+	}
+	loaded := c.loadInventoryMsg(ctx)
+	msg.Refreshed = &loaded
+	sendMsg(ctx, c.prog, msg)
 }
 
 func (c *workbenchController) runListDockerContainers(ctx context.Context, target string) {

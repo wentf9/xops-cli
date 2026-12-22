@@ -58,6 +58,9 @@ func renderActiveModal(loc *i18n.Localizer, snap Snapshot, startRow int) (string
 	case snap.BatchTagModal != nil && snap.BatchTagModal.Active():
 		text, cur := renderBatchTagModal(loc, snap, frame)
 		return text, cur, true
+	case snap.ProfileBatchModal != nil && snap.ProfileBatchModal.Active():
+		text, cur := renderProfileBatchModal(loc, snap, frame)
+		return text, cur, true
 	case snap.LogSourceModal != nil && snap.LogSourceModal.Active():
 		text, cur := renderLogSourceModal(loc, snap, frame)
 		return text, cur, true
@@ -264,6 +267,49 @@ func renderBatchTagModal(loc *i18n.Localizer, snap Snapshot, frame modalFrame) (
 	}
 	b.WriteByte('\n')
 	b.WriteString(snap.Theme.Muted.Render(loc.T(i18n.KeyTUIModalBatchTagHint)))
+	return snap.Theme.ModalBorder.Render(b.String()), hint
+}
+
+func renderProfileBatchModal(loc *i18n.Localizer, snap Snapshot, frame modalFrame) (string, cursorHint) {
+	pm := snap.ProfileBatchModal
+	var b strings.Builder
+	var hint cursorHint
+	b.WriteString(snap.Theme.ModalTitle.Render(loc.T(
+		i18n.KeyTUIModalProfileBatchTitle,
+		i18n.Int("count", len(pm.NodeIDs())),
+	)))
+	b.WriteByte('\n')
+	profRow, profCur := renderModalInputRow(
+		snap,
+		loc.T(i18n.KeyTUIModalProfileBatchProfiles),
+		pm.Focus() == tuiform.ProfileBatchFocusProfiles,
+		pm.ProfilesText(),
+		pm.ProfilesViewport,
+		frame,
+		strings.Count(b.String(), "\n"),
+	)
+	b.WriteString(profRow)
+	if profCur.valid {
+		hint = profCur
+	}
+	b.WriteByte('\n')
+	check := "[ ]"
+	if pm.ClearIdentity() {
+		check = "[x]"
+	}
+	togglePrefix := "  "
+	toggleStyle := snap.Theme.FieldIdle
+	if pm.Focus() == tuiform.ProfileBatchFocusClearIdentity {
+		togglePrefix = "> "
+		toggleStyle = snap.Theme.FieldActive
+	}
+	b.WriteString(toggleStyle.Render(togglePrefix + check + " " + loc.T(i18n.KeyTUIModalProfileBatchClearIdent)))
+	if pm.Err() != nil {
+		b.WriteByte('\n')
+		b.WriteString(snap.Theme.FieldErr.Render(loc.RenderError(pm.Err())))
+	}
+	b.WriteByte('\n')
+	b.WriteString(snap.Theme.Muted.Render(loc.T(i18n.KeyTUIModalProfileBatchHint)))
 	return snap.Theme.ModalBorder.Render(b.String()), hint
 }
 

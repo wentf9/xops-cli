@@ -140,7 +140,12 @@ func assertHostsAndVaultClosures(t *testing.T) {
 	}
 	assertWordMap(t, clispec.HostsHost(), crudMap)
 	assertWordMap(t, clispec.HostsIdentity(), crudMap)
-	assertWordMap(t, clispec.HostsProfile(), crudMap)
+	assertWordMap(t, clispec.HostsProfile(), map[string]string{
+		"list": "list", "ls": "list", "get": "get", "show": "get",
+		"add": "add", "create": "add", "update": "update",
+		"delete": "delete", "rm": "delete",
+		"attach": "attach", "detach": "detach",
+	})
 	assertWordMap(t, clispec.Vault(), map[string]string{
 		"status": "status", "init": "init", "unlock": "unlock", "lock": "lock",
 		"doctor": "doctor", "refs": "refs", "delete": "delete", "rm": "delete",
