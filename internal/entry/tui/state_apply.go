@@ -30,6 +30,8 @@ func (m *Model) applyInventoryLoaded(msg InventoryLoadedMsg) {
 	}
 	m.hosts.defaultIdentity = msg.DefaultIdentity
 	m.hosts.items = slices.Clone(msg.Hosts)
+	m.hosts.profiles = slices.Clone(msg.Profiles)
+	m.hosts.options = tuiform.MergeInventoryOptions(msg.Options, msg.Profiles, msg.Hosts)
 	m.pruneSelectedNodes()
 	m.chrome.lastErr = nil
 	if !m.hosts.initialTargetApplied && m.hosts.initialTarget != "" {

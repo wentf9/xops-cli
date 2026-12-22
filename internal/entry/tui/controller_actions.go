@@ -8,9 +8,15 @@ import (
 	tea "charm.land/bubbletea/v2"
 	"github.com/wentf9/xops-cli/core/conc"
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
+	"github.com/wentf9/xops-cli/core/domain/inventory"
 	"github.com/wentf9/xops-cli/core/engine"
 	"github.com/wentf9/xops-cli/core/events"
+	"github.com/wentf9/xops-cli/internal/entry/tui/internal/tuiform"
 )
+
+type profileListClient interface {
+	ListProfiles(ctx context.Context, req engine.InventoryQueryRequest) ([]inventory.Profile, engine.Revision, error)
+}
 
 type workbenchController struct {
 	cfg        Config
@@ -135,6 +141,8 @@ func (c *workbenchController) loadInventoryMsg(ctx context.Context) InventoryLoa
 			Revision:        snap.Revision().String(),
 			DefaultIdentity: defIdent,
 			Hosts:           BuildHostItems(snap),
+			Profiles:        BuildProfileItems(snap),
+			Options:         tuiform.BuildInventoryOptions(snap),
 			LoadSeq:         loadSeq,
 		}
 	}
@@ -157,12 +165,22 @@ func (c *workbenchController) loadInventoryFallbackMsg(ctx context.Context, load
 	if err != nil {
 		return c.buildInventoryErrMsg(ctx, loadSeq, err)
 	}
+	var profiles []inventory.Profile
+	if pl, ok := c.cfg.Inventory.(profileListClient); ok {
+		var pErr error
+		profiles, _, pErr = pl.ListProfiles(ctx, q)
+		if pErr != nil {
+			return c.buildInventoryErrMsg(ctx, loadSeq, pErr)
+		}
+	}
 	if nodeRev.IsValid() {
 		rev = nodeRev
 	}
 	return InventoryLoadedMsg{
 		Revision: rev.String(),
 		Hosts:    BuildHostItemsFromEntities(hosts, idents, nodes),
+		Profiles: BuildProfileItemsFromEntities(idents, profiles),
+		Options:  tuiform.BuildInventoryOptionsFromEntities(hosts, idents, profiles, nodes),
 		LoadSeq:  loadSeq,
 	}
 }

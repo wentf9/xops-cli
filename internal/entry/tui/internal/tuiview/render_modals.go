@@ -97,6 +97,9 @@ func renderVaultUnlockModal(loc *i18n.Localizer, snap Snapshot, frame modalFrame
 
 func renderNodeFormModal(loc *i18n.Localizer, snap Snapshot, frame modalFrame) (string, cursorHint) {
 	nf := snap.NodeForm
+	if nf.PickerActive() {
+		return renderNodeFormPickerModal(loc, snap, nf, frame)
+	}
 	var b strings.Builder
 	var hint cursorHint
 	title := loc.T(i18n.KeyTUIModalNodeNewTitle)
@@ -121,6 +124,7 @@ func renderNodeFormModal(loc *i18n.Localizer, snap Snapshot, frame modalFrame) (
 		syncPrefix := "  " + termkit.PadRightCols(loc.T(i18n.KeyTUIModalNodeFieldSyncSource), nodeFormLabelCols) + ": "
 		b.WriteString(snap.Theme.Muted.Render(syncPrefix + SanitizeLogLine(syncLabel)))
 	}
+	renderNodeFormAvailPreview(loc, snap, nf, frame, &b)
 	if fb := nf.ProbeFeedback(); fb.IsValid() {
 		b.WriteByte('\n')
 		b.WriteString(snap.Theme.Success.Render(loc.Render(fb)))
@@ -130,9 +134,9 @@ func renderNodeFormModal(loc *i18n.Localizer, snap Snapshot, frame modalFrame) (
 		b.WriteString(snap.Theme.FieldErr.Render(loc.RenderError(nf.Err())))
 	}
 	b.WriteByte('\n')
-	b.WriteString(snap.Theme.Muted.Render(loc.T(i18n.KeyTUIModalNodeOptionalIdentityHint)))
+	renderWrappedModalLines(&b, loc.T(i18n.KeyTUIModalNodeOptionalIdentityHint), modalInnerMaxCols(snap, frame), snap.Theme.Muted)
 	b.WriteByte('\n')
-	b.WriteString(snap.Theme.Muted.Render(loc.T(i18n.KeyTUIModalNodeHint)))
+	renderWrappedModalLines(&b, loc.T(i18n.KeyTUIModalNodeHint), modalInnerMaxCols(snap, frame), snap.Theme.Muted)
 	return snap.Theme.ModalBorder.Render(b.String()), hint
 }
 
@@ -164,12 +168,12 @@ func renderNodeFormRow(
 		}
 		return roStyle.Render(fieldPrefix + loc.T(hintKey)), cursorHint{}
 	}
+	prefixCols := termkit.StringWidth(fieldPrefix)
 	if focused && !field.IsEnumField() {
-		prefixCols := termkit.StringWidth(fieldPrefix)
 		val, cursorCol := nf.FieldViewport(field, frame.availInputCols(snap.Width, prefixCols))
 		return style.Render(fieldPrefix + val), frame.cursorAt(prefixCols, cursorCol, innerY)
 	}
-	return style.Render(fieldPrefix + nf.Value(field)), cursorHint{}
+	return style.Render(fieldPrefix + TruncateColsEllipsis(nf.Value(field), frame.availInputCols(snap.Width, prefixCols))), cursorHint{}
 }
 
 func nodeFormFieldLabelKey(f tuiform.NodeFormField, authMode string) domi18n.MessageID {
@@ -302,13 +306,14 @@ func renderBatchTagModal(loc *i18n.Localizer, snap Snapshot, frame modalFrame) (
 	if remCur.valid {
 		hint = remCur
 	}
+	renderBatchTagOptionsPanel(loc, snap, bm, frame, &b)
 	renderBatchTargetsLine(&b, loc, snap, ids)
 	if bm.Err() != nil {
 		b.WriteByte('\n')
 		b.WriteString(snap.Theme.FieldErr.Render(loc.RenderError(bm.Err())))
 	}
 	b.WriteByte('\n')
-	b.WriteString(snap.Theme.Muted.Render(loc.T(i18n.KeyTUIModalBatchTagHint)))
+	renderWrappedModalLines(&b, loc.T(i18n.KeyTUIModalBatchTagHint), modalInnerMaxCols(snap, frame), snap.Theme.Muted)
 	return snap.Theme.ModalBorder.Render(b.String()), hint
 }
 
@@ -340,13 +345,14 @@ func renderProfileBatchModal(loc *i18n.Localizer, snap Snapshot, frame modalFram
 	b.WriteString(renderProfileBatchClearIdentityRow(loc, snap, pm))
 	b.WriteByte('\n')
 	b.WriteString(renderProfileBatchModeRow(loc, snap, pm))
+	renderProfileBatchOptionsPanel(loc, snap, pm, frame, &b)
 	renderBatchTargetsLine(&b, loc, snap, ids)
 	if pm.Err() != nil {
 		b.WriteByte('\n')
 		b.WriteString(snap.Theme.FieldErr.Render(loc.RenderError(pm.Err())))
 	}
 	b.WriteByte('\n')
-	b.WriteString(snap.Theme.Muted.Render(loc.T(i18n.KeyTUIModalProfileBatchHint)))
+	renderWrappedModalLines(&b, loc.T(i18n.KeyTUIModalProfileBatchHint), modalInnerMaxCols(snap, frame), snap.Theme.Muted)
 	return snap.Theme.ModalBorder.Render(b.String()), hint
 }
 
@@ -433,10 +439,10 @@ func renderModalInputRow(
 		style = snap.Theme.FieldActive
 	}
 	fieldPrefix := prefix + label + ": "
-	if !focused {
-		return style.Render(fieldPrefix + fullText), cursorHint{}
-	}
 	prefixCols := termkit.StringWidth(fieldPrefix)
+	if !focused {
+		return style.Render(fieldPrefix + TruncateColsEllipsis(fullText, frame.availInputCols(snap.Width, prefixCols))), cursorHint{}
+	}
 	val, cursorCol := viewport(frame.availInputCols(snap.Width, prefixCols))
 	return style.Render(fieldPrefix + val), frame.cursorAt(prefixCols, cursorCol, innerY)
 }

@@ -143,6 +143,7 @@ func (m Model) PoolEvents() []engine.PoolRecord        { return slices.Clone(m.t
 func (m Model) VaultModalActive() bool                 { return m.modals.vault.Active() }
 func (m Model) VaultModalByteLen() int                 { return m.modals.vault.ByteLen() }
 func (m Model) NodeFormActive() bool                   { return m.modals.nodeForm.Active() }
+func (m Model) NodeFormPickerActive() bool             { return m.modals.nodeForm.PickerActive() }
 func (m Model) ConfirmModalActive() bool               { return m.modals.confirm.Active() }
 func (m Model) BatchTagModalActive() bool              { return m.modals.batchTag.Active() }
 func (m Model) ProfileBatchModalActive() bool          { return m.modals.profileBatch.Active() }

@@ -36,12 +36,14 @@ type sessionState struct {
 	pendingTakeover algebraic.Option[TakeoverRequest]
 }
 
-// hostsState holds inventory revision, loaded hosts, cursor, multi-selection, and initial target state.
+// hostsState holds inventory revision, loaded hosts, reusable option catalog, cursor, multi-selection, and initial target state.
 type hostsState struct {
 	rev                  string
 	loadSeq              uint64
 	defaultIdentity      string
 	items                []HostItem
+	profiles             []ProfileItem
+	options              tuiform.InventoryOptions
 	selected             int
 	selectedNodes        map[string]bool
 	initialTarget        string

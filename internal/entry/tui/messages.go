@@ -38,6 +38,8 @@ type (
 		Revision        string
 		DefaultIdentity string
 		Hosts           []HostItem
+		Profiles        []ProfileItem
+		Options         tuiform.InventoryOptions
 		LoadSeq         uint64
 		Err             error
 	}

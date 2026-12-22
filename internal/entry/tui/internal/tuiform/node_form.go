@@ -65,6 +65,8 @@ type NodeForm struct {
 	authIdx             int
 	privIdx             int
 	secretBuf           maskedByteBuf
+	options             InventoryOptions
+	picker              OptionPicker
 	submitting          bool
 	probing             bool
 	probeFeedback       domi18n.Message
@@ -198,6 +200,7 @@ func resolveEditableIdentityFields(item HostItem) (origIdentID, userVal, cred st
 
 func (f *NodeForm) Close() {
 	f.secretBuf.close()
+	f.picker.Close()
 	if f.active {
 		f.seq++
 	}
@@ -273,10 +276,16 @@ func (f *NodeForm) Value(field NodeFormField) string {
 }
 
 func (f *NodeForm) FocusedIsText() bool {
+	if f.PickerActive() {
+		return true
+	}
 	return f != nil && f.active && !f.focus.IsEnumField() && !f.FieldReadOnly(f.focus)
 }
 
 func (f *NodeForm) CursorCol() int {
+	if f.PickerActive() {
+		return f.picker.FilterCursorCol()
+	}
 	if !f.FocusedIsText() {
 		return 0
 	}
@@ -364,6 +373,13 @@ func (f *NodeForm) HandleKey(msg tea.KeyPressMsg) ModalOutcome {
 	if !f.active {
 		return ModalNone
 	}
+	if f.picker.Active() {
+		f.handlePickerKey(msg)
+		return ModalNone
+	}
+	if f.tryOpenFocusedPicker(msg) {
+		return ModalNone
+	}
 	switch msg.String() {
 	case "esc":
 		f.Close()
@@ -393,7 +409,13 @@ func (f *NodeForm) HandleKey(msg tea.KeyPressMsg) ModalOutcome {
 }
 
 func (f *NodeForm) HandlePaste(text string) bool {
-	if !f.active || f.focus.IsEnumField() || f.FieldReadOnly(f.focus) {
+	if !f.active {
+		return false
+	}
+	if f.picker.Active() {
+		return f.picker.HandlePaste(text)
+	}
+	if f.focus.IsEnumField() || f.FieldReadOnly(f.focus) {
 		return false
 	}
 	if f.FieldMasked(f.focus) {

@@ -118,21 +118,31 @@ const (
 )
 
 type BatchTagModal struct {
-	active     bool
-	nodeIDs    []string
-	focus      BatchTagFocus
-	addBuf     termkit.LineBuf
-	removeBuf  termkit.LineBuf
-	submitting bool
-	err        error
+	active        bool
+	nodeIDs       []string
+	focus         BatchTagFocus
+	addBuf        termkit.LineBuf
+	removeBuf     termkit.LineBuf
+	addOptions    []OptionChoice
+	removeOptions []OptionChoice
+	addCursor     int
+	removeCursor  int
+	submitting    bool
+	err           error
 }
 
 func (b *BatchTagModal) Open(nodeIDs []string) {
+	b.OpenWithOptions(nodeIDs, nil, nil)
+}
+
+func (b *BatchTagModal) OpenWithOptions(nodeIDs []string, addOptions, removeOptions []OptionChoice) {
 	*b = BatchTagModal{
-		active:    true,
-		nodeIDs:   slices.Clone(nodeIDs),
-		addBuf:    termkit.NewLineBuf(maxFormFieldRunes),
-		removeBuf: termkit.NewLineBuf(maxFormFieldRunes),
+		active:        true,
+		nodeIDs:       slices.Clone(nodeIDs),
+		addBuf:        termkit.NewLineBuf(maxFormFieldRunes),
+		removeBuf:     termkit.NewLineBuf(maxFormFieldRunes),
+		addOptions:    cloneOptionChoices(addOptions),
+		removeOptions: cloneOptionChoices(removeOptions),
 	}
 }
 
@@ -149,6 +159,52 @@ func (b *BatchTagModal) AddText() string      { return b.addBuf.Text() }
 func (b *BatchTagModal) RemoveText() string   { return b.removeBuf.Text() }
 func (b *BatchTagModal) Submitting() bool     { return b != nil && b.submitting }
 func (b *BatchTagModal) Err() error           { return b.err }
+
+func (b *BatchTagModal) rawActiveOptions() []OptionChoice {
+	if b == nil {
+		return nil
+	}
+	if b.focus == BatchTagFocusAdd {
+		return b.addOptions
+	}
+	return b.removeOptions
+}
+
+func (b *BatchTagModal) activeCursorPtr() *int {
+	if b.focus == BatchTagFocusAdd {
+		return &b.addCursor
+	}
+	return &b.removeCursor
+}
+
+func (b *BatchTagModal) AllActiveOptions() []OptionChoice {
+	return cloneOptionChoices(b.rawActiveOptions())
+}
+
+func (b *BatchTagModal) VisibleOptions() []OptionChoice {
+	if b == nil || !b.active {
+		return nil
+	}
+	rawOpts := b.rawActiveOptions()
+	if len(rawOpts) == 0 {
+		return nil
+	}
+	return filterOptionChoices(rawOpts, csvActiveFilterToken(b.activeBuf().Text(), rawOpts))
+}
+
+func (b *BatchTagModal) OptionCursor() int {
+	if b == nil || !b.active {
+		return 0
+	}
+	return ClampIndex(*b.activeCursorPtr(), len(b.VisibleOptions()))
+}
+
+func (b *BatchTagModal) IsOptionSelected(val string) bool {
+	if b == nil || !b.active {
+		return false
+	}
+	return csvHasToken(b.activeBuf().Text(), val)
+}
 
 func (b *BatchTagModal) CursorCol() int {
 	if b == nil || !b.active {
@@ -187,8 +243,10 @@ func (b *BatchTagModal) HandlePaste(text string) bool {
 	if !b.active {
 		return false
 	}
+	prevFilter := csvActiveFilterToken(b.activeBuf().Text(), b.rawActiveOptions())
 	if b.activeBuf().InsertPaste(text) {
 		b.err = nil
+		b.syncCursorAfterEdit(prevFilter)
 		return true
 	}
 	return false
@@ -218,11 +276,23 @@ func (b *BatchTagModal) HandleKey(msg tea.KeyPressMsg) ModalOutcome {
 	case "esc":
 		b.Close()
 		return ModalCanceled
-	case "tab", "shift+tab", "up", "down":
-		if b.focus == BatchTagFocusAdd {
-			b.focus = BatchTagFocusRemove
-		} else {
-			b.focus = BatchTagFocusAdd
+	case "tab", "shift+tab":
+		b.toggleFocus()
+		return ModalNone
+	case "up", "ctrl+p":
+		if b.stepOptionCursor(-1) {
+			return ModalNone
+		}
+		if msg.String() == "up" {
+			b.toggleFocus()
+		}
+		return ModalNone
+	case "down", "ctrl+n":
+		if b.stepOptionCursor(1) {
+			return ModalNone
+		}
+		if msg.String() == "down" {
+			b.toggleFocus()
 		}
 		return ModalNone
 	case "enter", "ctrl+s":
@@ -236,10 +306,62 @@ func (b *BatchTagModal) HandleKey(msg tea.KeyPressMsg) ModalOutcome {
 	}
 }
 
+func (b *BatchTagModal) toggleFocus() {
+	if b.focus == BatchTagFocusAdd {
+		b.focus = BatchTagFocusRemove
+	} else {
+		b.focus = BatchTagFocusAdd
+	}
+}
+
+func (b *BatchTagModal) stepOptionCursor(delta int) bool {
+	vis := b.VisibleOptions()
+	if len(vis) == 0 {
+		return false
+	}
+	ptr := b.activeCursorPtr()
+	*ptr = ClampIndex(ClampIndex(*ptr, len(vis))+delta, len(vis))
+	return true
+}
+
 func (b *BatchTagModal) editActiveField(msg tea.KeyPressMsg) {
+	if isSpaceKey(msg) {
+		b.toggleHighlightedOption()
+		return
+	}
+	prevFilter := csvActiveFilterToken(b.activeBuf().Text(), b.rawActiveOptions())
 	if EditLineBuf(b.activeBuf(), msg) {
 		b.err = nil
+		b.syncCursorAfterEdit(prevFilter)
 	}
+}
+
+func (b *BatchTagModal) toggleHighlightedOption() {
+	vis := b.VisibleOptions()
+	if len(vis) == 0 {
+		return
+	}
+	ptr := b.activeCursorPtr()
+	chosen := vis[ClampIndex(*ptr, len(vis))].Value
+	if changed, _ := toggleCSVOption(b.activeBuf(), chosen, b.rawActiveOptions(), 0); changed {
+		b.err = nil
+		nextVis := b.VisibleOptions()
+		if idx := indexOfOptionValue(nextVis, chosen); idx >= 0 {
+			*ptr = idx
+		} else {
+			*ptr = ClampIndex(*ptr, len(nextVis))
+		}
+	}
+}
+
+func (b *BatchTagModal) syncCursorAfterEdit(prevFilter string) {
+	rawOpts := b.rawActiveOptions()
+	nextFilter := csvActiveFilterToken(b.activeBuf().Text(), rawOpts)
+	ptr := b.activeCursorPtr()
+	if nextFilter != prevFilter {
+		*ptr = 0
+	}
+	*ptr = ClampIndex(*ptr, len(b.VisibleOptions()))
 }
 
 func (b *BatchTagModal) ParseChanges() (addTags, removeTags []inventory.Tag, err error) {

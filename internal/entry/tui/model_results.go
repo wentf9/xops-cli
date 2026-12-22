@@ -18,7 +18,7 @@ func (m *Model) openEditOrBindModal() {
 	}
 	if item.IsStandaloneHost {
 		m.chrome.lastErr = nil
-		m.modals.nodeForm.OpenBindHost(item)
+		m.modals.nodeForm.OpenBindHostWithOptions(item, m.hosts.options)
 		return
 	}
 	if !item.CanMutate() {
@@ -26,7 +26,7 @@ func (m *Model) openEditOrBindModal() {
 		return
 	}
 	m.chrome.lastErr = nil
-	m.modals.nodeForm.OpenEdit(item)
+	m.modals.nodeForm.OpenEditWithOptions(item, m.hosts.options)
 }
 
 func (m *Model) openDeleteModal() {
@@ -111,7 +111,12 @@ func (m *Model) openBatchTagModal() {
 		return
 	}
 	m.chrome.lastErr = nil
-	m.modals.batchTag.Open(ids)
+	targets := m.hostItemsByNodeIDs(ids)
+	m.modals.batchTag.OpenWithOptions(
+		ids,
+		tuiform.BuildBatchTagAddChoices(m.hosts.options.Tags, targets),
+		tuiform.BuildBatchTagRemoveChoices(targets),
+	)
 }
 
 func (m *Model) openProfileBatchModal() {
@@ -121,7 +126,29 @@ func (m *Model) openProfileBatchModal() {
 		return
 	}
 	m.chrome.lastErr = nil
-	m.modals.profileBatch.Open(ids)
+	targets := m.hostItemsByNodeIDs(ids)
+	m.modals.profileBatch.OpenWithOptions(
+		ids,
+		tuiform.BuildBatchProfileChoices(m.hosts.options.Profiles, targets, false),
+		tuiform.BuildBatchProfileChoices(m.hosts.options.Profiles, targets, true),
+	)
+}
+
+func (m *Model) hostItemsByNodeIDs(ids []string) []HostItem {
+	if len(ids) == 0 || len(m.hosts.items) == 0 {
+		return nil
+	}
+	wanted := make(map[string]bool, len(ids))
+	for _, id := range ids {
+		wanted[id] = true
+	}
+	out := make([]HostItem, 0, len(ids))
+	for _, item := range m.hosts.items {
+		if item.CanMutate() && wanted[item.NodeID] {
+			out = append(out, item)
+		}
+	}
+	return out
 }
 
 func (m *Model) resolveBatchTargetNodeIDs() ([]string, error) {

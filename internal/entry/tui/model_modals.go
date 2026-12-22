@@ -256,7 +256,7 @@ func (m *Model) toggleHelpView() {
 func (m *Model) handleHostsKey(key string) {
 	switch key {
 	case "n":
-		m.modals.nodeForm.OpenCreate()
+		m.modals.nodeForm.OpenCreateWithOptions(m.hosts.options)
 	case "e":
 		m.openEditOrBindModal()
 	case "d":
