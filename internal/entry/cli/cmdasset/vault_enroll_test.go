@@ -59,10 +59,19 @@ func TestVaultSagaGraphMutators_UpsertAndBindPrivilege(t *testing.T) {
 		t.Fatalf("新增密码身份失败或元数据丢失: err=%v idents=%d hosts=%d stores=%d", err, len(g1.Identities()), len(g1.Hosts()), len(g1.KnownStores()))
 	}
 
-	if _, err := upsertPasswordIdentityInGraph(g1, existingID, user, ref1, "dup", nil, false); !errors.Is(err, engine.ErrAlreadyExists) {
-		t.Fatalf("未传 --replace 应返回 ErrAlreadyExists，实际=%v", err)
+	// Secret-bearing identity still requires --replace.
+	if _, err := upsertPasswordIdentityInGraph(g1, newID, user, ref1, "dup", nil, false); !errors.Is(err, engine.ErrAlreadyExists) {
+		t.Fatalf("已持有 Vault 密文的身份未传 --replace 应返回 ErrAlreadyExists，实际=%v", err)
 	}
-	g2, err := upsertPasswordIdentityInGraph(g1, existingID, user, ref1, "replaced", nil, true)
+	// Secretless agent identity upgrades in place without --replace.
+	g2, err := upsertPasswordIdentityInGraph(g1, existingID, user, ref1, "upgraded", nil, false)
+	if err != nil || len(g2.Identities()) != 2 {
+		t.Fatalf("无密身份原地升级(replace=false)失败: err=%v idents=%d", err, len(g2.Identities()))
+	}
+	if _, err := upsertPasswordIdentityInGraph(g2, existingID, user, ref1, "dup", nil, false); !errors.Is(err, engine.ErrAlreadyExists) {
+		t.Fatalf("升级后的密文身份未传 --replace 应返回 ErrAlreadyExists，实际=%v", err)
+	}
+	g2, err = upsertPasswordIdentityInGraph(g2, existingID, user, ref1, "replaced", nil, true)
 	if err != nil || len(g2.Identities()) != 2 {
 		t.Fatalf("replace=true 覆盖既有身份失败: err=%v idents=%d", err, len(g2.Identities()))
 	}

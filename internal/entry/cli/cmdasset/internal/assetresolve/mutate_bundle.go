@@ -10,6 +10,7 @@ import (
 	"github.com/wentf9/xops-cli/core/domain/inventory"
 	"github.com/wentf9/xops-cli/core/engine"
 	"github.com/wentf9/xops-cli/internal/entry/cli/clikit"
+	"github.com/wentf9/xops-cli/internal/i18n"
 )
 
 func PrepareBundleUpsertRequest(
@@ -317,6 +318,63 @@ func fetchOptionalIdentity(ctx context.Context, invClient InventoryReadClient, i
 		return algebraic.None[inventory.Identity](), err
 	}
 	return algebraic.Some(ident), nil
+}
+
+func BuildUpdateNodeBundleFromGraph(
+	g inventory.Graph,
+	d NodeUpsertDraft,
+	canonNodeID inventory.NodeID,
+	resolvedFromAlias bool,
+) (prevNode inventory.Node, host inventory.Host, ident inventory.Identity, nextNode inventory.Node, err error) {
+	origNode, found := FindNodeByIDOrAlias(g.Nodes(), canonNodeID)
+	if !found {
+		return prevNode, host, ident, nextNode, domi18n.WrapSentinelDetail(engine.ErrNotFound, nil, "node "+canonNodeID.String())
+	}
+	hostID := origNode.HostRef()
+	if d.ExplicitHost {
+		if h, ok := g.LookupHost(d.RawHostID.String()); ok {
+			hostID = h.ID()
+		} else {
+			hostID = d.RawHostID
+		}
+	}
+	var origHostOpt algebraic.Option[inventory.Host]
+	if h, ok := g.LookupHost(hostID.String()); ok {
+		origHostOpt = algebraic.Some(h)
+	}
+	fields, err := updateNodeFields(d, origNode, origNode.ID().String(), resolvedFromAlias)
+	if err != nil {
+		return prevNode, host, ident, nextNode, err
+	}
+	if !d.HasInlineIdentity {
+		return prevNode, host, ident, nextNode, i18n.EF(clikit.ErrUsage, i18n.KeyCLIHostsBundleIncomplete)
+	}
+	if fields.identID.IsNone() {
+		derivedID, dErr := inventory.ParseIdentityID(inventory.FormatBoundedDerivedID("id-", origNode.ID().String()))
+		if dErr != nil {
+			return prevNode, host, ident, nextNode, domi18n.WrapSentinel(clikit.ErrUsage, dErr)
+		}
+		fields.identID = algebraic.Some(derivedID)
+	}
+	if err := CheckInlineSharedRefConflictInGraph(g, origNode.ID(), hostID, fields.identID); err != nil {
+		return prevNode, host, ident, nextNode, err
+	}
+	host, err = buildInlineHostEntity(d, hostID, origHostOpt)
+	if err != nil {
+		return prevNode, host, ident, nextNode, err
+	}
+	identID, _ := fields.identID.Get()
+	var origIdentOpt algebraic.Option[inventory.Identity]
+	idents := g.Identities()
+	if idx := slices.IndexFunc(idents, func(item inventory.Identity) bool { return item.ID().Equal(identID) }); idx >= 0 {
+		origIdentOpt = algebraic.Some(idents[idx])
+	}
+	ident, err = buildInlineIdentityEntity(d, identID, origIdentOpt)
+	if err != nil {
+		return prevNode, host, ident, nextNode, err
+	}
+	nextNode, err = buildNodeEntity(origNode.ID(), hostID, fields)
+	return origNode, host, ident, nextNode, err
 }
 
 func assembleBundleReq(

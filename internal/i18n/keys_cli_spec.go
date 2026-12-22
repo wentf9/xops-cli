@@ -382,4 +382,12 @@ const (
 	KeyCLISCPRelayFlagConflict          domi18n.MessageID = "cli.err.scp.relay_flag_conflict"
 	KeyCLISCPPrivilegeRequiredForServer domi18n.MessageID = "cli.err.scp.sftp_server_requires_priv"
 	KeyCLISSHPrivFlagConflict           domi18n.MessageID = "cli.err.ssh.privilege_conflict"
+
+	KeyCLIHintHostsPasswordPromptNonTTY         domi18n.MessageID = "cli.hint.hosts_password_prompt_non_tty"
+	KeyCLIHostsPasswordFlagRequiresPasswordAuth domi18n.MessageID = "cli.err.hosts.password_flag_requires_password_auth"
+	KeyCLIHostsPasswordEnrollRenameConflict     domi18n.MessageID = "cli.err.hosts.password_enroll_rename_conflict"
+	KeyCLIHostsQuickAddedWithRef                domi18n.MessageID = "cli.hosts.quick_added_with_ref"
+	KeyCLIHostsVerifyEnrolledWithRef            domi18n.MessageID = "cli.hosts.verify_enrolled_with_ref"
+	KeyCLIVaultNodeNoEffectiveUser              domi18n.MessageID = "cli.err.vault.node_no_effective_user"
+	KeyCLIVaultDerivedIdentityConflict          domi18n.MessageID = "cli.err.vault.derived_identity_conflict"
 )

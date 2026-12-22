@@ -939,13 +939,21 @@ cli.help.hosts.add: |
     --desc <text>         Description
     --auth-kind <kind>    Inline auth: agent (default) | password | private_key
     --key-path <path>     Private key path (required for --auth-kind private_key)
-    --password-ref <s/i>  Vault password ref (optional for --auth-kind password)
+    --password-ref <s/i>  Vault password ref (exclusive with --store/--enroll/--prompt-only)
+    --store <store>       Vault store for interactive enroll (excl. --password-ref/--prompt-only)
+    --enroll              Require interactive masked vault enrollment (fails closed off-TTY)
+    --prompt-only         Create a password_prompt identity that asks on every connect
     --verify              Connect and verify host key fingerprint before saving
 
   Examples:
     xops hosts add web1 deploy@192.0.2.10
     xops hosts add web1 192.0.2.10 --user deploy --tag prod
+    xops hosts add web1 root@192.0.2.10 --auth-kind password
     xops hosts add deploy@192.0.2.10:2222 --alias web1 --verify
+
+  In an interactive TTY, --auth-kind password enrolls into the vault directly; non-TTY or --json
+  falls back to password_prompt. To attach or replace a password for an existing node, use
+  'xops creds enroll-password --node <id>'.
 
 cli.help.hosts.resolve: |
   Resolve effective endpoint, jump hops, and lookup trace without connecting.
@@ -1053,6 +1061,11 @@ cli.help.hosts.node_upsert: |
     --login <mode>            Login mode: disabled | login | inherit
     --privilege <method>      Privilege policy: none | sudo | su | doas | auto
     --priv-password-ref <s/i> Node privilege password vault reference
+    --auth-kind <kind>        Inline auth: agent | password | private_key (needs --address/--user)
+    --password-ref <s/i>      Vault password ref (exclusive with --store/--enroll/--prompt-only)
+    --store <store>           Target vault store for inline interactive password enrollment
+    --enroll                  Require interactive masked enrollment (no --new-id/--sync-id)
+    --prompt-only             Create a password_prompt identity that asks on every connect
     --desc <text>             Description
     --verify                  add only: connect and verify host key before saving
     --new-id <id> / --sync-id update only: rename or sync derived node ID
@@ -1061,6 +1074,9 @@ cli.help.hosts.node_upsert: |
     xops hosts node add web-01 --host h-web-01 --identity ops --tag prod
     xops hosts node update ubuntu --privilege sudo
     xops hosts node update ubuntu --tag prod,linux --desc "Production app server"
+
+  To enroll or fork a dedicated password identity for an existing node, use:
+    xops creds enroll-password --node <id>
 
 cli.help.hosts.host: |
   Manage host endpoint records (alias: hosts; update supports partial patching).
@@ -1101,14 +1117,22 @@ cli.help.hosts.identity: |
     --auth-kind <kind>      agent (default) | password | private_key
     --key-path <path>       Private key file path (required for private_key)
     --cert-path <path>      SSH certificate path (optional, repeatable)
-    --password-ref <s/i>    Vault password reference (optional for password)
+    --password-ref <s/i>    Vault password ref (exclusive with --store/--enroll/--prompt-only)
+    --store <store>         Vault store for interactive enrollment (default: default_store)
+    --enroll                Require interactive masked vault enrollment (fails closed off-TTY)
+    --prompt-only           Create a password_prompt identity that asks on every connect
     --passphrase-ref <s/i>  Key passphrase reference (pairs with --key-fingerprint)
     --tag <t,...>           Tags (pass "" on update to clear)
     --desc <text>           Description
 
   Examples:
     xops hosts identity add ops --user deploy --auth-kind private_key --key-path ~/.ssh/id_ed25519
+    xops hosts identity add ops-pw --user deploy --auth-kind password
     xops hosts identity update ops --tag prod
+
+  In an interactive TTY, --auth-kind password enrolls into the vault directly; non-TTY or --json
+  falls back to password_prompt. To upgrade a secretless identity or replace a vault password,
+  use 'xops creds enroll-password'.
 
 cli.help.hosts.profile: |
   Manage reusable connection & privilege profiles (alias: profiles; partial update).
@@ -1255,21 +1279,33 @@ cli.help.vault.enroll_key: |
     xops creds enroll-key --id ops-key --user deploy --key-path ~/.ssh/id_ed25519
 
 cli.help.vault.enroll_password: |
-  Interactively enroll an SSH login password (no plaintext flags) for an identity.
+  Interactively enroll an SSH login password (no plaintext flags) for an identity or node.
 
   Usage:
-    xops creds enroll-password --id <identity_id> --user <u> [--store <s> | --ref <s/i>]
+    xops creds enroll-password --id <id> [--user <u>] [--store <s> | --ref <s/i>] [--replace]
+    xops creds enroll-password --node <id|alias> [--user <u>] [--store <s>|--ref <r>] [--replace]
 
   Flags:
-    --id, --identity-id <id>  Target identity ID (required)
-    --user <u>                SSH login username (required)
-    --store <store>           Store under auto-generated ref (defaults to active default_store; exclusive with --ref)
+    --id, --identity-id <id>  Target identity ID (exclusive with --node)
+    --node, --node-id <id>    Target node ID or alias (exclusive with --id; upgrades exclusive
+                              identity or forks id-<node> and rebinds the node)
+    --user <u>                SSH login user (required for new; preserved if omitted on existing)
+    --store <store>           Target store for auto-generated ref (default store; excl. --ref)
     --ref <store/item>        Explicit vault secret reference (exclusive with --store)
-    --replace                 Replace existing identity with the same ID
+    --desc <text>             Description (preserved when omitted on upgrade/replace)
+    --tag <t,...>             Tags (preserved when omitted on upgrade/replace)
+    --replace                 Replace a secret-bearing identity and recycle old vault secrets
+
+  Notes:
+    If the target identity exists without any vault secret references (e.g. password_prompt or
+    agent), it is upgraded in place without --replace while preserving unspecified metadata.
+    In an interactive TTY, you can also run 'xops hosts identity add --auth-kind password' or
+    'xops hosts add --auth-kind password' in one step.
 
   Examples:
     xops creds enroll-password --id ops-pw --user deploy
-    xops creds enroll-password --id ops-pw --user deploy --store os_keychain
+    xops creds enroll-password --id existing-agent-id
+    xops creds enroll-password --node web-01 --store offline
 
 cli.help.vault.set_node_privilege: |
   Interactively store a privilege password (sudo/su/doas) and bind it to a node.

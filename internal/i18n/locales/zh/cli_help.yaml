@@ -939,13 +939,20 @@ cli.help.hosts.add: |
     --desc <描述>         备注说明
     --auth-kind <类型>    内联认证方式：agent（默认）| password | private_key
     --key-path <路径>     私钥路径（--auth-kind private_key 时必填）
-    --password-ref <s/i>  凭据库密码引用（--auth-kind password 时可选）
+    --password-ref <s/i>  凭据库密码引用（与 --store/--enroll/--prompt-only 互斥）
+    --store <store>       交互录密时指定目标凭据库（与 --password-ref/--prompt-only 互斥）
+    --enroll              显式要求交互掩码录密入凭据库（非 TTY 时失败关闭）
+    --prompt-only         仅创建每次连接手动输入的 password_prompt 身份
     --verify              入库前先建立 SSH 连接并核验主机密钥指纹
 
   示例：
     xops hosts add web1 deploy@192.0.2.10
     xops hosts add web1 192.0.2.10 --user deploy --tag prod
+    xops hosts add web1 root@192.0.2.10 --auth-kind password
     xops hosts add deploy@192.0.2.10:2222 --alias web1 --verify
+
+  交互终端下 --auth-kind password 默认掩码录密并写入凭据库；非交互或 --json 默认回落为
+  password_prompt。为已有节点绑密或替换密码，请使用 'xops creds enroll-password --node <id>'。
 
 cli.help.hosts.resolve: |
   解析目标主机的最终端点、跳板链路与三级解析轨迹（零实际连接）。
@@ -1053,6 +1060,11 @@ cli.help.hosts.node_upsert: |
     --login <模式>            登录模式：disabled | login | inherit
     --privilege <方式>        提权策略：none | sudo | su | doas | auto
     --priv-password-ref <s/i> 节点专属提权密码凭据引用
+    --auth-kind <类型>        内联认证：agent | password | private_key（需 --address/--user）
+    --password-ref <s/i>      凭据库密码引用（与 --store/--enroll/--prompt-only 互斥）
+    --store <store>           内联密码交互录密的目标凭据库
+    --enroll                  显式要求交互掩码录密入凭据库（暂不支持与 --new-id/--sync-id 同用）
+    --prompt-only             仅创建每次连接手动输入的 password_prompt 身份
     --desc <描述>             备注描述
     --verify                  仅 add：入库前连接核验主机密钥指纹
     --new-id <id> / --sync-id 仅 update：更新同时重命名或同步派生节点 ID
@@ -1061,6 +1073,8 @@ cli.help.hosts.node_upsert: |
     xops hosts node add web-01 --host h-web-01 --identity ops --tag prod
     xops hosts node update ubuntu --privilege sudo
     xops hosts node update ubuntu --tag prod,linux --desc "生产应用机"
+
+  为已有节点单独绑密或派生独占密码身份，请使用 'xops creds enroll-password --node <id>'。
 
 cli.help.hosts.host: |
   管理底层主机地址端点资产（别名：hosts；update 支持局部修改）。
@@ -1101,14 +1115,21 @@ cli.help.hosts.identity: |
     --auth-kind <类型>      agent（默认）| password | private_key
     --key-path <路径>       私钥文件路径（private_key 时必填，可重复）
     --cert-path <路径>      SSH 证书路径（可选，可重复）
-    --password-ref <s/i>    凭据库登录密码引用（password 时可选）
+    --password-ref <s/i>    凭据库登录密码引用（与 --store/--enroll/--prompt-only 互斥）
+    --store <store>         交互录密时指定目标凭据库（省略时使用默认凭据库）
+    --enroll                显式要求交互掩码录密入凭据库（非 TTY 时失败关闭）
+    --prompt-only           仅创建每次连接手动输入的 password_prompt 身份
     --passphrase-ref <s/i>  私钥口令引用（需配合 --key-fingerprint）
     --tag <t,...>           标签列表（update 传空字符串清空）
     --desc <描述>           备注说明
 
   示例：
     xops hosts identity add ops --user deploy --auth-kind private_key --key-path ~/.ssh/id_ed25519
+    xops hosts identity add ops-pw --user deploy --auth-kind password
     xops hosts identity update ops --tag prod
+
+  交互终端下 --auth-kind password 默认掩码录密并写入凭据库；非交互或 --json 默认回落为
+  password_prompt。若需为无密身份原地升级绑密或替换旧密码，请使用 'xops creds enroll-password'。
 
 cli.help.hosts.profile: |
   管理可复用的连接、执行与提权模板（别名：profiles；update 支持局部修改）。
@@ -1255,21 +1276,32 @@ cli.help.vault.enroll_key: |
     xops creds enroll-key --id ops-key --user deploy --key-path ~/.ssh/id_ed25519
 
 cli.help.vault.enroll_password: |
-  交互式录入 SSH 登录密码（零明文命令行参数）并绑定到身份。
+  交互式录入 SSH 登录密码（零明文命令行参数）并绑定到身份或节点。
 
   用法：
-    xops creds enroll-password --id <identity_id> --user <u> [--store <s> | --ref <s/i>]
+    xops creds enroll-password --id <id> [--user <u>] [--store <s> | --ref <s/i>] [--replace]
+    xops creds enroll-password --node <id|别名> [--user <u>] [--store <s>|--ref <s/i>] [--replace]
 
   选项：
-    --id, --identity-id <id>  目标身份 ID（必填）
-    --user <u>                SSH 登录用户名（必填）
-    --store <store>           自动生成引用并存入指定存储（省略时使用当前默认凭据库；与 --ref 互斥）
+    --id, --identity-id <id>  目标身份 ID（与 --node 互斥）
+    --node, --node-id <id>    目标节点 ID 或别名（与 --id 互斥；独占身份原地升级，
+                              共享/继承身份则派生 id-<node> 并改绑）
+    --user <u>                SSH 登录用户名（新建必填；升级/替换既有身份省略则保留原值）
+    --store <store>           自动生成引用并存入指定存储（省略走默认库；与 --ref 互斥）
     --ref <store/item>        显式指定凭据引用路径（与 --store 互斥）
-    --replace                 允许覆盖已有同名身份
+    --desc <描述>             备注说明（升级或替换时省略则保留原值）
+    --tag <t,...>             标签列表（升级或替换时省略则保留原值）
+    --replace                 允许覆盖已持有 Vault 密文的身份并安全回收旧密文
+
+  说明：
+    若目标身份已存在且不持有任何 Vault 密文（如 password_prompt 或 agent），无需 --replace
+    即可原地升级并保留未显式传入的元数据。也可在交互终端直接运行
+    'xops hosts identity add --auth-kind password' 或 'xops hosts add --auth-kind password'。
 
   示例：
     xops creds enroll-password --id ops-pw --user deploy
-    xops creds enroll-password --id ops-pw --user deploy --store os_keychain
+    xops creds enroll-password --id existing-agent-id
+    xops creds enroll-password --node web-01 --store offline
 
 cli.help.vault.set_node_privilege: |
   交互式录入提权密码（sudo/su/doas）并原子绑定到目标节点。

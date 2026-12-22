@@ -5,8 +5,12 @@ import (
 	"errors"
 	"strings"
 
+	"github.com/wentf9/xops-cli/core/domain/algebraic"
+	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
 	"github.com/wentf9/xops-cli/core/domain/inventory"
 	"github.com/wentf9/xops-cli/core/domain/netaddr"
+	"github.com/wentf9/xops-cli/core/domain/option"
+	"github.com/wentf9/xops-cli/core/domain/secret"
 	"github.com/wentf9/xops-cli/core/engine"
 	"github.com/wentf9/xops-cli/internal/cliflag"
 	"github.com/wentf9/xops-cli/internal/entry/cli/clikit"
@@ -215,8 +219,20 @@ func runIdentityUpsert(ctx context.Context, rt *clikit.Runtime, isUpdate bool, a
 			return rt.Fail(clikit.ExitUsage, jsonOut, err)
 		}
 		identID = createReq.Identity.ID()
-	} else if identID, err = inventory.ParseIdentityID(f.IDRaw); err != nil {
-		return rt.Fail(clikit.ExitUsage, jsonOut, i18n.WrapS(clikit.ErrUsage, err, i18n.KeyCLIInvalidFlagValue, i18n.Str("flag", "--id"), i18n.BoundStr("value", f.IDRaw)))
+	} else {
+		if identID, err = inventory.ParseIdentityID(f.IDRaw); err != nil {
+			return rt.Fail(clikit.ExitUsage, jsonOut, i18n.WrapS(clikit.ErrUsage, err, i18n.KeyCLIInvalidFlagValue, i18n.Str("flag", "--id"), i18n.BoundStr("value", f.IDRaw)))
+		}
+		if f.ExplicitAuth {
+			if strings.TrimSpace(f.Auth.AuthKind) != "" {
+				err = assetprof.ValidateAuthMethodFlags(f.Auth)
+			} else {
+				err = assetprof.ValidateAuthMethodConflicts(f.Auth)
+			}
+			if err != nil {
+				return rt.Fail(clikit.ExitUsage, jsonOut, err)
+			}
+		}
 	}
 	initOpts := rt.EffectiveInitOptionsFromCommon(f.Common)
 	return rt.WithEngine(ctx, initOpts, clikit.ExitGeneral, jsonOut, func(clients clikit.EngineClients) int {
@@ -234,22 +250,70 @@ func executeIdentityUpsert(
 	isUpdate bool,
 	jsonOut bool,
 ) int {
+	if !isUpdate {
+		return executeIdentityCreate(ctx, rt, clients, f, identID, createReq, jsonOut)
+	}
+	return executeIdentityUpdate(ctx, rt, clients, f, identID, jsonOut)
+}
+
+func executeIdentityCreate(
+	ctx context.Context,
+	rt *clikit.Runtime,
+	clients clikit.EngineClients,
+	f assetprof.IdentityUpsertFlags,
+	identID inventory.IdentityID,
+	createReq engine.IdentityMutationRequest,
+	jsonOut bool,
+) int {
+	if assetprof.ShouldEnrollPasswordInteractive(f.Auth, rt, jsonOut) {
+		return executeIdentityPasswordEnroll(ctx, rt, clients, f, identID, f.Auth, false, jsonOut)
+	}
 	client, err := clikit.RequireCap[identityUpsertClient](clients.Inventory, "IdentityMutationClient")
 	if err != nil {
 		return rt.Fail(clikit.ExitGeneral, jsonOut, err)
 	}
-	if !isUpdate {
-		res, cErr := client.CreateIdentity(ctx, createReq)
-		if cErr != nil {
-			return rt.Fail(clikit.ExitGeneral, jsonOut, cErr)
-		}
-		return assetfmt.RenderMutationResult(rt, "create_identity", identID.String(), res, jsonOut)
+	res, cErr := client.CreateIdentity(ctx, createReq)
+	if cErr != nil {
+		return rt.Fail(clikit.ExitGeneral, jsonOut, cErr)
 	}
+	code := assetfmt.RenderMutationResult(rt, "create_identity", identID.String(), res, jsonOut)
+	if code == clikit.ExitOK && assetprof.ShouldHintPasswordPrompt(f.Auth, rt, jsonOut) {
+		assetprof.WritePasswordPromptNonTTYHint(rt, jsonOut)
+	}
+	return code
+}
+
+func executeIdentityUpdate(
+	ctx context.Context,
+	rt *clikit.Runtime,
+	clients clikit.EngineClients,
+	f assetprof.IdentityUpsertFlags,
+	identID inventory.IdentityID,
+	jsonOut bool,
+) int {
 	readClient, err := clikit.RequireCap[identityReadClient](clients.Inventory, "InventoryReadClient")
 	if err != nil {
 		return rt.Fail(clikit.ExitGeneral, jsonOut, err)
 	}
-	updReq, uErr := prepareIdentityUpdateRequest(ctx, readClient, f, identID)
+	orig, gErr := loadIdentityForUpdate(ctx, readClient, f, identID)
+	if gErr != nil {
+		return failAssetMutationErr(rt, jsonOut, gErr)
+	}
+	effAuth := f.Auth
+	if f.ExplicitAuth {
+		effAuth.AuthKind = assetprof.ResolveUpdatedAuthKind(f.Auth, orig.Auth())
+		if vErr := assetprof.ValidateAuthMethodFlags(effAuth); vErr != nil {
+			return rt.Fail(clikit.ExitUsage, jsonOut, vErr)
+		}
+		if assetprof.ShouldEnrollPasswordInteractive(effAuth, rt, jsonOut) {
+			return executeIdentityUpdateEnroll(ctx, rt, clients, f, identID, orig, effAuth, jsonOut)
+		}
+	}
+	client, err := clikit.RequireCap[identityUpsertClient](clients.Inventory, "IdentityMutationClient")
+	if err != nil {
+		return rt.Fail(clikit.ExitGeneral, jsonOut, err)
+	}
+	updReq, uErr := assetprof.BuildUpdateIdentityRequest(f, orig)
 	if uErr != nil {
 		return failAssetMutationErr(rt, jsonOut, uErr)
 	}
@@ -257,20 +321,171 @@ func executeIdentityUpsert(
 	if err != nil {
 		return rt.Fail(clikit.ExitGeneral, jsonOut, err)
 	}
-	return assetfmt.RenderMutationResult(rt, "update_identity", identID.String(), res, jsonOut)
+	code := assetfmt.RenderMutationResult(rt, "update_identity", identID.String(), res, jsonOut)
+	if code == clikit.ExitOK && f.ExplicitAuth && assetprof.ShouldHintPasswordPrompt(effAuth, rt, jsonOut) {
+		assetprof.WritePasswordPromptNonTTYHint(rt, jsonOut)
+	}
+	return code
 }
 
-func prepareIdentityUpdateRequest(
+func executeIdentityUpdateEnroll(
+	ctx context.Context,
+	rt *clikit.Runtime,
+	clients clikit.EngineClients,
+	f assetprof.IdentityUpsertFlags,
+	identID inventory.IdentityID,
+	orig inventory.Identity,
+	effAuth assetprof.AuthMethodFlags,
+	jsonOut bool,
+) int {
+	if !orig.IsValid() {
+		return rt.Fail(clikit.ExitGeneral, jsonOut, domi18n.WrapSentinelDetail(engine.ErrNotFound, nil, "identity "+identID.String()))
+	}
+	if f.SyncNodeIDs {
+		flagB := "--auth-kind=password"
+		if f.Auth.Enroll {
+			flagB = "--enroll"
+		} else if strings.TrimSpace(f.Auth.Store) != "" {
+			flagB = "--store"
+		}
+		return rt.Fail(clikit.ExitUsage, jsonOut, i18n.EF(
+			clikit.ErrUsage, i18n.KeyCLIMutuallyExclusiveFlags,
+			i18n.Str("flag_a", "--sync-node-ids"), i18n.Str("flag_b", flagB),
+		))
+	}
+	return executeIdentityPasswordEnroll(ctx, rt, clients, f, identID, effAuth, true, jsonOut)
+}
+
+func loadIdentityForUpdate(
 	ctx context.Context,
 	client identityReadClient,
 	f assetprof.IdentityUpsertFlags,
 	identID inventory.IdentityID,
-) (engine.IdentityMutationRequest, error) {
+) (zero inventory.Identity, err error) {
 	orig, _, gErr := client.GetIdentity(ctx, identID, engine.InventoryQueryRequest{})
 	if gErr != nil {
 		if !errors.Is(gErr, engine.ErrNotFound) || !f.ExplicitUser {
-			return engine.IdentityMutationRequest{}, gErr
+			return zero, gErr
+		}
+		return zero, nil
+	}
+	return orig, nil
+}
+
+func executeIdentityPasswordEnroll(
+	ctx context.Context,
+	rt *clikit.Runtime,
+	clients clikit.EngineClients,
+	f assetprof.IdentityUpsertFlags,
+	identID inventory.IdentityID,
+	effAuth assetprof.AuthMethodFlags,
+	isUpdate bool,
+	jsonOut bool,
+) int {
+	vaultClient, err := clikit.RequireCap[vaultSagaClient](clients.Vault, "VaultSecretClient")
+	if err != nil {
+		return rt.Fail(clikit.ExitGeneral, jsonOut, err)
+	}
+	if !isUpdate {
+		if rc, ok := clikit.OptionalCap[identityReadClient](clients.Inventory); ok {
+			if existing, _, gErr := rc.GetIdentity(ctx, identID, engine.InventoryQueryRequest{}); gErr == nil && existing.IsValid() {
+				return rt.Fail(clikit.ExitGeneral, jsonOut, domi18n.EF(
+					engine.ErrAlreadyExists, domi18n.KeyCommonDuplicateItem,
+					domi18n.Str("kind", "identity"), domi18n.BoundStr("value", identID.String()),
+				))
+			}
 		}
 	}
-	return assetprof.BuildUpdateIdentityRequest(f, orig)
+	expRev, err := assetfmt.ParseOptionalRevision(f.ExpRevRaw)
+	if err != nil {
+		return rt.Fail(clikit.ExitUsage, jsonOut, err)
+	}
+	prompt, err := assetfmt.NewVaultSecretPrompt(i18n.KeyInteractVaultEnrollPassTitle, i18n.KeyInteractVaultEnrollPassPrompt, identID.String())
+	if err != nil {
+		return rt.Fail(clikit.ExitUsage, jsonOut, err)
+	}
+	var resolveOld engine.OldSecretRefsResolver
+	if isUpdate {
+		resolveOld = buildEnrollPasswordOldRefsResolver(identID)
+	}
+	req := engine.InteractiveVaultSagaRequest{
+		Prompt: prompt,
+		Saga: engine.VaultSagaRequest{
+			TargetStore:      strings.TrimSpace(effAuth.Store),
+			ResolveOldRefs:   resolveOld,
+			ExpectedRevision: expRev,
+			ScopeSummary:     "enroll password identity " + identID.String(),
+			MutateGraph: func(_ context.Context, snap engine.InventorySnapshot, newRef secret.Ref) (inventory.Graph, error) {
+				return mutateGraphForIdentityPassword(snap.Graph(), f, identID, newRef, isUpdate)
+			},
+		},
+	}
+	res, err := vaultClient.ExecuteVaultSagaInteractive(ctx, req)
+	return assetfmt.RenderSagaResult(rt, "enroll_password", res, err, jsonOut)
+}
+
+func mutateGraphForIdentityPassword(
+	g inventory.Graph,
+	f assetprof.IdentityUpsertFlags,
+	identID inventory.IdentityID,
+	newRef secret.Ref,
+	isUpdate bool,
+) (out inventory.Graph, err error) {
+	pwAuth, err := inventory.NewAuthPassword(newRef)
+	if err != nil {
+		return out, err
+	}
+	idents := g.Identities()
+	matchIdx := -1
+	for i, existing := range idents {
+		if existing.ID().Equal(identID) {
+			if !isUpdate {
+				return out, domi18n.EF(engine.ErrAlreadyExists, domi18n.KeyCommonDuplicateItem, domi18n.Str("kind", "identity"), domi18n.BoundStr("value", identID.String()))
+			}
+			matchIdx = i
+			break
+		}
+	}
+	if isUpdate && matchIdx < 0 {
+		return out, domi18n.WrapSentinelDetail(engine.ErrNotFound, nil, "identity "+identID.String())
+	}
+	var user option.Username
+	desc, tags := f.Desc, f.Tags
+	var syncSource algebraic.Option[inventory.SyncSource]
+	if matchIdx >= 0 {
+		orig := idents[matchIdx]
+		user, syncSource = orig.User(), orig.SyncSource()
+		if !f.ExplicitDesc {
+			desc = orig.Description()
+		}
+		if !f.ExplicitTags {
+			tags = orig.Tags()
+		}
+	}
+	if matchIdx < 0 || f.ExplicitUser {
+		parsedUser, uErr := option.ParseUsername(f.UserRaw)
+		if uErr != nil {
+			return out, i18n.WrapS(clikit.ErrUsage, uErr, i18n.KeyCLIInvalidFlagValue, i18n.Str("flag", "--user"), i18n.BoundStr("value", f.UserRaw))
+		}
+		user = parsedUser
+	}
+	ident, iErr := inventory.NewIdentity(inventory.IdentitySpec{
+		ID: identID, User: user, Auth: pwAuth, Description: desc, Tags: tags, SyncSource: syncSource,
+	})
+	if iErr != nil {
+		return out, domi18n.WrapSentinel(clikit.ErrUsage, iErr)
+	}
+	if matchIdx >= 0 {
+		idents[matchIdx] = ident
+	} else {
+		idents = append(idents, ident)
+	}
+	return inventory.NewGraph(inventory.GraphSpec{
+		Hosts:           g.Hosts(),
+		Identities:      idents,
+		Profiles:        g.Profiles(),
+		DefaultIdentity: g.DefaultIdentity(),
+		Nodes:           g.Nodes(),
+		KnownStores:     g.KnownStores(),
+	})
 }

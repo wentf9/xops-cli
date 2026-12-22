@@ -56,7 +56,7 @@ func RunHostsAdd(ctx context.Context, rt *clikit.Runtime, args []string, helpTex
 	}
 	initOpts := rt.EffectiveInitOptionsFromCommon(f.common)
 	return rt.WithEngine(ctx, initOpts, clikit.ExitGeneral, jsonOut, func(clients clikit.EngineClients) int {
-		return executeQuickAdd(ctx, rt, clients, draft, f.verify, jsonOut)
+		return executeQuickAdd(ctx, rt, clients, draft, f.auth, f.verify, jsonOut)
 	})
 }
 
@@ -71,30 +71,42 @@ func executeQuickAdd(
 	rt *clikit.Runtime,
 	clients clikit.EngineClients,
 	draft assetresolve.NodeUpsertDraft,
+	authFlags AuthMethodFlags,
 	verify bool,
 	jsonOut bool,
 ) int {
+	if draft.HasInlineIdentity && ShouldEnrollPasswordInteractive(authFlags, rt, jsonOut) {
+		return ExecuteNodeBundlePasswordEnroll(ctx, rt, clients, draft, BundleEnrollOptions{
+			TargetStore: authFlags.Store, Verify: verify, QuickAdd: true, JSONOut: jsonOut,
+		})
+	}
+	var code int
 	if verify {
 		pendingClient, err := clikit.RequireCap[assetresolve.PendingEnrollmentClient](clients.Inventory, "PendingEnrollmentClient")
 		if err != nil {
 			return rt.Fail(clikit.ExitGeneral, jsonOut, err)
 		}
-		return executeQuickAddVerify(ctx, rt, clients, pendingClient, draft, jsonOut)
+		code = executeQuickAddVerify(ctx, rt, clients, pendingClient, draft, jsonOut)
+	} else {
+		nodesClient, err := clikit.RequireCap[bundleUpsertClient](clients.Inventory, "NodeMutationClient")
+		if err != nil {
+			return rt.Fail(clikit.ExitGeneral, jsonOut, err)
+		}
+		readClient, _ := clikit.OptionalCap[assetresolve.InventoryReadClient](clients.Inventory)
+		req, err := assetresolve.PrepareBundleUpsertRequest(ctx, clients, readClient, draft, false)
+		if err != nil {
+			return failQuickAddErr(rt, jsonOut, err)
+		}
+		res, err := nodesClient.UpsertManagedNodeBundle(ctx, req)
+		if err != nil {
+			return failQuickAddEngineErr(rt, jsonOut, err)
+		}
+		code = renderQuickAddResult(rt, draft, res, jsonOut)
 	}
-	nodesClient, err := clikit.RequireCap[bundleUpsertClient](clients.Inventory, "NodeMutationClient")
-	if err != nil {
-		return rt.Fail(clikit.ExitGeneral, jsonOut, err)
+	if code == clikit.ExitOK && draft.HasInlineIdentity && ShouldHintPasswordPrompt(authFlags, rt, jsonOut) {
+		WritePasswordPromptNonTTYHint(rt, jsonOut)
 	}
-	readClient, _ := clikit.OptionalCap[assetresolve.InventoryReadClient](clients.Inventory)
-	req, err := assetresolve.PrepareBundleUpsertRequest(ctx, clients, readClient, draft, false)
-	if err != nil {
-		return failQuickAddErr(rt, jsonOut, err)
-	}
-	res, err := nodesClient.UpsertManagedNodeBundle(ctx, req)
-	if err != nil {
-		return failQuickAddEngineErr(rt, jsonOut, err)
-	}
-	return renderQuickAddResult(rt, draft, res, jsonOut)
+	return code
 }
 
 func executeQuickAddVerify(
@@ -447,6 +459,9 @@ func trimDerivedID(base, suffix string) string {
 func hasQuickAddInlineAuth(a AuthMethodFlags) bool {
 	return strings.TrimSpace(a.AuthKind) != "" ||
 		strings.TrimSpace(a.PassRefRaw) != "" ||
+		strings.TrimSpace(a.Store) != "" ||
+		a.PromptOnly ||
+		a.Enroll ||
 		strings.TrimSpace(a.Passphrase) != "" ||
 		strings.TrimSpace(a.KeyFP) != "" ||
 		strings.TrimSpace(a.AgentSpec) != "" ||

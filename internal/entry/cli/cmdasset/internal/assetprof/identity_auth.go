@@ -18,6 +18,9 @@ import (
 type AuthMethodFlags struct {
 	AuthKind   string
 	PassRefRaw string
+	Store      string
+	PromptOnly bool
+	Enroll     bool
 	KeyPaths   []string
 	CertPaths  []string
 	Passphrase string
@@ -107,6 +110,12 @@ func applyAuthMethodOccurrence(occ cliflag.Occurrence, auth *AuthMethodFlags, no
 		}
 	case "password-ref":
 		auth.PassRefRaw = occ.Value
+	case "store":
+		auth.Store = occ.Value
+	case "prompt-only":
+		auth.PromptOnly = occ.BoolVal
+	case "enroll":
+		auth.Enroll = occ.BoolVal
 	case "key-path":
 		auth.KeyPaths = append(auth.KeyPaths, occ.Value)
 	case "cert-path":
@@ -219,9 +228,16 @@ func resolveUpdatedIdentityUserAndAuth(f IdentityUpsertFlags, orig inventory.Ide
 	return user, auth, nil
 }
 
+func ResolveUpdatedAuthKind(a AuthMethodFlags, origAuth inventory.AuthMethod) string {
+	if trimmed := strings.ToLower(strings.TrimSpace(a.AuthKind)); trimmed != "" {
+		return trimmed
+	}
+	return inferUpdateAuthKind(a, origAuth)
+}
+
 func inferUpdateAuthKind(a AuthMethodFlags, origAuth inventory.AuthMethod) string {
 	switch {
-	case strings.TrimSpace(a.PassRefRaw) != "":
+	case strings.TrimSpace(a.PassRefRaw) != "" || strings.TrimSpace(a.Store) != "" || a.PromptOnly || a.Enroll:
 		return "password"
 	case len(a.KeyPaths) > 0 || len(a.CertPaths) > 0 || strings.TrimSpace(a.Passphrase) != "" || strings.TrimSpace(a.KeyFP) != "":
 		return "private_key"
@@ -241,8 +257,117 @@ func inferUpdateAuthKind(a AuthMethodFlags, origAuth inventory.AuthMethod) strin
 	}
 }
 
+func ValidateAuthMethodConflicts(f AuthMethodFlags) error {
+	hasRef := strings.TrimSpace(f.PassRefRaw) != ""
+	hasStore := strings.TrimSpace(f.Store) != ""
+	hasEnroll := f.Enroll
+	hasPromptOnly := f.PromptOnly
+	switch {
+	case hasRef && hasPromptOnly:
+		return i18n.EF(clikit.ErrUsage, i18n.KeyCLIMutuallyExclusiveFlags, i18n.Str("flag_a", "--password-ref"), i18n.Str("flag_b", "--prompt-only"))
+	case hasRef && hasStore:
+		return i18n.EF(clikit.ErrUsage, i18n.KeyCLIMutuallyExclusiveFlags, i18n.Str("flag_a", "--password-ref"), i18n.Str("flag_b", "--store"))
+	case hasRef && hasEnroll:
+		return i18n.EF(clikit.ErrUsage, i18n.KeyCLIMutuallyExclusiveFlags, i18n.Str("flag_a", "--password-ref"), i18n.Str("flag_b", "--enroll"))
+	case hasPromptOnly && hasStore:
+		return i18n.EF(clikit.ErrUsage, i18n.KeyCLIMutuallyExclusiveFlags, i18n.Str("flag_a", "--prompt-only"), i18n.Str("flag_b", "--store"))
+	case hasPromptOnly && hasEnroll:
+		return i18n.EF(clikit.ErrUsage, i18n.KeyCLIMutuallyExclusiveFlags, i18n.Str("flag_a", "--prompt-only"), i18n.Str("flag_b", "--enroll"))
+	default:
+		return validateCrossAuthFamilyConflicts(f)
+	}
+}
+
+func validateCrossAuthFamilyConflicts(f AuthMethodFlags) error {
+	pwFlag := firstPasswordGroupFlag(f)
+	pkFlag := firstPrivateKeyGroupFlag(f)
+	agentFlag := ""
+	if strings.TrimSpace(f.AgentSpec) != "" {
+		agentFlag = "--agent-spec"
+	}
+	switch {
+	case pwFlag != "" && pkFlag != "":
+		return i18n.EF(clikit.ErrUsage, i18n.KeyCLIMutuallyExclusiveFlags, i18n.Str("flag_a", pwFlag), i18n.Str("flag_b", pkFlag))
+	case pwFlag != "" && agentFlag != "":
+		return i18n.EF(clikit.ErrUsage, i18n.KeyCLIMutuallyExclusiveFlags, i18n.Str("flag_a", pwFlag), i18n.Str("flag_b", agentFlag))
+	case pkFlag != "" && agentFlag != "":
+		return i18n.EF(clikit.ErrUsage, i18n.KeyCLIMutuallyExclusiveFlags, i18n.Str("flag_a", pkFlag), i18n.Str("flag_b", agentFlag))
+	default:
+		return nil
+	}
+}
+
+func firstPasswordGroupFlag(f AuthMethodFlags) string {
+	if strings.TrimSpace(f.PassRefRaw) != "" {
+		return "--password-ref"
+	}
+	return firstPasswordOnlyFlag(f)
+}
+
+func firstPrivateKeyGroupFlag(f AuthMethodFlags) string {
+	switch {
+	case len(f.KeyPaths) > 0:
+		return "--key-path"
+	case len(f.CertPaths) > 0:
+		return "--cert-path"
+	case strings.TrimSpace(f.Passphrase) != "":
+		return "--passphrase-ref"
+	case strings.TrimSpace(f.KeyFP) != "":
+		return "--key-fingerprint"
+	default:
+		return ""
+	}
+}
+
+func ValidateAuthMethodFlags(f AuthMethodFlags) error {
+	if err := ValidateAuthMethodConflicts(f); err != nil {
+		return err
+	}
+	kind := strings.ToLower(strings.TrimSpace(f.AuthKind))
+	if flag := firstPasswordOnlyFlag(f); flag != "" && kind != "password" {
+		return i18n.EF(clikit.ErrUsage, i18n.KeyCLIHostsPasswordFlagRequiresPasswordAuth, i18n.Str("flag", flag))
+	}
+	return nil
+}
+
+func firstPasswordOnlyFlag(f AuthMethodFlags) string {
+	switch {
+	case f.PromptOnly:
+		return "--prompt-only"
+	case f.Enroll:
+		return "--enroll"
+	case strings.TrimSpace(f.Store) != "":
+		return "--store"
+	default:
+		return ""
+	}
+}
+
+func ShouldEnrollPasswordInteractive(f AuthMethodFlags, rt *clikit.Runtime, jsonOut bool) bool {
+	if strings.ToLower(strings.TrimSpace(f.AuthKind)) != "password" || strings.TrimSpace(f.PassRefRaw) != "" || f.PromptOnly {
+		return false
+	}
+	if f.Enroll || strings.TrimSpace(f.Store) != "" {
+		return true
+	}
+	return !jsonOut && rt.IsStdinTTY()
+}
+
+func ShouldHintPasswordPrompt(f AuthMethodFlags, rt *clikit.Runtime, jsonOut bool) bool {
+	if strings.ToLower(strings.TrimSpace(f.AuthKind)) != "password" || strings.TrimSpace(f.PassRefRaw) != "" || f.PromptOnly {
+		return false
+	}
+	if f.Enroll || strings.TrimSpace(f.Store) != "" {
+		return false
+	}
+	return !jsonOut && !rt.IsStdinTTY()
+}
+
 func BuildAuthMethod(f AuthMethodFlags) (inventory.AuthMethod, error) {
-	switch f.AuthKind {
+	if err := ValidateAuthMethodFlags(f); err != nil {
+		return nil, err
+	}
+	switch strings.ToLower(strings.TrimSpace(f.AuthKind)) {
 	case "agent":
 		var specOpt algebraic.Option[inventory.AgentSpec]
 		if strings.TrimSpace(f.AgentSpec) != "" {

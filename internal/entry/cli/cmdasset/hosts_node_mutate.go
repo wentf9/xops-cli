@@ -32,12 +32,39 @@ func runNodeUpsert(ctx context.Context, rt *clikit.Runtime, isUpdate bool, args 
 	if err != nil {
 		return rt.Fail(clikit.ExitUsage, jsonOut, err)
 	}
+	enrollInteractive := draft.HasInlineIdentity && assetprof.ShouldEnrollPasswordInteractive(f.Auth, rt, jsonOut)
+	if enrollInteractive && isUpdate && (draft.NewID.IsSome() || draft.SyncDerivedID) {
+		return rt.Fail(clikit.ExitUsage, jsonOut, i18n.EF(clikit.ErrUsage, i18n.KeyCLIHostsPasswordEnrollRenameConflict))
+	}
+	if enrollInteractive && isUpdate && draft.CascadeReferences {
+		flagB := "--auth-kind=password"
+		if f.Auth.Enroll {
+			flagB = "--enroll"
+		} else if strings.TrimSpace(f.Auth.Store) != "" {
+			flagB = "--store"
+		}
+		return rt.Fail(clikit.ExitUsage, jsonOut, i18n.EF(
+			clikit.ErrUsage, i18n.KeyCLIMutuallyExclusiveFlags,
+			i18n.Str("flag_a", "--cascade-refs"), i18n.Str("flag_b", flagB),
+		))
+	}
 	initOpts := rt.EffectiveInitOptionsFromCommon(f.Common)
 	return rt.WithEngine(ctx, initOpts, clikit.ExitGeneral, jsonOut, func(clients clikit.EngineClients) int {
-		if f.Verify || draft.HasBundle || (isUpdate && (draft.NewID.IsSome() || draft.SyncDerivedID)) {
-			return executeNodeBundleOrVerify(ctx, rt, clients, draft, isUpdate, f.Verify, jsonOut)
+		if enrollInteractive {
+			return assetprof.ExecuteNodeBundlePasswordEnroll(ctx, rt, clients, draft, assetprof.BundleEnrollOptions{
+				TargetStore: f.Auth.Store, IsUpdate: isUpdate, Verify: f.Verify, JSONOut: jsonOut,
+			})
 		}
-		return executeDirectNodeMutation(ctx, rt, clients, draft, isUpdate, jsonOut)
+		var code int
+		if f.Verify || draft.HasBundle || (isUpdate && (draft.NewID.IsSome() || draft.SyncDerivedID)) {
+			code = executeNodeBundleOrVerify(ctx, rt, clients, draft, isUpdate, f.Verify, jsonOut)
+		} else {
+			code = executeDirectNodeMutation(ctx, rt, clients, draft, isUpdate, jsonOut)
+		}
+		if code == clikit.ExitOK && draft.HasInlineIdentity && assetprof.ShouldHintPasswordPrompt(f.Auth, rt, jsonOut) {
+			assetprof.WritePasswordPromptNonTTYHint(rt, jsonOut)
+		}
+		return code
 	})
 }
 

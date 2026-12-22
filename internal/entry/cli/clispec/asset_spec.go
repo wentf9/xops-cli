@@ -115,6 +115,7 @@ func Vault() cliflag.CommandSpec {
 		leafCmd("enroll-password", nil,
 			boolFlag("replace"),
 			valFlag("id", "identity-id"),
+			valFlag("node", "node-id"),
 			valFlag("user"),
 			valFlag("ref"),
 			valFlag("store"),
@@ -215,6 +216,9 @@ func authMethodFlagDefs() []cliflag.FlagDef {
 	return []cliflag.FlagDef{
 		valFlag("auth-kind"),
 		valFlag("password-ref"),
+		valFlag("store"),
+		boolFlag("prompt-only"),
+		boolFlag("enroll"),
 		valFlag("key-path"),
 		valFlag("cert-path"),
 		valFlag("passphrase-ref"),
