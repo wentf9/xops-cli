@@ -165,6 +165,124 @@ func ApplyDeleteNode(g inventory.Graph, id inventory.NodeID, pruneOrphans bool, 
 	}, nil
 }
 
+func NormalizeBatchDeleteNodeIDs(ids []inventory.NodeID) ([]inventory.NodeID, error) {
+	if len(ids) == 0 {
+		return nil, domi18n.EF(invresolve.ErrInvalidRequest, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "NodeIDs"))
+	}
+	out := make([]inventory.NodeID, 0, len(ids))
+	for i, id := range ids {
+		if !id.IsValid() {
+			return nil, domi18n.EF(invresolve.ErrInvalidRequest, domi18n.KeyCommonIndexInvalid, domi18n.Str("field", "NodeIDs"), domi18n.Int("index", i))
+		}
+		out = append(out, id)
+	}
+	slices.SortFunc(out, inventory.NodeID.Compare)
+	return slices.CompactFunc(out, inventory.NodeID.Equal), nil
+}
+
+func ApplyBatchDeleteNodes(g inventory.Graph, ids []inventory.NodeID, pruneOrphans bool, guard GuardInput) (MutationOutcome, error) {
+	uniqueIDs, err := NormalizeBatchDeleteNodeIDs(ids)
+	if err != nil {
+		return MutationOutcome{}, err
+	}
+	if err := CheckAffectedNodeIDsGuard(uniqueIDs, guard); err != nil {
+		return MutationOutcome{}, err
+	}
+	deleteSet := make(map[inventory.NodeID]bool, len(uniqueIDs))
+	for _, id := range uniqueIDs {
+		if err := CheckDeleteNodeGuards(g, id, guard); err != nil {
+			return MutationOutcome{}, err
+		}
+		deleteSet[id] = true
+	}
+	nextNodes, removed, foundSet := partitionNodesForDelete(g.Nodes(), deleteSet)
+	for _, id := range uniqueIDs {
+		if !foundSet[id] {
+			return MutationOutcome{}, domi18n.WrapSentinelDetail(invresolve.ErrAssetNotFound, nil, "node "+id.String())
+		}
+	}
+	for _, id := range uniqueIDs {
+		if refs := filterExternalNodeRefs(g.FindNodeReferences(id), deleteSet); len(refs) > 0 {
+			return MutationOutcome{}, invresolve.NewAssetReferencedError("node", id.String(), refs)
+		}
+	}
+	hosts, idents, profiles, defIdent := g.Hosts(), g.Identities(), g.Profiles(), g.DefaultIdentity()
+	var oldRefs []secret.Ref
+	for _, rem := range removed {
+		oldRefs = append(oldRefs, invresolve.NodePrivSecretRefs(rem)...)
+	}
+	if pruneOrphans {
+		hosts, idents, oldRefs = pruneDeletedNodesOrphans(g, removed, hosts, idents, nextNodes, profiles, defIdent, oldRefs)
+	}
+	return MutationOutcome{
+		Hosts: hosts, Idents: idents, Profiles: profiles, DefaultIdentity: defIdent,
+		Nodes: nextNodes, OldRefs: invresolve.DedupSortedRefs(oldRefs),
+	}, nil
+}
+
+func partitionNodesForDelete(
+	existing []inventory.Node,
+	deleteSet map[inventory.NodeID]bool,
+) (nextNodes, removed []inventory.Node, foundSet map[inventory.NodeID]bool) {
+	nextNodes = make([]inventory.Node, 0, len(existing))
+	removed = make([]inventory.Node, 0, len(deleteSet))
+	foundSet = make(map[inventory.NodeID]bool, len(deleteSet))
+	for _, n := range existing {
+		if deleteSet[n.ID()] {
+			removed = append(removed, n)
+			foundSet[n.ID()] = true
+			continue
+		}
+		nextNodes = append(nextNodes, n)
+	}
+	return nextNodes, removed, foundSet
+}
+
+func filterExternalNodeRefs(refs []inventory.AssetReference, deleteSet map[inventory.NodeID]bool) []inventory.AssetReference {
+	if len(refs) == 0 {
+		return nil
+	}
+	var kept []inventory.AssetReference
+	for _, ref := range refs {
+		if ref.FromNode.IsValid() && deleteSet[ref.FromNode] {
+			continue
+		}
+		kept = append(kept, ref)
+	}
+	return kept
+}
+
+func pruneDeletedNodesOrphans(
+	g inventory.Graph,
+	removed []inventory.Node,
+	hosts []inventory.Host,
+	idents []inventory.Identity,
+	nextNodes []inventory.Node,
+	profiles []inventory.Profile,
+	defIdent algebraic.Option[inventory.IdentityID],
+	oldRefs []secret.Ref,
+) ([]inventory.Host, []inventory.Identity, []secret.Ref) {
+	prunedHosts := make(map[inventory.HostID]bool, len(removed))
+	prunedIdents := make(map[inventory.IdentityID]bool, len(removed))
+	for _, rem := range removed {
+		hostID := rem.HostRef()
+		if !prunedHosts[hostID] && !anyNodeUsesHost(nextNodes, hostID) {
+			prunedHosts[hostID] = true
+		}
+		if remIdentID, hasIdent := rem.IdentityRef().Get(); hasIdent && !prunedIdents[remIdentID] && !isIdentityStillInUse(remIdentID, nextNodes, profiles, defIdent) {
+			prunedIdents[remIdentID] = true
+			oldRefs = append(oldRefs, invresolve.SecretRefsForIdentity(g, remIdentID)...)
+		}
+	}
+	if len(prunedHosts) > 0 {
+		hosts = slices.DeleteFunc(hosts, func(h inventory.Host) bool { return prunedHosts[h.ID()] })
+	}
+	if len(prunedIdents) > 0 {
+		idents = slices.DeleteFunc(idents, func(i inventory.Identity) bool { return prunedIdents[i.ID()] })
+	}
+	return hosts, idents, oldRefs
+}
+
 func pruneDeletedNodeOrphans(
 	g inventory.Graph,
 	rem inventory.Node,

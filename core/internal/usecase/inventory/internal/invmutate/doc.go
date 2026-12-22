@@ -139,6 +139,17 @@ type (
 		Approver                                        ports.ApprovalPort
 		OperationStream                                 *events.OperationStream
 	}
+	BatchDeleteNodesRequest struct {
+		IDs                                             []inventory.NodeID
+		ExpectedRevision                                algebraic.Option[ports.Revision]
+		PruneOrphanedEntities                           bool
+		DeleteUnusedSecrets, RequireSecretsUnreferenced bool
+		ExtraPending                                    []inventory.PendingSecretRef
+		ScopeSummary                                    string
+		Risk                                            algebraic.Option[security.RiskLevel]
+		Approver                                        ports.ApprovalPort
+		OperationStream                                 *events.OperationStream
+	}
 	ImportSourceRequest struct {
 		Format, SourceName   string
 		Reader               io.Reader

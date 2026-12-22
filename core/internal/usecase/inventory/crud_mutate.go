@@ -3,6 +3,7 @@ package inventory
 import (
 	"context"
 	"slices"
+	"strconv"
 
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
 	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
@@ -26,6 +27,7 @@ type (
 	SetDefaultIdentityRequest = invmutate.SetDefaultIdentityRequest
 	NodeMutationRequest       = invmutate.NodeMutationRequest
 	DeleteNodeRequest         = invmutate.DeleteNodeRequest
+	BatchDeleteNodesRequest   = invmutate.BatchDeleteNodesRequest
 	NodeRenameRecord          = invmutate.NodeRenameRecord
 	MutationWarning           = invmutate.MutationWarning
 	RenameNodeRequest         = invmutate.RenameNodeRequest
@@ -272,6 +274,47 @@ func (s *Service) DeleteNode(ctx context.Context, req DeleteNodeRequest) (Mutati
 		requireSecretsUnref: req.RequireSecretsUnreferenced, extraPending: req.ExtraPending, risk: req.Risk, approver: req.Approver, stream: req.OperationStream,
 		mutate: func(g inventory.Graph, guard invmutate.GuardInput) (casMutationOutcome, error) {
 			return invmutate.ApplyDeleteNode(g, req.ID, req.PruneOrphanedEntities, guard)
+		},
+	})
+}
+
+func (s *Service) BatchDeleteNodes(ctx context.Context, req BatchDeleteNodesRequest) (MutationResult, error) {
+	uniqueIDs, err := invmutate.NormalizeBatchDeleteNodeIDs(req.IDs)
+	if err != nil {
+		closeIfNonNil(req.OperationStream)
+		return MutationResult{}, err
+	}
+	if err := s.requireStoreAndGate(ctx, req.Risk); err != nil {
+		closeIfNonNil(req.OperationStream)
+		return MutationResult{}, err
+	}
+	rawIDs := make([]string, len(uniqueIDs))
+	for i, id := range uniqueIDs {
+		rawIDs[i] = id.String()
+	}
+	effRisk := credential.EnforceMinRisk(security.RiskModerate, req.Risk)
+	boundIDs, total, truncated := invmutate.SelectNodeIDsForGate(rawIDs, s.gate.Policy(), effRisk, invmutate.DefaultMaxImportBoundNodeIDs)
+	target := credential.SingleNodeGateTarget(boundIDs[0])
+	if len(boundIDs) > 1 {
+		target = credential.MultiNodeGateTarget(boundIDs...)
+	}
+	return s.runCASMutation(ctx, casMutationSpec{
+		valid: true, label: "NodeIDs", action: "batch_delete_nodes", target: target, targetID: strconv.Itoa(len(uniqueIDs)) + " nodes",
+		buildParams: func() (map[string]string, error) {
+			params, pErr := invmutate.BatchDeleteNodesGateParams(uniqueIDs, req)
+			if pErr != nil {
+				return nil, pErr
+			}
+			if truncated {
+				params["affected_node_count"] = strconv.Itoa(total)
+				params["node_ids_truncated"] = "true"
+			}
+			return params, nil
+		},
+		sum: req.ScopeSummary, expectedRevision: req.ExpectedRevision, gcSecrets: req.DeleteUnusedSecrets,
+		requireSecretsUnref: req.RequireSecretsUnreferenced, extraPending: req.ExtraPending, risk: req.Risk, approver: req.Approver, stream: req.OperationStream,
+		mutate: func(g inventory.Graph, guard invmutate.GuardInput) (casMutationOutcome, error) {
+			return invmutate.ApplyBatchDeleteNodes(g, uniqueIDs, req.PruneOrphanedEntities, guard)
 		},
 	})
 }

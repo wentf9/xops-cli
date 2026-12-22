@@ -227,6 +227,35 @@ func (f *InventoryFacade) DeleteNode(ctx context.Context, req DeleteAssetRequest
 	})
 }
 
+func (f *InventoryFacade) BatchDeleteNodes(ctx context.Context, req BatchDeleteNodesRequest) (MutationResult, error) {
+	e := f.engine()
+	return runOpStream(e, ctx, req.OperationStream, func(c context.Context) (MutationResult, error) {
+		if len(req.IDs) == 0 {
+			return algebraic.Zero[MutationResult](), domi18n.EF(ErrInvalidRequest, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "IDs"))
+		}
+		ids := make([]inventory.NodeID, 0, len(req.IDs))
+		for _, raw := range req.IDs {
+			id, err := inventory.ParseNodeID(raw)
+			if err != nil {
+				return algebraic.Zero[MutationResult](), domi18n.WrapSentinel(ErrInvalidRequest, err)
+			}
+			ids = append(ids, id)
+		}
+		return e.inventory.BatchDeleteNodes(c, ucinv.BatchDeleteNodesRequest{
+			IDs:                        ids,
+			ExpectedRevision:           req.ExpectedRevision,
+			DeleteUnusedSecrets:        req.DeleteUnusedSecrets,
+			RequireSecretsUnreferenced: req.RequireSecretsUnreferenced,
+			PruneOrphanedEntities:      req.PruneOrphanedEntities,
+			ExtraPending:               req.ExtraPending,
+			ScopeSummary:               req.ScopeSummary,
+			Risk:                       req.Risk,
+			Approver:                   req.Approver,
+			OperationStream:            req.OperationStream,
+		})
+	})
+}
+
 func (f *InventoryFacade) ValidateDAG(ctx context.Context, req InventoryQueryRequest) (inventory.DAGReport, error) {
 	return callInv(f.engine(), ctx, req.OperationStream, (*ucinv.Service).ValidateDAG, req)
 }

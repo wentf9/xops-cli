@@ -44,6 +44,15 @@ type (
 		PruneOrphanedEntities                           bool
 		ExtraPending                                    []inventory.PendingSecretRef
 	}
+	BatchDeleteNodesRequest struct {
+		CallOptions
+		IDs                                             []string
+		ScopeSummary                                    string
+		ExpectedRevision                                algebraic.Option[ports.Revision]
+		DeleteUnusedSecrets, RequireSecretsUnreferenced bool
+		PruneOrphanedEntities                           bool
+		ExtraPending                                    []inventory.PendingSecretRef
+	}
 	ImportRequest struct {
 		CallOptions
 		Format, SourceName, ScopeSummary string

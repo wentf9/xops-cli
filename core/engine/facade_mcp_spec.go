@@ -13,6 +13,7 @@ type (
 	TargetInput                   = engineutil.TargetInput
 	CallOptions                   = engineutil.CallOptions
 	DeleteAssetRequest            = engineutil.DeleteAssetRequest
+	BatchDeleteNodesRequest       = engineutil.BatchDeleteNodesRequest
 	ImportRequest                 = engineutil.ImportRequest
 	ProbePendingEnrollmentRequest = engineutil.ProbePendingEnrollmentRequest
 	PrivilegeExecRequest          = engineutil.PrivilegeExecRequest

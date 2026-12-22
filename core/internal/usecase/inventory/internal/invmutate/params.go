@@ -145,6 +145,28 @@ func DeleteNodeGateParams(req DeleteNodeRequest) (map[string]string, error) {
 	}, nil
 }
 
+func BatchDeleteNodesGateParams(ids []inventory.NodeID, req BatchDeleteNodesRequest) (map[string]string, error) {
+	rawIDs := make([]string, len(ids))
+	for i, id := range ids {
+		rawIDs[i] = id.String()
+	}
+	dig, err := CanonicalPayloadDigest(rawIDs)
+	if err != nil {
+		return nil, err
+	}
+	p := map[string]string{
+		"node_count":                   strconv.Itoa(len(rawIDs)),
+		"prune_orphaned_entities":      strconv.FormatBool(req.PruneOrphanedEntities),
+		"delete_unused_secrets":        strconv.FormatBool(req.DeleteUnusedSecrets),
+		"require_secrets_unreferenced": strconv.FormatBool(req.RequireSecretsUnreferenced),
+		"payload_digest":               dig,
+	}
+	if len(rawIDs) <= DefaultMaxImportBoundNodeIDs {
+		p["node_ids"] = strings.Join(rawIDs, ",")
+	}
+	return p, nil
+}
+
 func BundleGateParams(req invresolve.UpsertManagedNodeBundleRequest) (map[string]string, error) {
 	dig, err := CanonicalPayloadDigest(struct {
 		Host     inventory.Host                       `json:"host"`
