@@ -14,15 +14,17 @@ import (
 )
 
 type PreparedImportSource struct {
-	Bundle         inventory.ImportBundle
-	SyncMode       inventory.ImportSyncMode
-	SyncScope      algebraic.Option[inventory.SyncScope]
-	MergePolicy    algebraic.Option[inventory.ImportMergePolicy]
-	FollowIncludes bool
-	SymlinkPolicy  pathalg.SymlinkPolicy
-	Format         string
-	SourceName     string
-	FilePath       string
+	Bundle               inventory.ImportBundle
+	SyncMode             inventory.ImportSyncMode
+	SyncScope            algebraic.Option[inventory.SyncScope]
+	MergePolicy          algebraic.Option[inventory.ImportMergePolicy]
+	FollowIncludes       bool
+	SymlinkPolicy        pathalg.SymlinkPolicy
+	IgnoreUnknownColumns bool
+	ColumnMap            map[string]string
+	Format               string
+	SourceName           string
+	FilePath             string
 }
 
 func ValidateImportRequest(req ImportSourceRequest, expRev algebraic.Option[ports.Revision], strictAgentOrMCP bool) (inventory.ImportSyncMode, error) {
@@ -38,6 +40,16 @@ func ValidateImportRequest(req ImportSourceRequest, expRev algebraic.Option[port
 			return inventory.ImportSyncInvalid, domi18n.EF(gate.ErrAuthorizationDenied, domi18n.KeyUCInvSyncPruneForbidden)
 		}
 	}
+	if req.Bundle.IsSome() && (req.IgnoreUnknownColumns || len(req.ColumnMap) > 0) {
+		return inventory.ImportSyncInvalid, domi18n.EF(invresolve.ErrInvalidRequest, domi18n.KeyCommonMutuallyExclusive,
+			domi18n.Str("first", "Bundle"), domi18n.Str("second", "IgnoreUnknownColumns/ColumnMap"))
+	}
+	if _, err := ports.NewTabularImportOptions(ports.TabularImportOptionsSpec{
+		IgnoreUnknownColumns: req.IgnoreUnknownColumns,
+		ColumnMap:            req.ColumnMap,
+	}); err != nil {
+		return inventory.ImportSyncInvalid, domi18n.WrapSentinel(invresolve.ErrInvalidRequest, err)
+	}
 	return invresolve.ValidateImportSource(invresolve.ImportSourceSpec{
 		Format: req.Format, HasReader: req.Reader != nil, FilePath: req.FilePath,
 		FollowIncludes: req.FollowIncludes, SymlinkPolicy: req.SymlinkPolicy, SyncMode: mode, SyncScope: req.SyncScope,
@@ -51,9 +63,17 @@ func ResolveImportBundle(
 	req ImportSourceRequest,
 	mode inventory.ImportSyncMode,
 ) (PreparedImportSource, error) {
+	tabOpts, err := ports.NewTabularImportOptions(ports.TabularImportOptionsSpec{
+		IgnoreUnknownColumns: req.IgnoreUnknownColumns,
+		ColumnMap:            req.ColumnMap,
+	})
+	if err != nil {
+		return PreparedImportSource{}, domi18n.WrapSentinel(invresolve.ErrInvalidRequest, err)
+	}
 	prep := PreparedImportSource{
 		SyncMode: mode, SyncScope: req.SyncScope, MergePolicy: req.MergePolicy,
 		FollowIncludes: req.FollowIncludes, SymlinkPolicy: req.SymlinkPolicy,
+		IgnoreUnknownColumns: tabOpts.IgnoreUnknownColumns(), ColumnMap: tabOpts.ColumnMap(),
 		Format: strings.ToLower(strings.TrimSpace(req.Format)), SourceName: req.SourceName,
 	}
 	if b, ok := req.Bundle.Get(); ok {
@@ -64,7 +84,7 @@ func ResolveImportBundle(
 	if !ok {
 		return PreparedImportSource{}, domi18n.EF(invresolve.ErrUnknownImportFormat, domi18n.KeyUCInvUnknownImportFmtVal, domi18n.BoundStr("format", prep.Format))
 	}
-	bundle, err := loadBundleFromImporter(ctx, imp, req, &prep)
+	bundle, err := loadBundleFromImporter(ctx, imp, req, tabOpts, &prep)
 	if err != nil {
 		return PreparedImportSource{}, err
 	}
@@ -75,14 +95,20 @@ func ResolveImportBundle(
 	return prep, nil
 }
 
-func loadBundleFromImporter(ctx context.Context, imp ports.FormatImporter, req ImportSourceRequest, prep *PreparedImportSource) (inventory.ImportBundle, error) {
+func loadBundleFromImporter(
+	ctx context.Context,
+	imp ports.FormatImporter,
+	req ImportSourceRequest,
+	tabOpts ports.TabularImportOptions,
+	prep *PreparedImportSource,
+) (inventory.ImportBundle, error) {
 	fp, hasFile := req.FilePath.Get()
 	if !hasFile {
 		streamSource := ""
 		if sc, ok := prep.SyncScope.Get(); ok {
 			streamSource = sc.SourceKey()
 		}
-		return imp.Import(ctx, streamSource, req.Reader)
+		return ports.ImportWithTabularOptions(ctx, imp, streamSource, req.Reader, tabOpts)
 	}
 	prep.FilePath = fp.String()
 	syncKey := ""
@@ -102,5 +128,5 @@ func loadBundleFromImporter(ctx context.Context, imp ports.FormatImporter, req I
 	if err != nil {
 		return algebraic.Zero[inventory.ImportBundle](), domi18n.WrapSentinel(invresolve.ErrInvalidRequest, err)
 	}
-	return ports.ImportFromFile(ctx, imp, fp, fileOpts)
+	return ports.ImportFileWithTabularOptions(ctx, imp, fp, fileOpts, tabOpts)
 }

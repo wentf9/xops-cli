@@ -1,8 +1,10 @@
 package assetfmt
 
 import (
+	"encoding/csv"
 	"fmt"
 	"io"
+	"slices"
 	"strings"
 
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
@@ -178,7 +180,10 @@ func DetectImportFormatFromPath(rawPath string) string {
 }
 
 func DetectImportFormatFromContent(raw []byte) string {
-	text := strings.TrimPrefix(string(raw), "\xef\xbb\xbf")
+	text, ok := engine.DecodeImportSample(raw)
+	if !ok {
+		return ""
+	}
 	lines := strings.Split(text, "\n")
 	checked := 0
 	for _, line := range lines {
@@ -186,8 +191,10 @@ func DetectImportFormatFromContent(raw []byte) string {
 		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
 			continue
 		}
-		if checked == 0 && looksLikeCSVHeaderLine(trimmed) {
-			return "csv"
+		if checked < 10 {
+			if cells, err := parseCSVHeaderCells(trimmed); err == nil && looksLikeCSVHeaderCells(cells) {
+				return "csv"
+			}
 		}
 		if looksLikeOpenSSHDirective(trimmed) {
 			return "openssh"
@@ -200,26 +207,31 @@ func DetectImportFormatFromContent(raw []byte) string {
 	return ""
 }
 
-func looksLikeCSVHeaderLine(line string) bool {
+func parseCSVHeaderCells(line string) ([]string, error) {
 	if !strings.Contains(line, ",") {
-		return false
+		return nil, nil
 	}
-	cells := strings.Split(line, ",")
+	cr := csv.NewReader(strings.NewReader(line))
+	cr.FieldsPerRecord = -1
+	cr.TrimLeadingSpace = true
+	return cr.Read()
+}
+
+func looksLikeCSVHeaderCells(cells []string) bool {
 	if len(cells) < 2 {
 		return false
 	}
+	if looksLikeOpenSSHDirective(strings.TrimSpace(cells[0])) {
+		return false
+	}
+	knownNames := i18n.TableAllKnownHeaderNames()
 	known := 0
 	for _, c := range cells {
-		col := strings.ToLower(strings.Trim(strings.TrimSpace(c), `"`))
-		if col == "" || strings.ContainsAny(col, " \t") {
-			return false
+		col := strings.ToLower(strings.TrimSpace(c))
+		if col == "" {
+			continue
 		}
-		switch col {
-		case "name", "alias", "id", "node", "node_id",
-			"host", "address", "hostname", "port",
-			"user", "username", "key_path", "key_paths", "identity_file",
-			"cert_path", "cert_paths", "certificate_file",
-			"proxy_jump", "jump", "aliases", "tags", "description", "desc":
+		if slices.Contains(knownNames, col) {
 			known++
 		}
 	}

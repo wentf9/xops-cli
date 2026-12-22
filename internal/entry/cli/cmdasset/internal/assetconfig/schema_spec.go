@@ -1,5 +1,7 @@
 package assetconfig
 
+import "github.com/wentf9/xops-cli/internal/i18n"
+
 type ConfigCSVColumnSpec struct {
 	Name        string   `json:"name"`
 	Aliases     []string `json:"aliases,omitzero"`
@@ -18,39 +20,40 @@ func ConfigCSVSchemaDescriptor() map[string]any {
 		"header_case_sensitive": false,
 		"comment_prefix":        "#",
 		"multi_value_delimiter": ";",
-		"headerless_columns":    []string{"alias", "address", "port", "user"},
+		"headerless_columns":    []string{"alias", "host", "port", "user"},
 		"columns": []ConfigCSVColumnSpec{
 			{
-				Name:        "name",
-				Aliases:     []string{"alias", "id", "node", "node_id"},
-				Required:    true,
+				Name:        i18n.TableColumnCanonical(i18n.KeyHostStoreTableAliasName),
+				Aliases:     i18n.TableColumnAliases(i18n.KeyHostStoreTableAliasName),
+				Required:    false,
 				Type:        "string",
-				Description: "Unique node identifier / primary alias",
+				Description: "Unique node identifier / primary alias (auto-derived from host with a warning when omitted in headered mode)",
 			},
 			{
-				Name:        "host",
-				Aliases:     []string{"address", "hostname"},
+				Name:        i18n.TableColumnCanonical(i18n.KeyHostStoreTableAliasHost),
+				Aliases:     i18n.TableColumnAliases(i18n.KeyHostStoreTableAliasHost),
 				Required:    true,
 				Type:        "string",
-				Description: "Target hostname, IPv4, or IPv6 address",
+				Description: "Target hostname, IPv4, IPv6, or host:port (port extracted when port column is empty)",
 			},
 			{
-				Name:        "user",
-				Aliases:     []string{"username"},
+				Name:        i18n.TableColumnCanonical(i18n.KeyHostStoreTableAliasUser),
+				Aliases:     i18n.TableColumnAliases(i18n.KeyHostStoreTableAliasUser),
 				Required:    true,
 				Type:        "string",
 				Description: "SSH login username",
 			},
 			{
-				Name:        "port",
+				Name:        i18n.TableColumnCanonical(i18n.KeyHostStoreTableAliasPort),
+				Aliases:     i18n.TableColumnAliases(i18n.KeyHostStoreTableAliasPort),
 				Required:    false,
 				Type:        "integer",
 				Default:     "22",
-				Description: "SSH port number (1..65535)",
+				Description: "SSH port number (1..65535; accepts integer float tail like 22.0)",
 			},
 			{
-				Name:        "key_path",
-				Aliases:     []string{"key_paths", "identity_file"},
+				Name:        i18n.TableColumnCanonical(i18n.KeyHostStoreTableAliasKeyPath),
+				Aliases:     i18n.TableColumnAliases(i18n.KeyHostStoreTableAliasKeyPath),
 				Required:    false,
 				Type:        "string",
 				MultiValue:  true,
@@ -58,8 +61,8 @@ func ConfigCSVSchemaDescriptor() map[string]any {
 				Description: "Private key file paths separated by ';'; empty uses SSH agent",
 			},
 			{
-				Name:        "cert_path",
-				Aliases:     []string{"cert_paths", "certificate_file"},
+				Name:        i18n.TableColumnCanonical(i18n.KeyHostStoreTableAliasCertPath),
+				Aliases:     i18n.TableColumnAliases(i18n.KeyHostStoreTableAliasCertPath),
 				Required:    false,
 				Type:        "string",
 				MultiValue:  true,
@@ -67,14 +70,15 @@ func ConfigCSVSchemaDescriptor() map[string]any {
 				Description: "SSH certificate file paths separated by ';'; requires key_path",
 			},
 			{
-				Name:        "proxy_jump",
-				Aliases:     []string{"jump"},
+				Name:        i18n.TableColumnCanonical(i18n.KeyHostStoreTableAliasProxyJump),
+				Aliases:     i18n.TableColumnAliases(i18n.KeyHostStoreTableAliasProxyJump),
 				Required:    false,
 				Type:        "string",
 				Description: "Comma-separated ProxyJump chain (e.g. bastion or hop1,hop2)",
 			},
 			{
-				Name:        "aliases",
+				Name:        i18n.TableColumnCanonical(i18n.KeyHostStoreTableAliasAliases),
+				Aliases:     i18n.TableColumnAliases(i18n.KeyHostStoreTableAliasAliases),
 				Required:    false,
 				Type:        "string",
 				MultiValue:  true,
@@ -82,25 +86,23 @@ func ConfigCSVSchemaDescriptor() map[string]any {
 				Description: "Additional node aliases separated by ';'",
 			},
 			{
-				Name:        "tags",
+				Name:        i18n.TableColumnCanonical(i18n.KeyHostStoreTableAliasTags),
+				Aliases:     i18n.TableColumnAliases(i18n.KeyHostStoreTableAliasTags),
 				Required:    false,
 				Type:        "string",
 				MultiValue:  true,
-				Delimiter:   ";",
-				Description: "Node tags separated by ';'",
+				Delimiter:   "; or ,",
+				Description: "Node tags separated by ';' or ','",
 			},
 			{
-				Name:        "description",
-				Aliases:     []string{"desc"},
+				Name:        i18n.TableColumnCanonical(i18n.KeyHostStoreTableAliasDescription),
+				Aliases:     i18n.TableColumnAliases(i18n.KeyHostStoreTableAliasDescription),
 				Required:    false,
 				Type:        "string",
 				Description: "Human-readable node description",
 			},
 		},
-		"forbidden_columns": []string{
-			"password", "passwd", "pass", "passphrase", "secret", "token",
-			"private_key", "key_content", "totp_secret", "sudo_password", "privilege_password",
-		},
+		"forbidden_columns": i18n.TableAllForbiddenColumns(),
 		"example": "name,host,port,user,key_path,tags,aliases\n" +
 			"web-01,192.0.2.10,22,deploy,~/.ssh/id_ed25519,prod;web,web;app1\n" +
 			"db-01,192.0.2.20,2222,ops,,prod;db,primary-db\n",

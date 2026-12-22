@@ -1,13 +1,18 @@
 package engine
 
 import (
+	"bytes"
 	"context"
+	"encoding/binary"
+	"unicode/utf16"
+	"unicode/utf8"
 
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
 	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
 	"github.com/wentf9/xops-cli/core/domain/inventory"
 	"github.com/wentf9/xops-cli/core/domain/secret"
 	"github.com/wentf9/xops-cli/core/events"
+	"github.com/wentf9/xops-cli/core/internal/foundation/textcodec"
 	ucinv "github.com/wentf9/xops-cli/core/internal/usecase/inventory"
 )
 
@@ -252,8 +257,88 @@ func toImportSourceReq(req ImportRequest) ucinv.ImportSourceRequest {
 		Format: req.Format, SourceName: req.SourceName, Reader: req.Reader,
 		FilePath: req.FilePath, FollowIncludes: req.FollowIncludes, SymlinkPolicy: req.SymlinkPolicy,
 		SyncMode: req.SyncMode, SyncScope: req.SyncScope, MergePolicy: req.MergePolicy,
-		Bundle: req.Bundle, Risk: req.Risk, Approver: req.Approver, OperationStream: req.OperationStream,
+		Bundle: req.Bundle, IgnoreUnknownColumns: req.IgnoreUnknownColumns, ColumnMap: req.ColumnMap,
+		Risk: req.Risk, Approver: req.Approver, OperationStream: req.OperationStream,
 	}
+}
+
+// DecodeImportSample decodes a bounded import sniff sample from UTF-8, UTF-8-BOM,
+// UTF-16LE/BE-BOM, or strict GB18030/GBK (tolerating a truncated trailing multibyte sequence).
+func DecodeImportSample(raw []byte) (string, bool) {
+	if len(raw) == 0 {
+		return "", true
+	}
+	if bytes.HasPrefix(raw, []byte{0xEF, 0xBB, 0xBF}) {
+		return decodeSampleUTF8Only(raw[3:])
+	}
+	if bytes.HasPrefix(raw, []byte{0xFF, 0xFE}) {
+		return decodeSampleUTF16(raw[2:], binary.LittleEndian)
+	}
+	if bytes.HasPrefix(raw, []byte{0xFE, 0xFF}) {
+		return decodeSampleUTF16(raw[2:], binary.BigEndian)
+	}
+	return decodeSampleUTF8OrGB(raw)
+}
+
+func decodeSampleUTF8Only(raw []byte) (string, bool) {
+	if bytes.IndexByte(raw, 0) >= 0 {
+		return "", false
+	}
+	if utf8.Valid(raw) {
+		return string(raw), true
+	}
+	maxDrop := min(utf8.UTFMax-1, len(raw)-1)
+	for drop := 1; drop <= maxDrop; drop++ {
+		cut := len(raw) - drop
+		if utf8.RuneStart(raw[cut]) && !utf8.FullRune(raw[cut:]) && utf8.Valid(raw[:cut]) {
+			return string(raw[:cut]), true
+		}
+	}
+	return "", false
+}
+
+func decodeSampleUTF8OrGB(raw []byte) (string, bool) {
+	if bytes.IndexByte(raw, 0) >= 0 {
+		return "", false
+	}
+	if utf8.Valid(raw) {
+		return string(raw), true
+	}
+	res := textcodec.DecodeWirePrefix(raw)
+	if res.Lossy {
+		return "", false
+	}
+	return res.Text, true
+}
+
+func decodeSampleUTF16(payload []byte, bo binary.ByteOrder) (string, bool) {
+	if len(payload)%2 != 0 {
+		if len(payload) < 2 {
+			return "", false
+		}
+		payload = payload[:len(payload)-1]
+	}
+	var out []byte
+	for i := 0; i < len(payload); i += 2 {
+		u := bo.Uint16(payload[i:])
+		if u == 0 {
+			return "", false
+		}
+		r := rune(u)
+		if utf16.IsSurrogate(r) {
+			if i+2 >= len(payload) {
+				break
+			}
+			dec := utf16.DecodeRune(r, rune(bo.Uint16(payload[i+2:])))
+			if dec == utf8.RuneError {
+				return "", false
+			}
+			r = dec
+			i += 2
+		}
+		out = utf8.AppendRune(out, r)
+	}
+	return string(out), true
 }
 
 func (f *InventoryFacade) EnrollEncryptedPrivateKeyIdentity(ctx context.Context, req EnrollEncryptedPrivateKeyRequest) (EnrollEncryptedPrivateKeyResult, error) {

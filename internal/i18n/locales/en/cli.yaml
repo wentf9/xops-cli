@@ -526,25 +526,31 @@ cli.config.import_dryrun_summary: "{label} dry-run ({format}) rev={revision}: ad
 cli.config.schema.csv: |
   XOps CSV Inventory Import Schema (format: csv)
 
-  Required Columns (case-insensitive header, any order):
-    name          aliases: alias, id, node, node_id       Unique node ID / primary alias
-    host          aliases: address, hostname              Hostname, IPv4, or IPv6 address
-    user          aliases: username                       SSH login username
+  Required Columns (case-insensitive header, any order; English & Chinese aliases supported):
+    host          aliases: address, hostname, addr, ip, ip_address, host_ip, endpoint
+                  (plus Chinese aliases; run with --json or --lang zh to list all)
+                  Hostname, IPv4, IPv6, or host:port (port extracted when port column is empty)
+    user          aliases: username, login, login_user, account (plus Chinese aliases)
+                  SSH login username
 
   Optional Columns:
-    port          default: 22                             SSH port (1..65535)
-    key_path      aliases: key_paths, identity_file       Private key paths (';'-separated; empty uses SSH agent)
-    cert_path     aliases: cert_paths, certificate_file   SSH certificate paths (';'-separated; requires key_path)
-    proxy_jump    aliases: jump                           Comma-separated ProxyJump chain (e.g. bastion or hop1,hop2)
-    aliases                                               Extra node aliases (';'-separated)
-    tags                                                  Node tags (';'-separated)
-    description   aliases: desc                           Human-readable description
+    name          aliases: alias, id, node, node_id, server (plus Chinese aliases)
+                  Unique node ID / primary alias (auto-derived from host with a warning if omitted in headered mode)
+    port          aliases: ssh_port (plus Chinese aliases; default: 22; accepts 22.0)
+    key_path      aliases: key_paths, identity_file (plus Chinese aliases; ';'-separated; empty uses SSH agent)
+    cert_path     aliases: cert_paths, certificate_file (plus Chinese aliases; ';'-separated; requires key_path)
+    proxy_jump    aliases: jump, bastion (plus Chinese aliases; comma-separated ProxyJump chain)
+    aliases       extra node aliases (';'-separated; plus Chinese alias)
+    tags          aliases: tag (';' or ','-separated; plus Chinese aliases)
+    description   aliases: desc, remark, remarks, note, notes, comment (plus Chinese aliases)
 
   Rules:
-    - Multi-value delimiter: ';' (semicolon) for key_path, cert_path, aliases, tags.
-    - Comment lines start with '#'; blank rows and UTF-8 BOM are ignored.
-    - Headerless 4-column compact mode: alias,address,port,user
-    - Forbidden plaintext secret columns (always rejected):
+    - Automatic encoding detection & transcoding: UTF-8, UTF-8 BOM, UTF-16 LE/BE BOM, GB18030/GBK (emits warning).
+    - Comment lines start with '#'; blank rows and preamble title rows (first 10 non-empty rows) are skipped with a warning.
+    - Multi-value delimiters: ';' for key_path/cert_path/aliases; ';' or ',' for tags.
+    - Headerless 4-column compact mode: alias,host,port,user (host accepts hostname/IP/addr/host:port)
+    - Tolerance flags: --ignore-unknown-columns skips extra non-secret columns; --column-map <src=dst> remaps headers.
+    - Forbidden plaintext secret columns (always rejected, never ignored; Chinese equivalents also rejected):
       password, passwd, pass, passphrase, secret, token, private_key, key_content, totp_secret, sudo_password, privilege_password
 
   Minimal Example:

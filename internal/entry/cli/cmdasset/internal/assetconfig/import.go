@@ -19,20 +19,23 @@ import (
 const maxConfigImportBytes int64 = 16 << 20
 
 type importArgs struct {
-	common         clikit.CommonFlags
-	format         string
-	filePath       string
-	explicitFile   bool
-	explicitStdin  bool
-	sourceName     string
-	syncSource     string
-	symlinkPolicy  pathalg.SymlinkPolicy
-	expRevRaw      string
-	followIncludes bool
-	syncMode       bool
-	prune          bool
-	planOnly       bool
-	dryRun         bool
+	common               clikit.CommonFlags
+	format               string
+	filePath             string
+	explicitFile         bool
+	explicitStdin        bool
+	sourceName           string
+	syncSource           string
+	symlinkPolicy        pathalg.SymlinkPolicy
+	expRevRaw            string
+	followIncludes       bool
+	syncMode             bool
+	prune                bool
+	planOnly             bool
+	dryRun               bool
+	ignoreUnknownColumns bool
+	columnMap            map[string]string
+	columnMapSeen        map[string]bool
 }
 
 func RunFormats(rt *clikit.Runtime, args []string, helpFn func(*i18n.Localizer) string) int {
@@ -101,10 +104,12 @@ func buildConfigImportRequest(ctx context.Context, rt *clikit.Runtime, parsed im
 	}
 	mode := resolveImportSyncMode(parsed)
 	req := engine.ImportRequest{
-		FollowIncludes:   parsed.followIncludes,
-		SyncMode:         mode,
-		ExpectedRevision: expRev,
-		DryRun:           parsed.dryRun,
+		FollowIncludes:       parsed.followIncludes,
+		SyncMode:             mode,
+		ExpectedRevision:     expRev,
+		DryRun:               parsed.dryRun,
+		IgnoreUnknownColumns: parsed.ignoreUnknownColumns,
+		ColumnMap:            parsed.columnMap,
 	}
 	if isImportStdinArgs(parsed) {
 		raw, inferredName, rErr := rt.ReadLocalInput(ctx, "-", pathalg.SymlinkReject, maxConfigImportBytes)
@@ -331,6 +336,24 @@ func applyImportOccurrence(occ cliflag.Occurrence, out *importArgs) error {
 		out.prune = occ.BoolVal
 	case "stdin":
 		out.explicitStdin = occ.BoolVal
+	case "ignore-unknown-columns":
+		out.ignoreUnknownColumns = occ.BoolVal
+	case "column-map":
+		src, dst, err := clikit.ParseKeyValue("--column-map", occ.Value)
+		if err != nil {
+			return err
+		}
+		ts, td := strings.TrimSpace(src), strings.TrimSpace(dst)
+		normSrc := strings.ToLower(ts)
+		if ts == "" || td == "" || out.columnMapSeen[normSrc] {
+			return i18n.EF(clikit.ErrUsage, i18n.KeyCLIInvalidKeyValue, i18n.BoundStr("flag", "--column-map"), i18n.BoundStr("value", occ.Value))
+		}
+		if out.columnMap == nil {
+			out.columnMap = make(map[string]string)
+			out.columnMapSeen = make(map[string]bool)
+		}
+		out.columnMap[ts] = td
+		out.columnMapSeen[normSrc] = true
 	case "format":
 		out.format = strings.ToLower(strings.TrimSpace(occ.Value))
 	case "file":

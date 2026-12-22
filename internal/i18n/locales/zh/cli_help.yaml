@@ -729,6 +729,8 @@ cli.help.config: |
     --dry-run             试运行导入流程但不落盘
     --expected-revision <rev>  并发冲突检测（乐观锁）预期版本
     --symlink-policy <策略>    软链策略：reject | contained_relative | follow_operator_source
+    --ignore-unknown-columns   忽略 CSV 中的未知非机密列（并发警告）
+    --column-map <源=目标>     重映射 CSV 列名（可重复，如 机器IP=host）
 
   通用选项：
     --policy <profile>           安全策略档：direct_operator | strict_operator | strict_agent
@@ -1153,12 +1155,18 @@ cli.help.config.import: |
     --source-name <名称>      覆盖报告中的逻辑来源名称
     --expected-revision <rev> 预期配置版本（并发冲突检测）
     --symlink-policy <策略>   reject（默认）| contained_relative | follow_operator_source
+    --ignore-unknown-columns  忽略未知非机密列（并发警告，高危机密列永不忽略）
+    --column-map <源=目标>    重映射自定义列名（可重复，如 机器IP=host）
 
-  CSV 列说明（表头不区分大小写且顺序任意；详见 'xops config schema'）：
-    必填列：name (alias|id|node|node_id)、host (address|hostname)、user (username)
-    可选列：port (22)、key_path、cert_path、proxy_jump (jump)、aliases、tags、desc
-    多值项：key_path/cert_path/aliases/tags 用 ';' 分隔；无表头 4 列: alias,addr,port,user
-    禁止列：拒绝 password/passphrase/secret/token/private_key 等明文机密列。
+  CSV 列说明（表头大小写无关且顺序任意，支持中英文别名；详见 'xops config schema'）：
+    必填列：host (addr|ip|ip_address|地址)、user (username|用户|用户名)
+    可选列：name (alias|id|node|名称，缺省按 host 派生)、port (22)、
+            key_path、cert_path、proxy_jump (jump|跳板机)、aliases、tags、desc
+    解析：自动转码 UTF-8/UTF-8-BOM/UTF-16/GB18030；跳过注释/空行/前置标题；
+          host 支持 host:port（port 列为空时自动提取端口）。
+    多值：key_path/cert_path/aliases 用 ';'，tags 用 ';' 或 ','；
+          无表头 4 列: alias,host,port,user
+    禁止：默认拒绝 password/passwd/pass/密码/口令/private_key/token 等机密列。
 
   示例：
     xops config import ~/.ssh/config --plan

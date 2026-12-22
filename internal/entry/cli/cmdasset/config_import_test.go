@@ -255,7 +255,7 @@ func assertConfigSchemaCSVJSON(t *testing.T, newRT configTestRTFactory) {
 	if err := jsonv2.Unmarshal(out.Bytes(), &csvDoc); err != nil {
 		t.Fatalf("unmarshal csv schema json: %v raw=%q", err, out.String())
 	}
-	if !csvDoc.OK || csvDoc.Format != "csv" || csvDoc.MultiValueDelimiter != ";" || len(csvDoc.Columns) != 10 || len(csvDoc.ForbiddenColumns) != 11 {
+	if !csvDoc.OK || csvDoc.Format != "csv" || csvDoc.MultiValueDelimiter != ";" || len(csvDoc.Columns) != 10 || len(csvDoc.ForbiddenColumns) != 15 {
 		t.Fatalf("unexpected csv schema descriptor: %+v", csvDoc)
 	}
 }

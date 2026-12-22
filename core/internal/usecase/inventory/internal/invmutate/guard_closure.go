@@ -56,7 +56,9 @@ func BuildImportGateBinding(
 	params, err = ImportGateParams(prep.Bundle, ImportGateParamsSpec{
 		Format: prep.Format, SourceName: prep.SourceName, FilePath: prep.FilePath,
 		SyncMode: prep.SyncMode, SyncScope: prep.SyncScope, MergePolicy: prep.MergePolicy,
-		FollowIncludes: prep.FollowIncludes, SymlinkPolicy: prep.SymlinkPolicy, DryRun: dryRun,
+		FollowIncludes: prep.FollowIncludes, SymlinkPolicy: prep.SymlinkPolicy,
+		IgnoreUnknownColumns: prep.IgnoreUnknownColumns, ColumnMap: prep.ColumnMap,
+		DryRun: dryRun,
 	})
 	if err != nil {
 		return nil, target, err

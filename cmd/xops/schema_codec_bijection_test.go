@@ -1,6 +1,7 @@
 package main
 
 import (
+	jsonv2 "encoding/json/v2"
 	"go/ast"
 	"go/parser"
 	"go/token"
@@ -9,6 +10,8 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+
+	"github.com/wentf9/xops-cli/internal/i18n"
 )
 
 func parseRepoGoFile(t *testing.T, parts ...string) *ast.File {
@@ -343,78 +346,69 @@ func TestSchemaCodecBijection_PlaybookDomainCodecAndSchema(t *testing.T) {
 }
 
 func TestSchemaCodecBijection_CSVSchemaAndImporter(t *testing.T) {
-	importerFile := parseRepoGoFile(t, "internal", "host", "store", "importer_csv.go")
+	columnsFile := parseRepoGoFile(t, "internal", "host", "store", "tablecodec", "columns.go")
 	schemaFile := parseRepoGoFile(t, "internal", "entry", "cli", "cmdasset", "internal", "assetconfig", "schema_spec.go")
 
-	impColSets := extractImporterCSVColumnSets(t, importerFile)
-	schemaColSets, schemaForbidden := extractSchemaCSVColumnSets(t, schemaFile)
-	assertStringSetEqual(t, "csv forbidden_columns (schema vs importer_csv)",
-		schemaForbidden, extractReturnedStringSlice(t, importerFile, "isForbiddenSecretCSVColumn"))
-	if len(schemaColSets) != len(impColSets) {
-		t.Fatalf("csv 列槽位数量失配: schema=%d importer=%d", len(schemaColSets), len(impColSets))
+	colKeys := extractSelectorNamesWithPrefix(findFuncDecl(t, columnsFile, "columnSpecs").Body, "KeyHostStoreTableAlias")
+	schemaKeys := extractSelectorNamesWithPrefix(findFuncDecl(t, schemaFile, "ConfigCSVSchemaDescriptor").Body, "KeyHostStoreTableAlias")
+	assertStringSetEqual(t, "csv column alias keys (tablecodec/columns vs schema_spec)", colKeys, schemaKeys)
+
+	assertCallsHelper(t, findFuncDecl(t, columnsFile, "controlledPasswordColumns").Body, "TableForbiddenPasswordColumns")
+	assertCallsHelper(t, findFuncDecl(t, columnsFile, "alwaysForbiddenSecretColumns").Body, "TableForbiddenAlwaysColumns")
+	assertCallsHelper(t, findFuncDecl(t, schemaFile, "ConfigCSVSchemaDescriptor").Body, "TableAllForbiddenColumns")
+
+	pwForbidden := sortedUniqueStrings(i18n.TableForbiddenPasswordColumns())
+	alwaysForbidden := sortedUniqueStrings(i18n.TableForbiddenAlwaysColumns())
+	if len(pwForbidden) == 0 || len(alwaysForbidden) == 0 {
+		t.Fatalf("forbidden column sets must be non-empty: pw=%v always=%v", pwForbidden, alwaysForbidden)
 	}
-	for _, set := range impColSets {
-		if !slices.ContainsFunc(schemaColSets, func(cand []string) bool { return slices.Equal(cand, set) }) {
-			t.Fatalf("importer_csv 列槽位别名集 %v 在 ConfigCSVSchemaDescriptor 中无精确匹配", set)
+	for _, col := range pwForbidden {
+		if slices.Contains(alwaysForbidden, col) {
+			t.Fatalf("forbidden column %q duplicated in both password and always sets", col)
 		}
 	}
+	var schema csvSchemaJSON
+	if err := jsonv2.Unmarshal(runConfigSchemaJSON(t, "csv"), &schema); err != nil {
+		t.Fatalf("unmarshal csv schema json: %v", err)
+	}
+	wantForbidden := sortedUniqueStrings(append(slices.Clone(pwForbidden), alwaysForbidden...))
+	assertStringSetEqual(t, "csv forbidden_columns (schema_spec vs tablecodec)", schema.ForbiddenColumns, wantForbidden)
+	if len(schema.Columns) != len(colKeys) {
+		t.Fatalf("schema_spec columns len=%d, want %d", len(schema.Columns), len(colKeys))
+	}
+	var unionAll []string
+	for _, col := range schema.Columns {
+		unionAll = append(unionAll, col.Name)
+		unionAll = append(unionAll, col.Aliases...)
+	}
+	unionAll = append(unionAll, wantForbidden...)
+	assertStringSetEqual(t, "i18n.TableAllKnownHeaderNames vs schema columns+forbidden",
+		i18n.TableAllKnownHeaderNames(), unionAll)
 }
 
-func extractImporterCSVColumnSets(t *testing.T, file *ast.File) [][]string {
+func assertCallsHelper(t *testing.T, body *ast.BlockStmt, wantSel string) {
 	t.Helper()
-	var lits []*ast.CompositeLit
-	ast.Inspect(findFuncDecl(t, file, "csvColumnSpecs").Body, func(n ast.Node) bool {
-		if kv, ok := n.(*ast.KeyValueExpr); ok {
-			if id, okID := kv.Key.(*ast.Ident); okID && id.Name == "names" {
-				if sl, okSL := kv.Value.(*ast.CompositeLit); okSL {
-					lits = append(lits, sl)
-					return false
-				}
-			}
+	found := false
+	ast.Inspect(body, func(n ast.Node) bool {
+		if sel, ok := n.(*ast.SelectorExpr); ok && sel.Sel.Name == wantSel {
+			found = true
+			return false
 		}
 		return true
 	})
-	sets := make([][]string, 0, len(lits))
-	for _, sl := range lits {
-		sets = append(sets, sortedUniqueStrings(extractStringSliceElems(t, sl)))
+	if !found {
+		t.Fatalf("expected call/reference to %s", wantSel)
 	}
-	return sets
 }
 
-func extractSchemaCSVColumnSets(t *testing.T, file *ast.File) (colSets [][]string, forbidden []string) {
-	t.Helper()
-	_, root := extractSchemaLocalMapLits(t, findFuncDecl(t, file, "ConfigCSVSchemaDescriptor"))
-	for _, elt := range findMapKeyValue(t, root, "columns").(*ast.CompositeLit).Elts {
-		if colLit, ok := elt.(*ast.CompositeLit); ok {
-			colSets = append(colSets, extractCSVColumnSpecNames(t, colLit))
-		}
-	}
-	return colSets, sortedUniqueStrings(extractStringSliceElems(t, findMapKeyValue(t, root, "forbidden_columns").(*ast.CompositeLit)))
-}
-
-func extractCSVColumnSpecNames(t *testing.T, colLit *ast.CompositeLit) []string {
-	t.Helper()
+func extractSelectorNamesWithPrefix(body *ast.BlockStmt, prefix string) []string {
 	var names []string
-	for _, field := range colLit.Elts {
-		kv, ok := field.(*ast.KeyValueExpr)
-		if !ok {
-			continue
+	ast.Inspect(body, func(n ast.Node) bool {
+		if sel, ok := n.(*ast.SelectorExpr); ok && strings.HasPrefix(sel.Sel.Name, prefix) {
+			names = append(names, sel.Sel.Name)
 		}
-		id, okID := kv.Key.(*ast.Ident)
-		if !okID {
-			continue
-		}
-		switch id.Name {
-		case "Name":
-			if bl, okS := asStringLit(kv.Value); okS {
-				names = append(names, mustUnquoteLit(t, bl))
-			}
-		case "Aliases":
-			if sl, okSL := kv.Value.(*ast.CompositeLit); okSL {
-				names = append(names, extractStringSliceElems(t, sl)...)
-			}
-		}
-	}
+		return true
+	})
 	return sortedUniqueStrings(names)
 }
 

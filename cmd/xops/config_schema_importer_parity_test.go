@@ -90,6 +90,13 @@ func testCSVSchemaParityWithImporter(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("missing_name_and_host_port", func(t *testing.T) {
+		bundle, err := imp.Import(ctx, "derived.csv", strings.NewReader("addr,user\n192.0.2.10:2222,deploy\n"))
+		if err != nil || len(bundle.Nodes()) != 1 || bundle.Hosts()[0].Endpoint().Port() != 2222 {
+			t.Fatalf("missing name + host:port parity failed: len=%d err=%v", len(bundle.Nodes()), err)
+		}
+	})
 }
 
 func verifyCSVSchemaColumnsAccepted(t *testing.T, ctx context.Context, imp *store.CSVImporter, schema csvSchemaJSON) {

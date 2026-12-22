@@ -4,7 +4,9 @@ import (
 	"cmp"
 	"context"
 	"io"
+	"maps"
 	"slices"
+	"strings"
 
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
 	"github.com/wentf9/xops-cli/core/domain/fsm"
@@ -226,6 +228,72 @@ func (o FileImportOptions) Equal(other FileImportOptions) bool {
 func (o FileImportOptions) MarshalJSONTo(e jEnc) error      { return enc(e, o.IsValid(), o.s) }
 func (o *FileImportOptions) UnmarshalJSONFrom(c jDec) error { return dec(o, c, NewFileImportOptions) }
 
+type TabularImportOptionsSpec struct {
+	IgnoreUnknownColumns bool              `json:"ignore_unknown_columns,omitzero"`
+	ColumnMap            map[string]string `json:"column_map,omitzero"`
+}
+
+//xops:opaque
+//xops:failclosed
+type TabularImportOptions struct {
+	ignoreUnknownColumns bool
+	columnMap            map[string]string
+	valid                bool
+}
+
+func DefaultTabularImportOptions() TabularImportOptions {
+	return TabularImportOptions{valid: true}
+}
+
+func NewTabularImportOptions(spec TabularImportOptionsSpec) (TabularImportOptions, error) {
+	if len(spec.ColumnMap) == 0 {
+		return TabularImportOptions{
+			ignoreUnknownColumns: spec.IgnoreUnknownColumns,
+			valid:                true,
+		}, nil
+	}
+	norm := make(map[string]string, len(spec.ColumnMap))
+	seen := make(map[string]bool, len(spec.ColumnMap))
+	for _, k := range slices.Sorted(maps.Keys(spec.ColumnMap)) {
+		v := spec.ColumnMap[k]
+		tk, tv := strings.TrimSpace(k), strings.TrimSpace(v)
+		if tk == "" || tv == "" || security.HasForbiddenStrictText(tk) || security.HasForbiddenStrictText(tv) {
+			return TabularImportOptions{}, fieldErr(ErrInvalidArgument, "column_map")
+		}
+		lk := strings.ToLower(tk)
+		if seen[lk] {
+			return TabularImportOptions{}, fieldErr(ErrInvalidArgument, "column_map")
+		}
+		seen[lk] = true
+		norm[tk] = tv
+	}
+	return TabularImportOptions{
+		ignoreUnknownColumns: spec.IgnoreUnknownColumns,
+		columnMap:            norm,
+		valid:                true,
+	}, nil
+}
+
+func (o TabularImportOptions) IsValid() bool { return o.valid }
+func (o TabularImportOptions) IsZero() bool  { return !o.IsValid() }
+func (o TabularImportOptions) IgnoreUnknownColumns() bool {
+	return o.IsValid() && o.ignoreUnknownColumns
+}
+func (o TabularImportOptions) HasOptions() bool {
+	return o.IsValid() && (o.ignoreUnknownColumns || len(o.columnMap) > 0)
+}
+func (o TabularImportOptions) ColumnMap() map[string]string {
+	if !o.IsValid() || len(o.columnMap) == 0 {
+		return nil
+	}
+	return maps.Clone(o.columnMap)
+}
+func (o TabularImportOptions) Equal(other TabularImportOptions) bool {
+	return o.IsValid() && other.IsValid() &&
+		o.ignoreUnknownColumns == other.ignoreUnknownColumns &&
+		maps.Equal(o.columnMap, other.columnMap)
+}
+
 type InventoryStore interface {
 	Load(ctx context.Context) (InventorySnapshot, error)
 	CommitCAS(ctx context.Context, expected Revision, next inventory.Graph) (DurabilityOutcome, error)
@@ -249,6 +317,68 @@ type FormatImporter interface {
 type FileFormatImporter interface {
 	FormatImporter
 	ImportFile(ctx context.Context, path pathalg.LocalSourcePath, opts FileImportOptions) (inventory.ImportBundle, error)
+}
+
+type TabularFormatImporter interface {
+	FormatImporter
+	ImportWithOptions(ctx context.Context, sourceName string, r io.Reader, opts TabularImportOptions) (inventory.ImportBundle, error)
+	ImportFileWithOptions(ctx context.Context, path pathalg.LocalSourcePath, fileOpts FileImportOptions, tabOpts TabularImportOptions) (inventory.ImportBundle, error)
+}
+
+func ImportWithTabularOptions(
+	ctx context.Context,
+	imp FormatImporter,
+	sourceName string,
+	r io.Reader,
+	tabOpts TabularImportOptions,
+) (inventory.ImportBundle, error) {
+	if ctx == nil {
+		return algebraic.Zero[inventory.ImportBundle](), ErrNilContext
+	}
+	if imp == nil {
+		return algebraic.Zero[inventory.ImportBundle](), domi18n.EF(ErrInvalidArgument, domi18n.KeyCommonFieldNil, domi18n.Str("field", "format_importer"))
+	}
+	if !tabOpts.IsValid() {
+		return algebraic.Zero[inventory.ImportBundle](), fieldErr(ErrInvalidArgument, "tabular_import_options")
+	}
+	if !tabOpts.HasOptions() {
+		return imp.Import(ctx, sourceName, r)
+	}
+	if ti, ok := imp.(TabularFormatImporter); ok {
+		return ti.ImportWithOptions(ctx, sourceName, r, tabOpts)
+	}
+	return algebraic.Zero[inventory.ImportBundle](), ErrUnsupported
+}
+
+func ImportFileWithTabularOptions(
+	ctx context.Context,
+	imp FormatImporter,
+	path pathalg.LocalSourcePath,
+	fileOpts FileImportOptions,
+	tabOpts TabularImportOptions,
+) (inventory.ImportBundle, error) {
+	if !tabOpts.IsValid() {
+		return algebraic.Zero[inventory.ImportBundle](), fieldErr(ErrInvalidArgument, "tabular_import_options")
+	}
+	if !tabOpts.HasOptions() {
+		return ImportFromFile(ctx, imp, path, fileOpts)
+	}
+	if ctx == nil {
+		return algebraic.Zero[inventory.ImportBundle](), ErrNilContext
+	}
+	if imp == nil {
+		return algebraic.Zero[inventory.ImportBundle](), domi18n.EF(ErrInvalidArgument, domi18n.KeyCommonFieldNil, domi18n.Str("field", "format_importer"))
+	}
+	if !path.IsValid() {
+		return algebraic.Zero[inventory.ImportBundle](), fieldErr(ErrInvalidArgument, "path")
+	}
+	if !fileOpts.IsValid() {
+		return algebraic.Zero[inventory.ImportBundle](), fieldErr(ErrInvalidArgument, "file_import_options")
+	}
+	if ti, ok := imp.(TabularFormatImporter); ok {
+		return ti.ImportFileWithOptions(ctx, path, fileOpts, tabOpts)
+	}
+	return algebraic.Zero[inventory.ImportBundle](), ErrUnsupported
 }
 
 func ImportFromFile(

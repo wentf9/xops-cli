@@ -526,26 +526,31 @@ cli.config.import_dryrun_summary: "{label}试运行（{format}）版本={revisio
 cli.config.schema.csv: |
   XOps CSV 主机清单导入规范（format: csv）
 
-  必填列（表头不区分大小写，列顺序任意）：
-    name          别名：alias, id, node, node_id          节点唯一标识 / 主别名
-    host          别名：address, hostname                 主机名、IPv4 或 IPv6 地址
-    user          别名：username                          SSH 登录用户名
+  必填列（表头不区分大小写，列顺序任意，支持中英文别名）：
+    host          别名：address, hostname, addr, ip, ip_address, host_ip, endpoint, 地址, 主机地址, ip地址, 服务器地址, 内网ip, 公网ip
+                  主机名、IPv4、IPv6 或 host:port（port 列为空时自动提取端口）
+    user          别名：username, login, login_user, account, 用户, 用户名, 账号, 登录用户
+                  SSH 登录用户名
 
   可选列：
-    port          默认值：22                              SSH 端口（1..65535）
-    key_path      别名：key_paths, identity_file          私钥路径（分号 ';' 分隔；留空使用 SSH Agent）
-    cert_path     别名：cert_paths, certificate_file      SSH 证书路径（分号 ';' 分隔；需配合 key_path）
-    proxy_jump    别名：jump                              逗号分隔跳板链路（如 bastion 或 hop1,hop2）
-    aliases                                               附加节点别名（分号 ';' 分隔）
-    tags                                                  节点标签（分号 ';' 分隔）
-    description   别名：desc                              节点描述信息
+    name          别名：alias, id, node, node_id, server, 名称, 节点, 节点名, 主机名, 别名, 服务器名
+                  节点唯一标识 / 主别名（带表头模式下省略时按 host 确定性派生并发警告）
+    port          别名：ssh_port, 端口, 端口号（默认 22） SSH 端口（1..65535，兼容 22.0）
+    key_path      别名：key_paths, identity_file, 私钥, 私钥路径（';' 分隔；留空使用 SSH Agent）
+    cert_path     别名：cert_paths, certificate_file, 证书, 证书路径（';' 分隔；需配合 key_path）
+    proxy_jump    别名：jump, bastion, 跳板机, 跳板（逗号分隔跳板链路，如 bastion 或 hop1,hop2）
+    aliases       别名：附加别名（';' 分隔）
+    tags          别名：tag, 标签, 分组（';' 或 ',' 分隔）
+    description   别名：desc, remark, remarks, note, notes, comment, 描述, 备注, 说明
 
-  解析规则：
-    - 多值分隔符：key_path、cert_path、aliases、tags 均使用分号 ';' 分隔。
-    - '#' 开头为注释行；自动忽略空行与 UTF-8 BOM。
-    - 无表头 4 列紧凑格式：alias,address,port,user
-    - 禁止包含任何明文机密列（触发失败关闭拒绝）：
-      password, passwd, pass, passphrase, secret, token, private_key, key_content, totp_secret, sudo_password, privilege_password
+  解析与容错规则：
+    - 编码自动探测与转码：UTF-8、UTF-8 BOM、UTF-16 LE/BE BOM、GB18030/GBK（自动转码并发警告）。
+    - '#' 开头为注释行；自动跳过空行与前 10 个非空行内的前置标题/说明行（并发警告）。
+    - 多值分隔符：key_path、cert_path、aliases 用 ';'；tags 用 ';' 或 ','。
+    - 无表头 4 列紧凑格式：alias,host,port,user（host 支持 IP/主机名/addr/host:port）
+    - 容错选项：--ignore-unknown-columns 忽略非机密额外列；--column-map <源=目标> 重映射列名。
+    - 禁止包含任何明文机密列（默认始终拒绝且不可被忽略）：
+      password, passwd, pass, 密码, 口令, 登录密码, passphrase, secret, token, private_key, key_content, totp_secret, sudo_password, privilege_password, 私钥内容
 
   最小示例：
     name,host,port,user,key_path,tags,aliases

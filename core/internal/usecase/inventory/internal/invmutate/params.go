@@ -3,6 +3,7 @@ package invmutate
 import (
 	"cmp"
 	jsonv2 "encoding/json/v2"
+	"maps"
 	"slices"
 	"strconv"
 	"strings"
@@ -248,15 +249,17 @@ func EnrollChallengeGateParams(req invresolve.EnrollChallengeRequest) (map[strin
 }
 
 type ImportGateParamsSpec struct {
-	Format         string
-	SourceName     string
-	FilePath       string
-	SyncMode       inventory.ImportSyncMode
-	SyncScope      algebraic.Option[inventory.SyncScope]
-	MergePolicy    algebraic.Option[inventory.ImportMergePolicy]
-	FollowIncludes bool
-	SymlinkPolicy  pathalg.SymlinkPolicy
-	DryRun         bool
+	Format               string
+	SourceName           string
+	FilePath             string
+	SyncMode             inventory.ImportSyncMode
+	SyncScope            algebraic.Option[inventory.SyncScope]
+	MergePolicy          algebraic.Option[inventory.ImportMergePolicy]
+	FollowIncludes       bool
+	SymlinkPolicy        pathalg.SymlinkPolicy
+	IgnoreUnknownColumns bool
+	ColumnMap            map[string]string
+	DryRun               bool
 }
 
 func ImportGateParams(bundle inventory.ImportBundle, spec ImportGateParamsSpec) (map[string]string, error) {
@@ -292,6 +295,16 @@ func ImportGateParams(bundle inventory.ImportBundle, spec ImportGateParamsSpec) 
 	}
 	if mp, ok := spec.MergePolicy.Get(); ok && mp.IsValid() {
 		p["merge_policy"] = mp.String()
+	}
+	if spec.IgnoreUnknownColumns {
+		p["ignore_unknown_columns"] = "true"
+	}
+	if len(spec.ColumnMap) > 0 {
+		pairs := make([]string, 0, len(spec.ColumnMap))
+		for _, k := range slices.Sorted(maps.Keys(spec.ColumnMap)) {
+			pairs = append(pairs, strconv.Quote(k)+"="+strconv.Quote(spec.ColumnMap[k]))
+		}
+		p["column_map"] = strings.Join(pairs, ",")
 	}
 	return p, nil
 }

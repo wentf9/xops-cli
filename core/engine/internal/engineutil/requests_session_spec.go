@@ -55,6 +55,8 @@ type (
 		SyncScope                        algebraic.Option[inventory.SyncScope]
 		MergePolicy                      algebraic.Option[inventory.ImportMergePolicy]
 		Bundle                           algebraic.Option[inventory.ImportBundle]
+		IgnoreUnknownColumns             bool
+		ColumnMap                        map[string]string
 		ExpectedRevision                 algebraic.Option[ports.Revision]
 		DryRun                           bool
 	}

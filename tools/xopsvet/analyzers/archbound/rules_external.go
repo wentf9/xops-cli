@@ -68,8 +68,10 @@ func isAllowedRootOrToolsExternalImport(src vetutil.PkgInfo, isTest bool, impPat
 	case vetutil.LayerHostPathWire:
 		return false
 	case vetutil.LayerHostOther:
-		return matchBasePrefix(src.BasePath, vetutil.ModulePrefix+"/internal/host/store/yamlcodec") &&
-			impPath == "go.yaml.in/yaml/v3"
+		return (matchBasePrefix(src.BasePath, vetutil.ModulePrefix+"/internal/host/store/yamlcodec") &&
+			impPath == "go.yaml.in/yaml/v3") ||
+			(matchBasePrefix(src.BasePath, vetutil.ModulePrefix+"/internal/host/store/tablecodec") &&
+				impPath == "golang.org/x/text/encoding/simplifiedchinese")
 	case vetutil.LayerEntry:
 		return isAllowedEntryExternal(src.BasePath, impPath)
 	case vetutil.LayerCmdXops:

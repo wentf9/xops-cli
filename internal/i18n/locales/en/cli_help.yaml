@@ -729,6 +729,8 @@ cli.help.config: |
     --dry-run             Run import without persisting changes
     --expected-revision <rev>  Expected revision for conflict-safe save
     --symlink-policy <policy>  reject | contained_relative | follow_operator_source
+    --ignore-unknown-columns   Skip unknown non-secret CSV columns (with warning)
+    --column-map <src=dst>     Remap CSV headers (repeatable, e.g. server_ip=host)
 
   Common Flags:
     --policy <profile>           Policy profile: direct_operator | strict_operator | strict_agent
@@ -1153,12 +1155,18 @@ cli.help.config.import: |
     --source-name <name>      Override logical source label in reports
     --expected-revision <rev> Expected revision for conflict-safe save
     --symlink-policy <policy> reject (default) | contained_relative | follow_operator_source
+    --ignore-unknown-columns  Skip unknown non-secret columns (secret columns always fail)
+    --column-map <src=dst>    Remap custom headers (repeatable, e.g. server_ip=host)
 
-  CSV Columns (case-insensitive header, any order; see 'xops config schema'):
-    Required:    name (alias|id|node|node_id), host (address|hostname), user (username)
-    Optional:    port (22), key_path, cert_path, proxy_jump (jump), aliases, tags, desc
-    Multi-value: ';' separates key_path/cert_path/aliases/tags; 4-col: alias,addr,port,user
-    Forbidden:   plaintext secret columns (password, passphrase, secret, token, etc.) fail.
+  CSV Columns (case-insensitive, any order; see 'xops config schema'):
+    Required:    host (address|hostname|addr|ip|ip_address), user (username)
+    Optional:    name (alias|id|node|node_id; derived if omitted), port (22),
+                 key_path, cert_path, proxy_jump (jump), aliases, tags, desc
+    Parsing:     auto-decodes UTF-8/UTF-8-BOM/UTF-16/GB18030;
+                 skips comments/blanks/preamble rows; supports host:port.
+    Multi-value: ';' for key_path/cert_path/aliases, ';' or ',' for tags;
+                 4-col headerless: alias,host,port,user
+    Forbidden:   password, passwd, pass, passphrase, secret, token, private_key.
 
   Examples:
     xops config import ~/.ssh/config --plan

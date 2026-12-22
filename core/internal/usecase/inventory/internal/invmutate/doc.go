@@ -140,18 +140,20 @@ type (
 		OperationStream                                 *events.OperationStream
 	}
 	ImportSourceRequest struct {
-		Format, SourceName string
-		Reader             io.Reader
-		FilePath           algebraic.Option[pathalg.LocalSourcePath]
-		FollowIncludes     bool
-		SymlinkPolicy      pathalg.SymlinkPolicy
-		SyncMode           inventory.ImportSyncMode
-		SyncScope          algebraic.Option[inventory.SyncScope]
-		MergePolicy        algebraic.Option[inventory.ImportMergePolicy]
-		Bundle             algebraic.Option[inventory.ImportBundle]
-		Risk               algebraic.Option[security.RiskLevel]
-		Approver           ports.ApprovalPort
-		OperationStream    *events.OperationStream
+		Format, SourceName   string
+		Reader               io.Reader
+		FilePath             algebraic.Option[pathalg.LocalSourcePath]
+		FollowIncludes       bool
+		SymlinkPolicy        pathalg.SymlinkPolicy
+		SyncMode             inventory.ImportSyncMode
+		SyncScope            algebraic.Option[inventory.SyncScope]
+		MergePolicy          algebraic.Option[inventory.ImportMergePolicy]
+		Bundle               algebraic.Option[inventory.ImportBundle]
+		IgnoreUnknownColumns bool
+		ColumnMap            map[string]string
+		Risk                 algebraic.Option[security.RiskLevel]
+		Approver             ports.ApprovalPort
+		OperationStream      *events.OperationStream
 	}
 	ApplyImportRequest struct {
 		Source           ImportSourceRequest
