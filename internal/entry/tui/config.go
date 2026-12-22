@@ -85,6 +85,11 @@ type VaultControlClient interface {
 	VaultUnlockWithKeyFile(ctx context.Context, req engine.VaultOpRequest) error
 }
 
+type VaultSagaClient interface {
+	DefaultVaultStore() string
+	ExecuteVaultSagaFromBytes(ctx context.Context, req engine.VaultSagaRequest, rawSecret []byte) (engine.SagaResult, error)
+}
+
 type ObservabilityClient interface {
 	StreamMetrics(ctx context.Context, req engine.MetricsStreamRequest) (engine.MetricsStreamResult, error)
 	StreamLogs(ctx context.Context, req engine.LogStreamRequest) (engine.LogStreamResult, error)
@@ -102,6 +107,7 @@ var (
 	_ HostDeleterClient       = (*engine.InventoryFacade)(nil)
 	_ ShellProbeClient        = (*engine.SessionFacade)(nil)
 	_ VaultControlClient      = (*engine.VaultFacade)(nil)
+	_ VaultSagaClient         = (*engine.VaultFacade)(nil)
 	_ ObservabilityClient     = (*engine.ObservabilityFacade)(nil)
 	_ DockerContainerClient   = (*engine.ObservabilityFacade)(nil)
 	_ ProjectionSource        = (*engine.Projection)(nil)
@@ -123,6 +129,7 @@ type Config struct {
 	InventoryMutator InventoryMutatorClient
 	HostDeleter      HostDeleterClient
 	Vault            VaultControlClient
+	VaultSaga        VaultSagaClient
 	Probe            ShellProbeClient
 	Observability    ObservabilityClient
 	Docker           DockerContainerClient
@@ -190,6 +197,9 @@ func BindEngine(cfg *Config, eng *engine.Engine) {
 	if cfg.Vault == nil {
 		cfg.Vault = eng.Vault()
 	}
+	if cfg.VaultSaga == nil {
+		cfg.VaultSaga = eng.Vault()
+	}
 	if cfg.Probe == nil {
 		cfg.Probe = eng.Session()
 	}
@@ -210,7 +220,7 @@ func (c *Config) bindConcreteEngine() {
 func (c Config) hasAnyBackend() bool {
 	return c.Engine != nil || c.Inventory != nil || c.InventorySnap != nil ||
 		c.InventoryMutator != nil || c.HostDeleter != nil || c.Vault != nil ||
-		c.Probe != nil || c.Observability != nil || c.Docker != nil
+		c.VaultSaga != nil || c.Probe != nil || c.Observability != nil || c.Docker != nil
 }
 
 func validateConfig(cfg Config) error {

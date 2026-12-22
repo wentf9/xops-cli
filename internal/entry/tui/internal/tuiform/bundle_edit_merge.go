@@ -67,6 +67,7 @@ func MergeEditedNodeBundle(edited NodeBundle, g inventory.Graph) (NodeBundle, er
 		HostChanged:     edited.HostChanged,
 		IdentityChanged: edited.IdentityChanged,
 		ProfilesTouched: edited.ProfilesTouched,
+		EnrollPassword:  edited.EnrollPassword,
 	}, nil
 }
 

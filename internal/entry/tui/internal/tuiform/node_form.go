@@ -16,6 +16,7 @@ import (
 const (
 	AuthModeAgent          = "agent"
 	AuthModePrivateKey     = "private_key"
+	AuthModePassword       = "password"
 	AuthModePasswordRef    = "password_ref"
 	AuthModePasswordPrompt = "password_prompt"
 
@@ -63,6 +64,7 @@ type NodeForm struct {
 	fields              [NodeFormFieldCount]termkit.LineBuf
 	authIdx             int
 	privIdx             int
+	secretBuf           maskedByteBuf
 	submitting          bool
 	probing             bool
 	probeFeedback       domi18n.Message
@@ -70,7 +72,7 @@ type NodeForm struct {
 }
 
 func authModeOptions() []string {
-	return []string{AuthModeAgent, AuthModePrivateKey, AuthModePasswordRef, AuthModePasswordPrompt}
+	return []string{AuthModeAgent, AuthModePrivateKey, AuthModePassword, AuthModePasswordRef, AuthModePasswordPrompt}
 }
 
 func privilegeOptions() []string {
@@ -86,6 +88,7 @@ func newNodeFormFields() [NodeFormFieldCount]termkit.LineBuf {
 }
 
 func (f *NodeForm) OpenCreate() {
+	f.secretBuf.close()
 	nextSeq := f.seq + 1
 	*f = NodeForm{
 		seq:    nextSeq,
@@ -98,6 +101,7 @@ func (f *NodeForm) OpenCreate() {
 }
 
 func (f *NodeForm) OpenBindHost(item HostItem) {
+	f.secretBuf.close()
 	hostID := strings.TrimSpace(item.HostID)
 	if hostID == "" {
 		hostID = strings.TrimSpace(item.NodeID)
@@ -128,6 +132,7 @@ func (f *NodeForm) OpenBindHost(item HostItem) {
 }
 
 func (f *NodeForm) OpenEdit(item HostItem) {
+	f.secretBuf.close()
 	group, otherTags := splitGroupTag(item.Tags)
 	authIdx := max(slices.Index(authModeOptions(), item.AuthMode), 0)
 	privLabel := formatPrivilegeOption(item.PrivilegeMethod, item.PrivilegeNonInteractive)
@@ -192,6 +197,7 @@ func resolveEditableIdentityFields(item HostItem) (origIdentID, userVal, cred st
 }
 
 func (f *NodeForm) Close() {
+	f.secretBuf.close()
 	if f.active {
 		f.seq++
 	}
@@ -199,6 +205,13 @@ func (f *NodeForm) Close() {
 	f.submitting = false
 	f.probing = false
 	f.err = nil
+}
+
+func (f *NodeForm) ClearSecrets() {
+	if f == nil {
+		return
+	}
+	f.secretBuf.close()
 }
 
 func (f *NodeForm) Seq() uint64 {
@@ -213,18 +226,62 @@ func (f *NodeForm) IsBindHost() bool     { return f != nil && f.bindExistingHost
 func (f *NodeForm) OrigHostID() string   { return f.origHostID }
 func (f *NodeForm) Focus() NodeFormField { return f.focus }
 
+func (f *NodeForm) AuthMode() string {
+	if f == nil {
+		return ""
+	}
+	return f.fields[NodeFieldAuthMode].Text()
+}
+
+func (f *NodeForm) FieldReadOnly(field NodeFormField) bool {
+	if f == nil || field != NodeFieldCredential {
+		return false
+	}
+	mode := f.fields[NodeFieldAuthMode].Text()
+	return mode == AuthModeAgent || mode == AuthModePasswordPrompt
+}
+
+func (f *NodeForm) FieldMasked(field NodeFormField) bool {
+	return f != nil && field == NodeFieldCredential && f.fields[NodeFieldAuthMode].Text() == AuthModePassword
+}
+
+func (f *NodeForm) SecretByteLen() int {
+	if f == nil {
+		return 0
+	}
+	return f.secretBuf.byteLen()
+}
+
+func (f *NodeForm) SecretRuneCount() int {
+	if f == nil {
+		return 0
+	}
+	return f.secretBuf.runeCount()
+}
+
 func (f *NodeForm) Value(field NodeFormField) string {
 	if f == nil || field < 0 || int(field) >= NodeFormFieldCount {
+		return ""
+	}
+	if f.FieldMasked(field) {
+		return f.secretBuf.maskedDisplay()
+	}
+	if f.FieldReadOnly(field) {
 		return ""
 	}
 	return f.fields[field].Text()
 }
 
-func (f *NodeForm) FocusedIsText() bool { return f != nil && f.active && !f.focus.IsEnumField() }
+func (f *NodeForm) FocusedIsText() bool {
+	return f != nil && f.active && !f.focus.IsEnumField() && !f.FieldReadOnly(f.focus)
+}
 
 func (f *NodeForm) CursorCol() int {
 	if !f.FocusedIsText() {
 		return 0
+	}
+	if f.FieldMasked(f.focus) {
+		return f.secretBuf.cursorCol()
 	}
 	cp := f.fields[f.focus]
 	_, col := cp.VisibleWindow(0)
@@ -232,8 +289,11 @@ func (f *NodeForm) CursorCol() int {
 }
 
 func (f *NodeForm) FieldViewport(field NodeFormField, maxCols int) (visible string, cursorCol int) {
-	if f == nil || field < 0 || int(field) >= NodeFormFieldCount {
+	if f == nil || field < 0 || int(field) >= NodeFormFieldCount || f.FieldReadOnly(field) {
 		return "", 0
+	}
+	if f.FieldMasked(field) {
+		return f.secretBuf.viewport(maxCols)
 	}
 	cp := f.fields[field]
 	return cp.VisibleWindow(maxCols)
@@ -258,6 +318,7 @@ func (f *NodeForm) SetSaveResult(err error) {
 		f.Close()
 		return
 	}
+	f.secretBuf.wipe()
 	f.err = err
 }
 
@@ -332,7 +393,17 @@ func (f *NodeForm) HandleKey(msg tea.KeyPressMsg) ModalOutcome {
 }
 
 func (f *NodeForm) HandlePaste(text string) bool {
-	if !f.active || f.focus.IsEnumField() {
+	if !f.active || f.focus.IsEnumField() || f.FieldReadOnly(f.focus) {
+		return false
+	}
+	if f.FieldMasked(f.focus) {
+		if f.submitting {
+			return false
+		}
+		if f.secretBuf.handlePaste(text) {
+			f.err = nil
+			return true
+		}
 		return false
 	}
 	if f.fields[f.focus].InsertPaste(text) {
@@ -351,8 +422,15 @@ func (f *NodeForm) cycleOption(delta int) {
 	switch f.focus {
 	case NodeFieldAuthMode:
 		opts := authModeOptions()
+		prevMode := opts[f.authIdx]
 		f.authIdx = (f.authIdx + delta + len(opts)) % len(opts)
-		f.fields[NodeFieldAuthMode].SetText(opts[f.authIdx])
+		nextMode := opts[f.authIdx]
+		if prevMode == AuthModePassword && nextMode != AuthModePassword {
+			f.secretBuf.close()
+		} else if prevMode != AuthModePassword && nextMode == AuthModePassword {
+			f.secretBuf.open()
+		}
+		f.fields[NodeFieldAuthMode].SetText(nextMode)
 		f.err = nil
 	case NodeFieldPrivilege:
 		opts := privilegeOptions()
@@ -365,6 +443,15 @@ func (f *NodeForm) cycleOption(delta int) {
 func (f *NodeForm) editFocusedField(msg tea.KeyPressMsg) {
 	if f.focus.IsEnumField() {
 		f.handleEnumFieldKey(msg)
+		return
+	}
+	if f.FieldReadOnly(f.focus) {
+		return
+	}
+	if f.FieldMasked(f.focus) {
+		if !f.submitting && f.secretBuf.handleEditKey(msg) {
+			f.err = nil
+		}
 		return
 	}
 	if EditLineBuf(&f.fields[f.focus], msg) {

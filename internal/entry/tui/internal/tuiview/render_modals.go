@@ -141,7 +141,7 @@ func renderNodeFormRow(
 	frame modalFrame,
 	innerY int,
 ) (string, cursorHint) {
-	label := loc.T(nodeFormFieldLabelKey(field))
+	label := loc.T(nodeFormFieldLabelKey(field, nf.AuthMode()))
 	prefix := "  "
 	style := snap.Theme.FieldIdle
 	focused := nf.Focus() == field
@@ -150,6 +150,17 @@ func renderNodeFormRow(
 		style = snap.Theme.FieldActive
 	}
 	fieldPrefix := prefix + termkit.PadRightCols(label, nodeFormLabelCols) + ": "
+	if nf.FieldReadOnly(field) {
+		hintKey := i18n.KeyTUIModalNodeCredNotNeeded
+		if nf.AuthMode() == tuiform.AuthModePasswordPrompt {
+			hintKey = i18n.KeyTUIModalNodeCredPrompt
+		}
+		roStyle := snap.Theme.Muted
+		if focused {
+			roStyle = style
+		}
+		return roStyle.Render(fieldPrefix + loc.T(hintKey)), cursorHint{}
+	}
 	if focused && !field.IsEnumField() {
 		prefixCols := termkit.StringWidth(fieldPrefix)
 		val, cursorCol := nf.FieldViewport(field, frame.availInputCols(snap.Width, prefixCols))
@@ -158,7 +169,7 @@ func renderNodeFormRow(
 	return style.Render(fieldPrefix + nf.Value(field)), cursorHint{}
 }
 
-func nodeFormFieldLabelKey(f tuiform.NodeFormField) domi18n.MessageID {
+func nodeFormFieldLabelKey(f tuiform.NodeFormField, authMode string) domi18n.MessageID {
 	switch f {
 	case tuiform.NodeFieldID:
 		return i18n.KeyTUIModalNodeFieldID
@@ -169,7 +180,7 @@ func nodeFormFieldLabelKey(f tuiform.NodeFormField) domi18n.MessageID {
 	case tuiform.NodeFieldAuthMode:
 		return i18n.KeyTUIModalNodeFieldAuth
 	case tuiform.NodeFieldCredential:
-		return i18n.KeyTUIModalNodeFieldCredential
+		return nodeFormCredentialLabelKey(authMode)
 	case tuiform.NodeFieldAliases:
 		return i18n.KeyTUIModalNodeFieldAliases
 	case tuiform.NodeFieldTags:
@@ -182,6 +193,19 @@ func nodeFormFieldLabelKey(f tuiform.NodeFormField) domi18n.MessageID {
 		return i18n.KeyTUIModalNodeFieldProfiles
 	default:
 		return i18n.KeyTUIModalNodeFieldDesc
+	}
+}
+
+func nodeFormCredentialLabelKey(authMode string) domi18n.MessageID {
+	switch authMode {
+	case tuiform.AuthModePrivateKey:
+		return i18n.KeyTUIModalNodeFieldCredKey
+	case tuiform.AuthModePassword:
+		return i18n.KeyTUIModalNodeFieldCredPass
+	case tuiform.AuthModePasswordRef:
+		return i18n.KeyTUIModalNodeFieldCredRef
+	default:
+		return i18n.KeyTUIModalNodeFieldCredNone
 	}
 }
 

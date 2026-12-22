@@ -16,6 +16,28 @@ import (
 )
 
 func (f *NodeForm) BuildBundle() (NodeBundle, error) {
+	if f.AuthMode() == AuthModePassword {
+		return NodeBundle{}, i18n.E(i18n.KeyTUIErrNodePasswordNeedsSaga)
+	}
+	return f.buildBundleInternal(false)
+}
+
+// BuildBundleWithSecret validates the form and transfers ownership of any
+// entered password bytes to the caller while immediately zeroing the form buffer.
+func (f *NodeForm) BuildBundleWithSecret() (NodeBundle, []byte, error) {
+	enrollPassword := f.AuthMode() == AuthModePassword
+	bundle, err := f.buildBundleInternal(enrollPassword)
+	if err != nil {
+		return NodeBundle{}, nil, err
+	}
+	if !enrollPassword {
+		return bundle, nil, nil
+	}
+	secretBytes := f.secretBuf.take()
+	return bundle, secretBytes, nil
+}
+
+func (f *NodeForm) buildBundleInternal(enrollPassword bool) (NodeBundle, error) {
 	nodeID, hostID, err := f.parseNodeAndHostIDs()
 	if err != nil {
 		return NodeBundle{}, err
@@ -25,7 +47,7 @@ func (f *NodeForm) BuildBundle() (NodeBundle, error) {
 		return NodeBundle{}, i18n.Wrap(err, i18n.KeyTUIErrNodeFormField, i18n.Str("field", "endpoint"))
 	}
 	desc := strings.TrimSpace(f.Value(NodeFieldDescription))
-	identOpt, identRefOpt, err := f.buildOptionalIdentity(nodeID, desc)
+	identOpt, identRefOpt, err := f.buildOptionalIdentity(nodeID, desc, enrollPassword)
 	if err != nil {
 		return NodeBundle{}, err
 	}
@@ -41,7 +63,7 @@ func (f *NodeForm) BuildBundle() (NodeBundle, error) {
 	if err != nil {
 		return NodeBundle{}, err
 	}
-	return f.assembleBundle(nodeID, hostID, ep, identOpt, identRefOpt, profiles, aliases, tags, priv, desc)
+	return f.assembleBundle(nodeID, hostID, ep, identOpt, identRefOpt, profiles, aliases, tags, priv, desc, enrollPassword)
 }
 
 func (f *NodeForm) parseNodeAndHostIDs() (nodeID inventory.NodeID, hostID inventory.HostID, err error) {
@@ -66,10 +88,19 @@ func (f *NodeForm) parseNodeAndHostIDs() (nodeID inventory.NodeID, hostID invent
 func (f *NodeForm) buildOptionalIdentity(
 	nodeID inventory.NodeID,
 	desc string,
+	enrollPassword bool,
 ) (algebraic.Option[inventory.Identity], algebraic.Option[inventory.IdentityID], error) {
 	rawUser := strings.TrimSpace(f.Value(NodeFieldUser))
 	if rawUser == "" {
+		if enrollPassword {
+			return algebraic.None[inventory.Identity](), algebraic.None[inventory.IdentityID](),
+				i18n.E(i18n.KeyTUIErrNodeFormField, i18n.Str("field", "user"))
+		}
 		return algebraic.None[inventory.Identity](), algebraic.None[inventory.IdentityID](), nil
+	}
+	if enrollPassword && f.secretBuf.byteLen() == 0 {
+		return algebraic.None[inventory.Identity](), algebraic.None[inventory.IdentityID](),
+			i18n.E(i18n.KeyTUIErrNodePasswordEmpty)
 	}
 	user, err := option.ParseUsername(rawUser)
 	if err != nil {
@@ -121,7 +152,7 @@ func (f *NodeForm) buildAuthMethod() (inventory.AuthMethod, error) {
 			return nil, i18n.Wrap(err, i18n.KeyTUIErrNodeFormField, i18n.Str("field", "secret_ref"))
 		}
 		return inventory.NewAuthPassword(ref)
-	case AuthModePasswordPrompt:
+	case AuthModePassword, AuthModePasswordPrompt:
 		return inventory.NewAuthPasswordPrompt(), nil
 	default:
 		return inventory.NewAuthAgent(algebraic.None[inventory.AgentSpec]())
@@ -204,6 +235,7 @@ func (f *NodeForm) assembleBundle(
 	tags []inventory.Tag,
 	priv algebraic.Option[inventory.PrivilegePolicy],
 	desc string,
+	enrollPassword bool,
 ) (NodeBundle, error) {
 	var hostSync, nodeSync algebraic.Option[inventory.SyncSource]
 	var hostAliases []inventory.Alias
@@ -245,17 +277,18 @@ func (f *NodeForm) assembleBundle(
 	}
 	f.submitting = true
 	f.err = nil
-	return f.finalizeBundleFlags(host, identOpt, node), nil
+	return f.finalizeBundleFlags(host, identOpt, node, enrollPassword), nil
 }
 
 func (f *NodeForm) finalizeBundleFlags(
 	host inventory.Host,
 	identOpt algebraic.Option[inventory.Identity],
 	node inventory.Node,
+	enrollPassword bool,
 ) NodeBundle {
 	origUser := strings.TrimSpace(f.origValues[NodeFieldUser])
 	curUser := strings.TrimSpace(f.Value(NodeFieldUser))
-	authTouched := !f.isEdit || (curUser != "" && (f.Value(NodeFieldAuthMode) != f.origValues[NodeFieldAuthMode] ||
+	authTouched := !f.isEdit || enrollPassword || (curUser != "" && (f.Value(NodeFieldAuthMode) != f.origValues[NodeFieldAuthMode] ||
 		strings.TrimSpace(f.Value(NodeFieldCredential)) != strings.TrimSpace(f.origValues[NodeFieldCredential])))
 	privTouched := !f.isEdit || f.Value(NodeFieldPrivilege) != f.origValues[NodeFieldPrivilege]
 	hostChanged := (!f.isEdit && !f.bindExistingHost) || !endpointsInputEqual(f.Value(NodeFieldEndpoint), f.origValues[NodeFieldEndpoint])
@@ -284,6 +317,7 @@ func (f *NodeForm) finalizeBundleFlags(
 		HostChanged:     hostChanged,
 		IdentityChanged: identChanged,
 		ProfilesTouched: profilesTouched,
+		EnrollPassword:  enrollPassword,
 	}
 }
 

@@ -113,9 +113,9 @@ func assertNodeFormCursors(t *testing.T, enLoc, zhLoc *i18n.Localizer) {
 		for nf.Focus() != field {
 			nf.HandleKey(tea.KeyPressMsg{Code: tea.KeyTab})
 		}
-		if field.IsEnumField() {
+		if field.IsEnumField() || nf.FieldReadOnly(field) {
 			if v := tuiview.RenderWorkbench(enLoc, snap); v.Cursor != nil {
-				t.Fatalf("NodeForm 枚举字段 %d 期望 Cursor=nil，实际=%+v", field, v.Cursor)
+				t.Fatalf("NodeForm 枚举/只读字段 %d 期望 Cursor=nil，实际=%+v", field, v.Cursor)
 			}
 			continue
 		}

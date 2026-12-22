@@ -89,6 +89,7 @@ func (m *Model) applyHaltedState(msg HaltedStateMsg) {
 func (m Model) handleKeyPress(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	if msg.String() == "ctrl+c" {
 		m.modals.vault.Close()
+		m.modals.nodeForm.Close()
 		m.session.quitting = true
 		return m, tea.Quit
 	}
@@ -101,6 +102,7 @@ func (m Model) handleKeyPress(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	switch msg.String() {
 	case "q":
 		m.modals.vault.Close()
+		m.modals.nodeForm.Close()
 		m.session.quitting = true
 		return m, tea.Quit
 	case "tab":
@@ -273,6 +275,7 @@ func (m *Model) dispatchAction(req actionRequest) {
 func (m *Model) dispatchActionChecked(req actionRequest) error {
 	if m.session.actions == nil {
 		clear(req.passphrase)
+		clear(req.secretBytes)
 		return i18n.E(i18n.KeyTUIActionQueueBusy)
 	}
 	select {
@@ -280,6 +283,7 @@ func (m *Model) dispatchActionChecked(req actionRequest) error {
 		return nil
 	default:
 		clear(req.passphrase)
+		clear(req.secretBytes)
 		err := i18n.E(i18n.KeyTUIActionQueueBusy)
 		m.chrome.lastErr = err
 		return err

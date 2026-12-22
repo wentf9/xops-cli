@@ -22,7 +22,6 @@ func assertNodeFormNineTextFields(t *testing.T, nf *tuiform.NodeForm) {
 		tuiform.NodeFieldID,
 		tuiform.NodeFieldEndpoint,
 		tuiform.NodeFieldUser,
-		tuiform.NodeFieldCredential,
 		tuiform.NodeFieldAliases,
 		tuiform.NodeFieldTags,
 		tuiform.NodeFieldGroup,
@@ -45,6 +44,24 @@ func assertNodeFormNineTextFields(t *testing.T, nf *tuiform.NodeForm) {
 			t.Fatalf("字段 %d Delete 失败: got=%q want=aX", field, got)
 		}
 	}
+	focusNodeField(nf, tuiform.NodeFieldAuthMode)
+	nf.HandleKey(tea.KeyPressMsg{Code: tea.KeyRight})
+	focusNodeField(nf, tuiform.NodeFieldCredential)
+	if !nf.FocusedIsText() {
+		t.Fatal("private_key 模式下 Credential 应识别为文本字段")
+	}
+	typeText(func(k tea.KeyPressMsg) { nf.HandleKey(k) }, "ab")
+	nf.HandleKey(tea.KeyPressMsg{Code: tea.KeyLeft})
+	nf.HandleKey(tea.KeyPressMsg{Code: 'X', Text: "X"})
+	if got := nf.Value(tuiform.NodeFieldCredential); got != "aXb" || nf.CursorCol() != 2 {
+		t.Fatalf("Credential 中间插入失败: got=%q col=%d", got, nf.CursorCol())
+	}
+	nf.HandleKey(tea.KeyPressMsg{Code: tea.KeyDelete})
+	if got := nf.Value(tuiform.NodeFieldCredential); got != "aX" {
+		t.Fatalf("Credential Delete 失败: got=%q want=aX", got)
+	}
+	focusNodeField(nf, tuiform.NodeFieldAuthMode)
+	nf.HandleKey(tea.KeyPressMsg{Code: tea.KeyLeft})
 }
 
 func assertNodeFormCJKEditAndShortcuts(t *testing.T, nf *tuiform.NodeForm) {

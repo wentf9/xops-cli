@@ -1,8 +1,10 @@
 package tui
 
 import (
+	"errors"
 	"strings"
 
+	"github.com/wentf9/xops-cli/core/engine"
 	"github.com/wentf9/xops-cli/internal/entry/tui/internal/tuiform"
 	"github.com/wentf9/xops-cli/internal/entry/tui/internal/tuiview"
 	"github.com/wentf9/xops-cli/internal/i18n"
@@ -155,6 +157,8 @@ func (m *Model) applyNodeMutationResult(msg NodeMutationResultMsg) {
 	modalErr := msg.Err
 	if committed {
 		modalErr = nil
+	} else if msg.Kind == NodeMutationSave && errors.Is(msg.Err, engine.ErrVaultLocked) {
+		modalErr = i18n.Wrap(msg.Err, i18n.KeyTUIErrNodeSaveVaultLocked)
 	}
 	if msg.Kind == NodeMutationSave {
 		m.modals.nodeForm.SetSaveResult(modalErr)

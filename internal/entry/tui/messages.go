@@ -149,16 +149,18 @@ const (
 )
 
 type actionRequest struct {
-	kind        actionKind
-	target      string
-	sortBy      engine.ProcessSortBy
-	logTarget   algebraic.Option[engine.LogTarget]
-	store       string
-	passphrase  []byte
-	bundle      *tuiform.NodeBundle
-	expectedRev string
-	formSeq     uint64
-	nodeIDs     []string
-	addTags     []inventory.Tag
-	removeTags  []inventory.Tag
+	kind           actionKind
+	target         string
+	sortBy         engine.ProcessSortBy
+	logTarget      algebraic.Option[engine.LogTarget]
+	store          string
+	passphrase     []byte
+	enrollPassword bool
+	secretBytes    []byte
+	bundle         *tuiform.NodeBundle
+	expectedRev    string
+	formSeq        uint64
+	nodeIDs        []string
+	addTags        []inventory.Tag
+	removeTags     []inventory.Tag
 }

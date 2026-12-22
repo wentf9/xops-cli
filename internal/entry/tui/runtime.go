@@ -163,7 +163,9 @@ func runSingleProgramPass(
 	finalModel := seed
 	defer func() {
 		finalModel.modals.vault.Close()
+		finalModel.modals.nodeForm.Close()
 		seed.modals.vault.Close()
+		seed.modals.nodeForm.Close()
 		drainActionPassphrases(actionCh)
 	}()
 
@@ -194,6 +196,7 @@ func drainActionPassphrases(ch <-chan actionRequest) {
 		select {
 		case req := <-ch:
 			clear(req.passphrase)
+			clear(req.secretBytes)
 		default:
 			return
 		}

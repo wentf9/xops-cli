@@ -73,8 +73,9 @@ func (m *Model) stepVaultModal(msg tea.KeyPressMsg) {
 func (m *Model) stepNodeForm(msg tea.KeyPressMsg) {
 	switch m.modals.nodeForm.HandleKey(msg) {
 	case tuiform.ModalSubmitted:
-		bundle, err := m.modals.nodeForm.BuildBundle()
+		bundle, secretBytes, err := m.modals.nodeForm.BuildBundleWithSecret()
 		if err != nil {
+			clear(secretBytes)
 			m.modals.nodeForm.MarkValidationErr(err)
 			m.chrome.lastErr = err
 			return
@@ -82,11 +83,13 @@ func (m *Model) stepNodeForm(msg tea.KeyPressMsg) {
 		target := bundle.Node.ID().String()
 		m.chrome.statusMsg = i18n.NewMessage(i18n.KeyTUIStatusSavingNode, i18n.BoundStr("target", target))
 		req := actionRequest{
-			kind:        actionUpsertNodeBundle,
-			target:      target,
-			bundle:      &bundle,
-			expectedRev: m.hosts.rev,
-			formSeq:     m.modals.nodeForm.Seq(),
+			kind:           actionUpsertNodeBundle,
+			target:         target,
+			enrollPassword: bundle.EnrollPassword,
+			secretBytes:    secretBytes,
+			bundle:         &bundle,
+			expectedRev:    m.hosts.rev,
+			formSeq:        m.modals.nodeForm.Seq(),
 		}
 		if err := m.dispatchActionChecked(req); err != nil {
 			m.modals.nodeForm.SetSaveResult(err)

@@ -28,6 +28,7 @@ type NodeBundle struct {
 	HostChanged     bool
 	IdentityChanged bool
 	ProfilesTouched bool
+	EnrollPassword  bool
 }
 
 func MergeCreatedNodeBundle(created NodeBundle, g inventory.Graph) (NodeBundle, error) {

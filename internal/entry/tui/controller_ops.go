@@ -7,7 +7,9 @@ import (
 
 	"github.com/wentf9/xops-cli/core/conc"
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
+	"github.com/wentf9/xops-cli/core/domain/fsm"
 	"github.com/wentf9/xops-cli/core/domain/inventory"
+	"github.com/wentf9/xops-cli/core/domain/secret"
 	"github.com/wentf9/xops-cli/core/engine"
 	"github.com/wentf9/xops-cli/internal/entry/tui/internal/tuiform"
 	"github.com/wentf9/xops-cli/internal/i18n"
@@ -16,22 +18,26 @@ import (
 func (c *workbenchController) handleManagedOpAction(ctx context.Context, req actionRequest, slots *streamSlots) {
 	if !c.cfg.hasAnyBackend() {
 		clear(req.passphrase)
+		clear(req.secretBytes)
 		return
 	}
 	if slots.ops == nil {
 		n, err := conc.NewNursery(ctx)
 		if err != nil {
 			clear(req.passphrase)
+			clear(req.secretBytes)
 			return
 		}
 		slots.ops = n
 	}
 	if err := slots.ops.Go(func(opCtx context.Context) error {
 		defer clear(req.passphrase)
+		defer clear(req.secretBytes)
 		c.runManagedOp(opCtx, req)
 		return nil
 	}); err != nil {
 		clear(req.passphrase)
+		clear(req.secretBytes)
 	}
 }
 
@@ -87,6 +93,10 @@ func (c *workbenchController) runVaultUnlockKeyFile(ctx context.Context, store s
 }
 
 func (c *workbenchController) runUpsertNodeBundle(ctx context.Context, req actionRequest) {
+	if req.enrollPassword {
+		c.runUpsertPasswordNodeBundle(ctx, req)
+		return
+	}
 	im := c.cfg.InventoryMutator
 	if im == nil || req.bundle == nil {
 		c.sendMutationErr(ctx, NodeMutationSave, req.target, req.formSeq, i18n.E(i18n.KeyTUIErrInventoryMutUnsupported))
@@ -105,6 +115,87 @@ func (c *workbenchController) runUpsertNodeBundle(ctx context.Context, req actio
 	}
 	res, err := im.UpsertManagedNodeBundle(ctx, upsertReq)
 	c.finishAssetMutation(ctx, NodeMutationSave, req.target, req.formSeq, res, err)
+}
+
+func (c *workbenchController) runUpsertPasswordNodeBundle(ctx context.Context, req actionRequest) {
+	defer clear(req.secretBytes)
+	vs := c.cfg.VaultSaga
+	if vs == nil || req.bundle == nil {
+		c.sendMutationErr(ctx, NodeMutationSave, req.target, req.formSeq, i18n.E(i18n.KeyTUIErrVaultControlUnsupported))
+		return
+	}
+	if len(req.secretBytes) == 0 {
+		c.sendMutationErr(ctx, NodeMutationSave, req.target, req.formSeq, i18n.E(i18n.KeyTUIErrNodePasswordEmpty))
+		return
+	}
+	expRev, err := tuiform.ParseOptionalRevision(req.expectedRev)
+	if err != nil {
+		c.sendMutationErr(ctx, NodeMutationSave, req.target, req.formSeq, err)
+		return
+	}
+	bundle := *req.bundle
+	placeholderAuth := inventory.NewAuthPasswordPrompt()
+	// Both callbacks derive plans purely from snap.Graph() without re-entering inventory APIs.
+	sagaReq := engine.VaultSagaRequest{
+		NodeID:           req.target,
+		TargetStore:      vs.DefaultVaultStore(),
+		ExpectedRevision: expRev,
+		Action:           "tui_node_password_enroll",
+		ScopeSummary:     "tui upsert password node " + req.target,
+		ResolveOldRefs: func(_ context.Context, snap engine.InventorySnapshot) (algebraic.Option[secret.Ref], []secret.Ref, error) {
+			if !snap.IsValid() {
+				return algebraic.None[secret.Ref](), nil, inventory.ErrInvalidGraph
+			}
+			_, oldRefs, pErr := tuiform.PlanPasswordNodeBundleGraph(snap.Graph(), bundle, placeholderAuth)
+			if pErr != nil {
+				return algebraic.None[secret.Ref](), nil, pErr
+			}
+			if len(oldRefs) == 0 {
+				return algebraic.None[secret.Ref](), nil, nil
+			}
+			return algebraic.Some(oldRefs[0]), oldRefs[1:], nil
+		},
+		MutateGraph: func(_ context.Context, snap engine.InventorySnapshot, newRef secret.Ref) (inventory.Graph, error) {
+			if !snap.IsValid() {
+				return algebraic.Zero[inventory.Graph](), inventory.ErrInvalidGraph
+			}
+			pwAuth, aErr := inventory.NewAuthPassword(newRef)
+			if aErr != nil {
+				return algebraic.Zero[inventory.Graph](), aErr
+			}
+			nextGraph, _, pErr := tuiform.PlanPasswordNodeBundleGraph(snap.Graph(), bundle, pwAuth)
+			return nextGraph, pErr
+		},
+	}
+	res, err := vs.ExecuteVaultSagaFromBytes(ctx, sagaReq, req.secretBytes)
+	c.finishPasswordSagaMutation(ctx, req.target, req.formSeq, res, err)
+}
+
+func (c *workbenchController) finishPasswordSagaMutation(
+	ctx context.Context,
+	target string,
+	formSeq uint64,
+	res engine.SagaResult,
+	err error,
+) {
+	c.reportHaltedIfNeeded(ctx, err)
+	committed := err == nil ||
+		res.StateKind() == fsm.VaultSagaKindCompleted ||
+		res.IsUncertainDurability() ||
+		res.IsFailedUncertain()
+	var rev string
+	if r, ok := res.Revision().Get(); ok && r.IsValid() {
+		rev = r.String()
+	}
+	var refreshed *InventoryLoadedMsg
+	if committed || errors.Is(err, engine.ErrRevisionConflict) {
+		loaded := c.loadInventoryMsg(ctx)
+		refreshed = &loaded
+	}
+	sendMsg(ctx, c.prog, NodeMutationResultMsg{
+		Kind: NodeMutationSave, Target: target, Revision: rev, Seq: formSeq,
+		Committed: committed, Refreshed: refreshed, Err: err,
+	})
 }
 
 func (c *workbenchController) sendMutationErr(ctx context.Context, kind NodeMutationKind, target string, seq uint64, err error) {
