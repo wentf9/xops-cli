@@ -7,6 +7,7 @@ import (
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
 	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
 	"github.com/wentf9/xops-cli/core/domain/inventory"
+	"github.com/wentf9/xops-cli/core/domain/option"
 	"github.com/wentf9/xops-cli/core/domain/pathalg"
 	"github.com/wentf9/xops-cli/core/internal/gate"
 	"github.com/wentf9/xops-cli/core/internal/usecase/inventory/internal/invresolve"
@@ -22,9 +23,26 @@ type PreparedImportSource struct {
 	SymlinkPolicy        pathalg.SymlinkPolicy
 	IgnoreUnknownColumns bool
 	ColumnMap            map[string]string
+	DefaultProfiles      []inventory.ProfileID
+	DefaultIdentity      algebraic.Option[inventory.IdentityID]
+	DefaultAuthKind      string
+	DefaultUser          algebraic.Option[option.Username]
+	Sheet                string
 	Format               string
 	SourceName           string
 	FilePath             string
+}
+
+func tabularOptionsFromReq(req ImportSourceRequest) (ports.TabularImportOptions, error) {
+	return ports.NewTabularImportOptions(ports.TabularImportOptionsSpec{
+		IgnoreUnknownColumns: req.IgnoreUnknownColumns,
+		ColumnMap:            req.ColumnMap,
+		DefaultProfiles:      req.DefaultProfiles,
+		DefaultIdentity:      req.DefaultIdentity,
+		DefaultAuthKind:      req.DefaultAuthKind,
+		DefaultUser:          req.DefaultUser,
+		Sheet:                req.Sheet,
+	})
 }
 
 func ValidateImportRequest(req ImportSourceRequest, expRev algebraic.Option[ports.Revision], strictAgentOrMCP bool) (inventory.ImportSyncMode, error) {
@@ -40,15 +58,13 @@ func ValidateImportRequest(req ImportSourceRequest, expRev algebraic.Option[port
 			return inventory.ImportSyncInvalid, domi18n.EF(gate.ErrAuthorizationDenied, domi18n.KeyUCInvSyncPruneForbidden)
 		}
 	}
-	if req.Bundle.IsSome() && (req.IgnoreUnknownColumns || len(req.ColumnMap) > 0) {
-		return inventory.ImportSyncInvalid, domi18n.EF(invresolve.ErrInvalidRequest, domi18n.KeyCommonMutuallyExclusive,
-			domi18n.Str("first", "Bundle"), domi18n.Str("second", "IgnoreUnknownColumns/ColumnMap"))
-	}
-	if _, err := ports.NewTabularImportOptions(ports.TabularImportOptionsSpec{
-		IgnoreUnknownColumns: req.IgnoreUnknownColumns,
-		ColumnMap:            req.ColumnMap,
-	}); err != nil {
+	tabOpts, err := tabularOptionsFromReq(req)
+	if err != nil {
 		return inventory.ImportSyncInvalid, domi18n.WrapSentinel(invresolve.ErrInvalidRequest, err)
+	}
+	if req.Bundle.IsSome() && tabOpts.HasOptions() {
+		return inventory.ImportSyncInvalid, domi18n.EF(invresolve.ErrInvalidRequest, domi18n.KeyCommonMutuallyExclusive,
+			domi18n.Str("first", "Bundle"), domi18n.Str("second", "TabularImportOptions"))
 	}
 	return invresolve.ValidateImportSource(invresolve.ImportSourceSpec{
 		Format: req.Format, HasReader: req.Reader != nil, FilePath: req.FilePath,
@@ -63,10 +79,7 @@ func ResolveImportBundle(
 	req ImportSourceRequest,
 	mode inventory.ImportSyncMode,
 ) (PreparedImportSource, error) {
-	tabOpts, err := ports.NewTabularImportOptions(ports.TabularImportOptionsSpec{
-		IgnoreUnknownColumns: req.IgnoreUnknownColumns,
-		ColumnMap:            req.ColumnMap,
-	})
+	tabOpts, err := tabularOptionsFromReq(req)
 	if err != nil {
 		return PreparedImportSource{}, domi18n.WrapSentinel(invresolve.ErrInvalidRequest, err)
 	}
@@ -74,6 +87,8 @@ func ResolveImportBundle(
 		SyncMode: mode, SyncScope: req.SyncScope, MergePolicy: req.MergePolicy,
 		FollowIncludes: req.FollowIncludes, SymlinkPolicy: req.SymlinkPolicy,
 		IgnoreUnknownColumns: tabOpts.IgnoreUnknownColumns(), ColumnMap: tabOpts.ColumnMap(),
+		DefaultProfiles: tabOpts.DefaultProfiles(), DefaultIdentity: tabOpts.DefaultIdentity(),
+		DefaultAuthKind: tabOpts.DefaultAuthKind(), DefaultUser: tabOpts.DefaultUser(), Sheet: tabOpts.Sheet(),
 		Format: strings.ToLower(strings.TrimSpace(req.Format)), SourceName: req.SourceName,
 	}
 	if b, ok := req.Bundle.Get(); ok {

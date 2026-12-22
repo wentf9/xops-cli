@@ -8,22 +8,24 @@ import (
 )
 
 type ImportBundleSpec struct {
-	SourceFormat string
-	Hosts        []Host
-	Identities   []Identity
-	Nodes        []Node
-	Warnings     []ImportWarning
+	SourceFormat               string
+	Hosts                      []Host
+	Identities                 []Identity
+	Nodes                      []Node
+	Warnings                   []ImportWarning
+	PreferProfileIdentityNodes []NodeID
 }
 
 //xops:opaque
 //xops:failclosed
 type ImportBundle struct {
-	sourceFormat string
-	hosts        []Host
-	identities   []Identity
-	nodes        []Node
-	warnings     []ImportWarning
-	valid        bool
+	sourceFormat               string
+	hosts                      []Host
+	identities                 []Identity
+	nodes                      []Node
+	warnings                   []ImportWarning
+	preferProfileIdentityNodes []NodeID
+	valid                      bool
 }
 
 func NewImportBundle(spec ImportBundleSpec) (ImportBundle, error) {
@@ -47,7 +49,26 @@ func NewImportBundle(spec ImportBundleSpec) (ImportBundle, error) {
 	if err != nil {
 		return ImportBundle{}, err
 	}
-	return ImportBundle{fmtName, hosts, idents, nodes, warnings, true}, nil
+	preferProf, err := cloneAndSortNodeIDs(spec.PreferProfileIdentityNodes)
+	if err != nil {
+		return ImportBundle{}, err
+	}
+	return ImportBundle{fmtName, hosts, idents, nodes, warnings, preferProf, true}, nil
+}
+
+func cloneAndSortNodeIDs(raw []NodeID) ([]NodeID, error) {
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	out := make([]NodeID, len(raw))
+	for i, id := range raw {
+		if !id.IsValid() {
+			return nil, domi18n.EF(ErrInvalidImportBundle, domi18n.KeyCommonIndexInvalid, domi18n.Str("field", "prefer_profile_identity_nodes"), domi18n.Int("index", i))
+		}
+		out[i] = id
+	}
+	slices.SortFunc(out, NodeID.Compare)
+	return slices.Compact(out), nil
 }
 
 func validateBundleNodes(raw []Node) ([]Node, error) {
@@ -72,10 +93,14 @@ func (b ImportBundle) Hosts() []Host             { return slices.Clone(b.hosts) 
 func (b ImportBundle) Identities() []Identity    { return slices.Clone(b.identities) }
 func (b ImportBundle) Nodes() []Node             { return slices.Clone(b.nodes) }
 func (b ImportBundle) Warnings() []ImportWarning { return slices.Clone(b.warnings) }
+func (b ImportBundle) PreferProfileIdentityNodes() []NodeID {
+	return slices.Clone(b.preferProfileIdentityNodes)
+}
 func (b ImportBundle) Equal(o ImportBundle) bool {
 	return b.IsValid() && o.IsValid() && b.sourceFormat == o.sourceFormat &&
 		slices.EqualFunc(b.hosts, o.hosts, Host.Equal) && slices.EqualFunc(b.identities, o.identities, Identity.Equal) &&
-		slices.EqualFunc(b.nodes, o.nodes, Node.Equal) && slices.EqualFunc(b.warnings, o.warnings, ImportWarning.Equal)
+		slices.EqualFunc(b.nodes, o.nodes, Node.Equal) && slices.EqualFunc(b.warnings, o.warnings, ImportWarning.Equal) &&
+		slices.EqualFunc(b.preferProfileIdentityNodes, o.preferProfileIdentityNodes, NodeID.Equal)
 }
 
 func PlanImport(existing Graph, bundle ImportBundle) (ImportReport, error) {

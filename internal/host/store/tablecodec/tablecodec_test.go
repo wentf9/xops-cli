@@ -198,8 +198,9 @@ func TestScanHeaderRow_PreambleAliasesToleranceAndForbidden(t *testing.T) {
 		}
 	}
 
-	if _, _, err := tablecodec.ScanHeaderRow([][]string{{"name", "host"}}, tablecodec.ColumnOptions{}); !errors.Is(err, tablecodec.ErrInvalidTable) {
-		t.Fatalf("missing user column must fail, got %v", err)
+	noUserCols, _, err := tablecodec.ScanHeaderRow([][]string{{"name", "host", "profiles"}, {"w1", "192.0.2.1", "prod"}}, tablecodec.ColumnOptions{})
+	if err != nil || !noUserCols.HasHeader || noUserCols.User != -1 || noUserCols.Profiles != 2 {
+		t.Fatalf("missing user column should be allowed in headered mode: cols=%+v err=%v", noUserCols, err)
 	}
 	if _, _, err := tablecodec.ScanHeaderRow([][]string{{"name", "user"}}, tablecodec.ColumnOptions{}); !errors.Is(err, tablecodec.ErrInvalidTable) {
 		t.Fatalf("missing host column must fail, got %v", err)
@@ -222,5 +223,22 @@ func TestScanHeaderRow_HeaderlessForbiddenWordAndHeaderWithForbidden(t *testing.
 	// A header row with >=2 known columns plus a forbidden column must still fail closed.
 	if _, _, err := tablecodec.ScanHeaderRow([][]string{{"host", "user", "22", "password"}}, tablecodec.ColumnOptions{}); !errors.Is(err, tablecodec.ErrPlaintextSecretForbidden) {
 		t.Fatalf("header row with password column must fail, got %v", err)
+	}
+	// Single-column host header and host+unknown header enter header mode.
+	cols1, data1, err1 := tablecodec.ScanHeaderRow([][]string{{"host"}, {"192.0.2.1"}}, tablecodec.ColumnOptions{})
+	if err1 != nil || !cols1.HasHeader || cols1.Host != 0 || len(data1) != 1 {
+		t.Fatalf("single-column host header misclassified: cols=%+v data=%d err=%v", cols1, len(data1), err1)
+	}
+	cols2, data2, err2 := tablecodec.ScanHeaderRow(
+		[][]string{{"IP", "负责人"}, {"192.0.2.1", "alice"}},
+		tablecodec.ColumnOptions{IgnoreUnknownColumns: true},
+	)
+	if err2 != nil || !cols2.HasHeader || cols2.Host != 0 || len(cols2.IgnoredColumns) != 1 || len(data2) != 1 {
+		t.Fatalf("host+unknown header misclassified: cols=%+v data=%d err=%v", cols2, len(data2), err2)
+	}
+	// 4-column headerless row whose alias happens to be "host" stays headerless.
+	colsH4, dataH4, errH4 := tablecodec.ScanHeaderRow([][]string{{"host", "192.0.2.1", "22", "ops"}}, tablecodec.ColumnOptions{})
+	if errH4 != nil || colsH4.HasHeader || len(dataH4) != 1 {
+		t.Fatalf("headerless 4-col with alias=host misclassified: cols=%+v err=%v", colsH4, errH4)
 	}
 }

@@ -212,7 +212,7 @@ func assertMultiLevelPrefixExec(t *testing.T, cat *i18n.Catalog) {
 		t.Fatalf("creds --lang zh status 失败: code=%d out=%q err=%q", code, hCreds.stdout.String(), hCreds.stderr.String())
 	}
 	hCfg := newFullAppHarness(t, func(cfg *cli.AppConfig) { cfg.Catalog = cat }, nil)
-	if code := hCfg.app.Run(context.Background(), []string{"config", "--lang", "zh", "formats"}); code != clikit.ExitOK || hCfg.factoryCalls != 0 || hCfg.stdout.String() != "csv\nopenssh\n" {
+	if code := hCfg.app.Run(context.Background(), []string{"config", "--lang", "zh", "formats"}); code != clikit.ExitOK || hCfg.factoryCalls != 0 || hCfg.stdout.String() != "csv\nopenssh\nxlsx\n" {
 		t.Fatalf("config --lang zh formats 失败: code=%d calls=%d out=%q err=%q", code, hCfg.factoryCalls, hCfg.stdout.String(), hCfg.stderr.String())
 	}
 	hAudit := newFullAppHarness(t, func(cfg *cli.AppConfig) {

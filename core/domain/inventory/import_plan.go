@@ -110,7 +110,7 @@ func classifyNodeImport[T any, K comparable](
 	keyOf func(T) K,
 	strOf func(K) string,
 	aliasesOf func(T) []string,
-	refsAvail func(T) bool,
+	refCheck func(T) string,
 	eq func(T, T) bool,
 	emit func(ImportEntry),
 ) []T {
@@ -126,7 +126,7 @@ func classifyNodeImport[T any, K comparable](
 	}
 	merged := slices.Clone(existing)
 	for _, n := range incoming {
-		entry := classifyOneNode(n, keyOf, strOf, aliasesOf, refsAvail, eq, nodeMap, idStrSet, aliasOwner)
+		entry := classifyOneNode(n, keyOf, strOf, aliasesOf, refCheck, eq, nodeMap, idStrSet, aliasOwner)
 		emit(entry)
 		if entry.Action == ImportActionAdd {
 			registerEntityAliases(strOf(keyOf(n)), aliasesOf(n), idStrSet, aliasOwner)
@@ -141,7 +141,7 @@ func classifyOneNode[T any, K comparable](
 	keyOf func(T) K,
 	strOf func(K) string,
 	aliasesOf func(T) []string,
-	refsAvail func(T) bool,
+	refCheck func(T) string,
 	eq func(T, T) bool,
 	nodeMap map[K]T,
 	idStrSet map[string]bool,
@@ -149,8 +149,8 @@ func classifyOneNode[T any, K comparable](
 ) ImportEntry {
 	k := keyOf(n)
 	id := strOf(k)
-	if !refsAvail(n) {
-		return ImportEntry{AssetKind: "node", AssetID: id, Action: ImportActionConflict, Reason: "dangling_host_or_identity_ref"}
+	if reason := refCheck(n); reason != "" {
+		return ImportEntry{AssetKind: "node", AssetID: id, Action: ImportActionConflict, Reason: reason}
 	}
 	if prev, exists := nodeMap[k]; exists {
 		if eq(prev, n) {

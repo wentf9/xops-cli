@@ -134,6 +134,7 @@ const (
 	KeyCLIConfigInitSessionUnlocked   domi18n.MessageID = "cli.config.init.session_unlocked"
 	KeyCLIConfigInitNextStep          domi18n.MessageID = "cli.config.init.next_step"
 	KeyCLIConfigSchemaCSVText         domi18n.MessageID = "cli.config.schema.csv"
+	KeyCLIConfigSchemaXLSXText        domi18n.MessageID = "cli.config.schema.xlsx"
 	KeyCLIConfigSchemaOpenSSHText     domi18n.MessageID = "cli.config.schema.openssh"
 	KeyCLIVaultStateReadyKeyFile      domi18n.MessageID = "cli.vault.state.ready_keyfile"
 	KeyCLIVaultStateLocked            domi18n.MessageID = "cli.vault.state.locked"
@@ -162,6 +163,7 @@ const (
 	KeyCLIHintHostsAddIdentity        domi18n.MessageID = "cli.hint.hosts_add_identity"
 
 	KeyCLIConfigImportFormatUndetected domi18n.MessageID = "cli.err.config.format_undetected"
+	KeyCLIConfigImportXLSUnsupported   domi18n.MessageID = "cli.err.config.xls_unsupported"
 	KeyCLIConfigInitFlagConflict       domi18n.MessageID = "cli.config.init.flag_conflict"
 	KeyCLIHostsIDArgConflict           domi18n.MessageID = "cli.err.hosts.id_arg_conflict"
 	KeyCLIVaultMigrateSameStore        domi18n.MessageID = "cli.err.vault.migrate_same_store"

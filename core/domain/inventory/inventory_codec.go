@@ -72,11 +72,12 @@ type (
 		Description          string                                    `json:"description,omitzero"`
 	}
 	importBundleWire struct {
-		SourceFormat string          `json:"source_format"`
-		Hosts        []Host          `json:"hosts,omitzero"`
-		Identities   []Identity      `json:"identities,omitzero"`
-		Nodes        []Node          `json:"nodes,omitzero"`
-		Warnings     []ImportWarning `json:"warnings,omitzero"`
+		SourceFormat               string          `json:"source_format"`
+		Hosts                      []Host          `json:"hosts,omitzero"`
+		Identities                 []Identity      `json:"identities,omitzero"`
+		Nodes                      []Node          `json:"nodes,omitzero"`
+		Warnings                   []ImportWarning `json:"warnings,omitzero"`
+		PreferProfileIdentityNodes []NodeID        `json:"prefer_profile_identity_nodes,omitzero"`
 	}
 	proxyRouteField struct{ route option.ProxyRoute }
 )
@@ -332,7 +333,14 @@ func (n *Node) UnmarshalJSONFrom(d *jsontext.Decoder) error {
 	})
 }
 func (b ImportBundle) MarshalJSONTo(e *jsontext.Encoder) error {
-	return marshalValidWire(e, b.IsValid(), ErrInvalidImportBundle, importBundleWire{b.sourceFormat, b.hosts, b.identities, b.nodes, b.warnings})
+	return marshalValidWire(e, b.IsValid(), ErrInvalidImportBundle, importBundleWire{
+		SourceFormat:               b.sourceFormat,
+		Hosts:                      b.hosts,
+		Identities:                 b.identities,
+		Nodes:                      b.nodes,
+		Warnings:                   b.warnings,
+		PreferProfileIdentityNodes: b.preferProfileIdentityNodes,
+	})
 }
 func (b *ImportBundle) UnmarshalJSONFrom(d *jsontext.Decoder) error {
 	return unmarshalJSON(b, d, ErrInvalidImportBundle, func(w importBundleWire) (ImportBundle, error) { return NewImportBundle(ImportBundleSpec(w)) })

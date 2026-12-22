@@ -134,5 +134,6 @@ func (i *CSVImporter) parseCSVBytes(
 		defaultPort: i.defaultPort,
 		syncKey:     syncKey,
 		originFile:  originFile,
+		tabOpts:     tabOpts,
 	})
 }

@@ -1,6 +1,7 @@
 package assetfmt
 
 import (
+	"bytes"
 	"encoding/csv"
 	"fmt"
 	"io"
@@ -166,6 +167,9 @@ func DetectImportFormatFromPath(rawPath string) string {
 	if strings.HasSuffix(base, ".csv") {
 		return "csv"
 	}
+	if strings.HasSuffix(base, ".xlsx") {
+		return "xlsx"
+	}
 	switch base {
 	case "config", "ssh_config", "sshd_config", ".sshconfig", ".ssh_config":
 		return "openssh"
@@ -179,7 +183,18 @@ func DetectImportFormatFromPath(rawPath string) string {
 	return ""
 }
 
+func IsOLE2Content(raw []byte) bool {
+	return bytes.HasPrefix(raw, []byte{0xD0, 0xCF, 0x11, 0xE0})
+}
+
 func DetectImportFormatFromContent(raw []byte) string {
+	if IsOLE2Content(raw) {
+		return ""
+	}
+	if (bytes.HasPrefix(raw, []byte{'P', 'K', 0x03, 0x04}) || bytes.HasPrefix(raw, []byte{'P', 'K', 0x05, 0x06})) &&
+		bytes.Contains(raw, []byte("xl/")) {
+		return "xlsx"
+	}
 	text, ok := engine.DecodeImportSample(raw)
 	if !ok {
 		return ""

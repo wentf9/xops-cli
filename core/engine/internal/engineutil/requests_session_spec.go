@@ -57,6 +57,11 @@ type (
 		Bundle                           algebraic.Option[inventory.ImportBundle]
 		IgnoreUnknownColumns             bool
 		ColumnMap                        map[string]string
+		DefaultProfiles                  []inventory.ProfileID
+		DefaultIdentity                  algebraic.Option[inventory.IdentityID]
+		DefaultAuthKind                  string
+		DefaultUser                      algebraic.Option[option.Username]
+		Sheet                            string
 		ExpectedRevision                 algebraic.Option[ports.Revision]
 		DryRun                           bool
 	}

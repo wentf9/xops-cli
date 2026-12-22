@@ -12,20 +12,32 @@ import (
 	"github.com/wentf9/xops-cli/core/domain/inventory"
 	"github.com/wentf9/xops-cli/core/domain/netaddr"
 	"github.com/wentf9/xops-cli/core/domain/option"
+	"github.com/wentf9/xops-cli/core/domain/secret"
 	"github.com/wentf9/xops-cli/core/ports"
 	"github.com/wentf9/xops-cli/internal/host/store/tablecodec"
 	"github.com/wentf9/xops-cli/internal/i18n"
 )
 
+const maxTableRowProfiles = 8
+
 type tableBundleInput struct {
-	format      string
-	cols        tablecodec.ColumnMap
-	rows        [][]string
-	encoding    string
-	transcoded  bool
-	defaultPort uint16
-	syncKey     string
-	originFile  string
+	format        string
+	cols          tablecodec.ColumnMap
+	rows          [][]string
+	encoding      string
+	transcoded    bool
+	selectedSheet string
+	otherSheets   []string
+	defaultPort   uint16
+	syncKey       string
+	originFile    string
+	tabOpts       ports.TabularImportOptions
+}
+
+type tableRowIdentityDecision struct {
+	identRef      algebraic.Option[inventory.IdentityID]
+	ident         algebraic.Option[inventory.Identity]
+	preferProfile bool
 }
 
 func mapTableCodecErr(err error) error {
@@ -35,6 +47,12 @@ func mapTableCodecErr(err error) error {
 	switch {
 	case errors.Is(err, tablecodec.ErrPlaintextSecretForbidden):
 		return domi18n.WrapSentinel(ports.ErrInvalidArgument, domi18n.WrapSentinel(ErrPlaintextSecretForbidden, err))
+	case errors.Is(err, tablecodec.ErrXLSUnsupported):
+		return domi18n.WrapSentinel(ports.ErrUnsupported, err)
+	case errors.Is(err, tablecodec.ErrSheetNotFound):
+		return domi18n.WrapSentinel(ports.ErrNotFound, err)
+	case errors.Is(err, tablecodec.ErrInvalidXLSX):
+		return domi18n.WrapSentinel(ports.ErrCorruptData, err)
 	case errors.Is(err, tablecodec.ErrInvalidTable):
 		if errors.Is(err, ports.ErrInvalidArgument) {
 			return domi18n.WrapSentinel(ports.ErrInvalidArgument, domi18n.WrapSentinel(ErrInvalidCSV, err))
@@ -57,16 +75,21 @@ func buildBundleFromTable(in tableBundleInput) (inventory.ImportBundle, error) {
 	appendTableMetaWarnings(&spec, in)
 	usedIDs := preallocateTableNodeIDs(in.cols, in.rows)
 	for rowIdx, rec := range in.rows {
-		if err := validateTableRowWidth(in.cols, rec, rowIdx+1); err != nil {
+		if err := validateTableRowWidth(in.format, in.cols, rec, rowIdx+1); err != nil {
 			return algebraic.Zero[inventory.ImportBundle](), err
 		}
-		h, id, n, err := decodeTableRow(&spec, in, rec, rowIdx+1, usedIDs)
+		h, idOpt, n, preferProf, err := decodeTableRow(&spec, in, rec, rowIdx+1, usedIDs)
 		if err != nil {
 			return algebraic.Zero[inventory.ImportBundle](), err
 		}
 		spec.Hosts = append(spec.Hosts, h)
-		spec.Identities = append(spec.Identities, id)
+		if id, ok := idOpt.Get(); ok {
+			spec.Identities = append(spec.Identities, id)
+		}
 		spec.Nodes = append(spec.Nodes, n)
+		if preferProf {
+			spec.PreferProfileIdentityNodes = append(spec.PreferProfileIdentityNodes, n.ID())
+		}
 	}
 	return inventory.NewImportBundle(spec)
 }
@@ -84,20 +107,32 @@ func appendTableMetaWarnings(spec *inventory.ImportBundleSpec, in tableBundleInp
 		appendLocalizedImportWarning(spec, "table_ignored_columns", in.format,
 			i18n.NewMessage(i18n.KeyHostStoreImportWarnIgnoredCols, i18n.BoundStr("columns", strings.Join(in.cols.IgnoredColumns, ", "))))
 	}
+	if len(in.otherSheets) > 0 {
+		appendLocalizedImportWarning(spec, "table_xlsx_multiple_sheets", in.selectedSheet,
+			i18n.NewMessage(
+				i18n.KeyHostStoreImportWarnMultiSheet,
+				i18n.BoundStr("selected", in.selectedSheet),
+				i18n.BoundStr("others", strings.Join(in.otherSheets, ", ")),
+			))
+	}
 }
 
-func validateTableRowWidth(cols tablecodec.ColumnMap, rec []string, rowNo int) error {
+func validateTableRowWidth(format string, cols tablecodec.ColumnMap, rec []string, rowNo int) error {
 	want := 4
 	if cols.HasHeader {
 		want = cols.HeaderLen
 	}
-	if len(rec) != want {
-		return domi18n.WrapSentinel(
-			ports.ErrCorruptData,
-			i18n.EF(ErrInvalidCSV, i18n.KeyHostStoreCSVColumnCountMismatch, i18n.Int("row", rowNo), i18n.Int("got", len(rec)), i18n.Int("want", want)),
-		)
+	if format == xlsxFormatName && cols.HasHeader {
+		if len(rec) <= want {
+			return nil
+		}
+	} else if len(rec) == want {
+		return nil
 	}
-	return nil
+	return domi18n.WrapSentinel(
+		ports.ErrCorruptData,
+		i18n.EF(ErrInvalidCSV, i18n.KeyHostStoreCSVColumnCountMismatch, i18n.Int("row", rowNo), i18n.Int("got", len(rec)), i18n.Int("want", want)),
+	)
 }
 
 func preallocateTableNodeIDs(cols tablecodec.ColumnMap, rows [][]string) map[string]bool {
@@ -120,25 +155,38 @@ func decodeTableRow(
 	rec []string,
 	rowNo int,
 	usedIDs map[string]bool,
-) (h inventory.Host, id inventory.Identity, n inventory.Node, err error) {
+) (h inventory.Host, idOpt algebraic.Option[inventory.Identity], n inventory.Node, preferProf bool, err error) {
 	rawHost := tablecodec.Cell(rec, in.cols.Host)
 	ep, err := parseTableEndpoint(rawHost, tablecodec.Cell(rec, in.cols.Port), in.defaultPort)
 	if err != nil {
-		return h, id, n, i18n.WrapS(ErrInvalidCSV, err, i18n.KeyHostStoreCSVRowInvalidField, i18n.Int("row", rowNo), i18n.Str("field", "endpoint"))
+		return h, idOpt, n, false, rowFieldErr(rowNo, "endpoint", err)
 	}
 	nid, err := resolveTableNodeID(spec, in.cols, rec, rawHost, ep, rowNo, usedIDs)
 	if err != nil {
-		return h, id, n, err
+		return h, idOpt, n, false, err
 	}
-	user, err := option.ParseUsername(tablecodec.Cell(rec, in.cols.User))
+	profiles, err := parseTableRowProfiles(tablecodec.Cell(rec, in.cols.Profiles), in.tabOpts)
 	if err != nil {
-		return h, id, n, i18n.WrapS(ErrInvalidCSV, err, i18n.KeyHostStoreCSVRowInvalidField, i18n.Int("row", rowNo), i18n.Str("field", "user"))
+		return h, idOpt, n, false, rowFieldErr(rowNo, "profiles", err)
 	}
-	auth, err := parseTableAuth(tablecodec.Cell(rec, in.cols.KeyPath), tablecodec.Cell(rec, in.cols.CertPath))
+	syncSrc, err := buildOptionalSyncSource(in.format, in.syncKey, nid.String(), in.originFile)
 	if err != nil {
-		return h, id, n, i18n.WrapS(ErrInvalidCSV, err, i18n.KeyHostStoreCSVRowInvalidField, i18n.Int("row", rowNo), i18n.Str("field", "auth"))
+		return h, idOpt, n, false, err
 	}
-	return buildTableEntities(in.format, nid, ep, user, auth, in.cols, rec, rowNo, in.syncKey, in.originFile)
+	h, err = buildImportedHost(nid, ep, syncSrc)
+	if err != nil {
+		return h, idOpt, n, false, err
+	}
+	dec, err := resolveTableRowIdentity(nid, in.cols, rec, in.tabOpts, profiles, syncSrc, rowNo)
+	if err != nil {
+		return h, idOpt, n, false, err
+	}
+	n, err = buildTableNode(nid, h.ID(), dec.identRef, profiles, in.cols, rec, rowNo, syncSrc)
+	return h, dec.ident, n, dec.preferProfile, err
+}
+
+func rowFieldErr(rowNo int, field string, err error) error {
+	return i18n.WrapS(ErrInvalidCSV, err, i18n.KeyHostStoreCSVRowInvalidField, i18n.Int("row", rowNo), i18n.Str("field", field))
 }
 
 func resolveTableNodeID(
@@ -154,13 +202,13 @@ func resolveTableNodeID(
 	if rawName != "" || !cols.HasHeader {
 		nid, err := inventory.ParseNodeID(rawName)
 		if err != nil {
-			return algebraic.Zero[inventory.NodeID](), i18n.WrapS(ErrInvalidCSV, err, i18n.KeyHostStoreCSVRowInvalidField, i18n.Int("row", rowNo), i18n.Str("field", "alias"))
+			return algebraic.Zero[inventory.NodeID](), rowFieldErr(rowNo, "alias", err)
 		}
 		return nid, nil
 	}
 	nid, err := deriveTableNodeID(ep.Host(), usedIDs)
 	if err != nil {
-		return algebraic.Zero[inventory.NodeID](), i18n.WrapS(ErrInvalidCSV, err, i18n.KeyHostStoreCSVRowInvalidField, i18n.Int("row", rowNo), i18n.Str("field", "alias"))
+		return algebraic.Zero[inventory.NodeID](), rowFieldErr(rowNo, "alias", err)
 	}
 	appendLocalizedImportWarning(spec, "table_derived_node_id", rawHost, i18n.NewMessage(
 		i18n.KeyHostStoreImportWarnDerivedID,
@@ -198,37 +246,260 @@ func allocateHashedNodeID(base string, usedIDs map[string]bool) string {
 	return cand
 }
 
-func buildTableEntities(
-	format string,
-	nid inventory.NodeID, ep netaddr.Endpoint, user option.Username, auth inventory.AuthMethod,
-	cols tablecodec.ColumnMap, rec []string, rowNo int, syncKey, originFile string,
-) (h inventory.Host, id inventory.Identity, n inventory.Node, err error) {
-	syncSrc, err := buildOptionalSyncSource(format, syncKey, nid.String(), originFile)
+func buildImportedHost(nid inventory.NodeID, ep netaddr.Endpoint, syncSrc algebraic.Option[inventory.SyncSource]) (inventory.Host, error) {
+	hid, err := inventory.ParseHostID(inventory.FormatBoundedDerivedID("host-", nid.String()))
 	if err != nil {
-		return h, id, n, err
+		return algebraic.Zero[inventory.Host](), err
 	}
-	h, id, err = buildImportedHostIdentity(nid, ep, user, auth, syncSrc)
+	return inventory.NewHost(inventory.HostSpec{ID: hid, Endpoint: ep, SyncSource: syncSrc})
+}
+
+func buildImportedIdentity(
+	nid inventory.NodeID,
+	user option.Username,
+	auth inventory.AuthMethod,
+	syncSrc algebraic.Option[inventory.SyncSource],
+) (inventory.Identity, error) {
+	iid, err := inventory.ParseIdentityID(inventory.FormatBoundedDerivedID("ident-", nid.String()))
 	if err != nil {
-		return h, id, n, err
+		return algebraic.Zero[inventory.Identity](), err
 	}
+	return inventory.NewIdentity(inventory.IdentitySpec{ID: iid, User: user, Auth: auth, SyncSource: syncSrc})
+}
+
+func parseTableRowProfiles(raw string, tabOpts ports.TabularImportOptions) ([]inventory.ProfileID, error) {
+	parts := splitTableTagList(raw)
+	if len(parts) == 0 {
+		return tabOpts.DefaultProfiles(), nil
+	}
+	if len(parts) > maxTableRowProfiles {
+		return nil, i18n.EF(ports.ErrInvalidArgument, i18n.KeyHostStoreTableTooManyProfiles, i18n.Int("max", maxTableRowProfiles))
+	}
+	out := make([]inventory.ProfileID, 0, len(parts))
+	seen := make(map[inventory.ProfileID]bool, len(parts))
+	for _, p := range parts {
+		pid, err := inventory.ParseProfileID(p)
+		if err != nil {
+			return nil, err
+		}
+		if seen[pid] {
+			return nil, tableAuthConflictErr("duplicate_profile")
+		}
+		seen[pid] = true
+		out = append(out, pid)
+	}
+	return out, nil
+}
+
+func resolveTableRowIdentity(
+	nid inventory.NodeID,
+	cols tablecodec.ColumnMap,
+	rec []string,
+	tabOpts ports.TabularImportOptions,
+	profiles []inventory.ProfileID,
+	syncSrc algebraic.Option[inventory.SyncSource],
+	rowNo int,
+) (tableRowIdentityDecision, error) {
+	rawUser := tablecodec.Cell(rec, cols.User)
+	rawIdent := tablecodec.Cell(rec, cols.Identity)
+	rawKey := tablecodec.Cell(rec, cols.KeyPath)
+	rawCert := tablecodec.Cell(rec, cols.CertPath)
+	rawPWRef := tablecodec.Cell(rec, cols.PasswordRef)
+	rawAuthRaw := tablecodec.Cell(rec, cols.AuthKind)
+
+	authKind, err := normalizeTableAuthKind(rawAuthRaw)
+	if err != nil {
+		return tableRowIdentityDecision{}, rowFieldErr(rowNo, "auth_kind", err)
+	}
+	hasExplicitCred := rawKey != "" || rawCert != "" || rawPWRef != "" || authKind != ""
+	if rawIdent != "" && hasExplicitCred {
+		return tableRowIdentityDecision{}, rowFieldErr(rowNo, "auth", tableAuthConflictErr("identity+explicit_auth"))
+	}
+	userOpt, err := resolveTableRowUser(rawUser, tabOpts, rowNo)
+	if err != nil {
+		return tableRowIdentityDecision{}, err
+	}
+	if hasExplicitCred {
+		return buildExplicitRowIdentity(nid, userOpt, authKind, rawKey, rawCert, rawPWRef, syncSrc, rowNo)
+	}
+	effIdent, err := resolveEffectiveRowIdentID(rawIdent, tabOpts, rowNo)
+	if err != nil {
+		return tableRowIdentityDecision{}, err
+	}
+	if rid, ok := effIdent.Get(); ok {
+		return tableRowIdentityDecision{identRef: algebraic.Some(rid)}, nil
+	}
+	return buildDefaultOrProfileRowIdentity(nid, userOpt, profiles, tabOpts.DefaultAuthKind(), syncSrc, rowNo)
+}
+
+func resolveTableRowUser(rawUser string, tabOpts ports.TabularImportOptions, rowNo int) (algebraic.Option[option.Username], error) {
+	if rawUser == "" {
+		return tabOpts.DefaultUser(), nil
+	}
+	u, err := option.ParseUsername(rawUser)
+	if err != nil {
+		return algebraic.None[option.Username](), rowFieldErr(rowNo, "user", err)
+	}
+	return algebraic.Some(u), nil
+}
+
+func resolveEffectiveRowIdentID(rawIdent string, tabOpts ports.TabularImportOptions, rowNo int) (algebraic.Option[inventory.IdentityID], error) {
+	if rawIdent == "" {
+		return tabOpts.DefaultIdentity(), nil
+	}
+	id, err := inventory.ParseIdentityID(rawIdent)
+	if err != nil {
+		return algebraic.None[inventory.IdentityID](), rowFieldErr(rowNo, "identity", err)
+	}
+	return algebraic.Some(id), nil
+}
+
+func buildExplicitRowIdentity(
+	nid inventory.NodeID,
+	userOpt algebraic.Option[option.Username],
+	authKind, rawKey, rawCert, rawPWRef string,
+	syncSrc algebraic.Option[inventory.SyncSource],
+	rowNo int,
+) (tableRowIdentityDecision, error) {
+	user, ok := userOpt.Get()
+	if !ok {
+		_, err := option.ParseUsername("")
+		return tableRowIdentityDecision{}, rowFieldErr(rowNo, "user", err)
+	}
+	auth, err := resolveExplicitRowAuth(authKind, rawKey, rawCert, rawPWRef)
+	if err != nil {
+		return tableRowIdentityDecision{}, rowFieldErr(rowNo, "auth", err)
+	}
+	id, err := buildImportedIdentity(nid, user, auth, syncSrc)
+	if err != nil {
+		return tableRowIdentityDecision{}, err
+	}
+	return tableRowIdentityDecision{identRef: algebraic.Some(id.ID()), ident: algebraic.Some(id)}, nil
+}
+
+func buildDefaultOrProfileRowIdentity(
+	nid inventory.NodeID,
+	userOpt algebraic.Option[option.Username],
+	profiles []inventory.ProfileID,
+	defaultAuthKind string,
+	syncSrc algebraic.Option[inventory.SyncSource],
+	rowNo int,
+) (tableRowIdentityDecision, error) {
+	user, ok := userOpt.Get()
+	if !ok {
+		return tableRowIdentityDecision{}, nil
+	}
+	auth, err := buildEffectiveDefaultAuth(defaultAuthKind)
+	if err != nil {
+		return tableRowIdentityDecision{}, rowFieldErr(rowNo, "auth", err)
+	}
+	id, err := buildImportedIdentity(nid, user, auth, syncSrc)
+	if err != nil {
+		return tableRowIdentityDecision{}, err
+	}
+	return tableRowIdentityDecision{
+		identRef:      algebraic.Some(id.ID()),
+		ident:         algebraic.Some(id),
+		preferProfile: len(profiles) > 0,
+	}, nil
+}
+
+func normalizeTableAuthKind(raw string) (string, error) {
+	norm := strings.ToLower(strings.TrimSpace(raw))
+	switch norm {
+	case "", "agent", "password_prompt", "private_key", "password":
+		return norm, nil
+	case "prompt":
+		return "password_prompt", nil
+	case "key":
+		return "private_key", nil
+	default:
+		return "", i18n.EF(ports.ErrInvalidArgument, i18n.KeyHostStoreTableInvalidAuthKind, i18n.BoundStr("value", raw))
+	}
+}
+
+func tableAuthConflictErr(reason string) error {
+	return i18n.EF(ports.ErrInvalidArgument, i18n.KeyHostStoreTableAuthConflict, i18n.BoundStr("reason", reason))
+}
+
+func resolveExplicitRowAuth(authKind, rawKey, rawCert, rawPWRef string) (inventory.AuthMethod, error) {
+	if rawPWRef != "" {
+		if rawKey != "" || rawCert != "" {
+			return nil, tableAuthConflictErr("password_ref+key_path")
+		}
+		if authKind != "" && authKind != "password" {
+			return nil, tableAuthConflictErr("password_ref+auth_kind")
+		}
+		ref, err := secret.ParseRef(rawPWRef)
+		if err != nil {
+			return nil, err
+		}
+		return inventory.NewAuthPassword(ref)
+	}
+	switch authKind {
+	case "password":
+		return nil, i18n.EF(ports.ErrInvalidArgument, i18n.KeyHostStoreTablePasswordNeedsRef)
+	case "agent":
+		if rawKey != "" || rawCert != "" {
+			return nil, tableAuthConflictErr("agent+key_path")
+		}
+		return inventory.NewAuthAgent(algebraic.None[inventory.AgentSpec]())
+	case "password_prompt":
+		if rawKey != "" || rawCert != "" {
+			return nil, tableAuthConflictErr("password_prompt+key_path")
+		}
+		return inventory.NewAuthPasswordPrompt(), nil
+	case "private_key":
+		if rawKey == "" {
+			return nil, tableAuthConflictErr("private_key_requires_key_path")
+		}
+		return parseTableAuth(rawKey, rawCert)
+	default:
+		return parseTableAuth(rawKey, rawCert)
+	}
+}
+
+func buildEffectiveDefaultAuth(defaultAuthKind string) (inventory.AuthMethod, error) {
+	switch defaultAuthKind {
+	case "", "agent":
+		return inventory.NewAuthAgent(algebraic.None[inventory.AgentSpec]())
+	case "password_prompt":
+		return inventory.NewAuthPasswordPrompt(), nil
+	case "private_key":
+		return nil, tableAuthConflictErr("default_private_key_requires_key_path")
+	default:
+		return nil, i18n.EF(ports.ErrInvalidArgument, i18n.KeyHostStoreTableInvalidAuthKind, i18n.BoundStr("value", defaultAuthKind))
+	}
+}
+
+func buildTableNode(
+	nid inventory.NodeID,
+	hostID inventory.HostID,
+	identRef algebraic.Option[inventory.IdentityID],
+	profiles []inventory.ProfileID,
+	cols tablecodec.ColumnMap,
+	rec []string,
+	rowNo int,
+	syncSrc algebraic.Option[inventory.SyncSource],
+) (inventory.Node, error) {
 	proxy, err := parseTableProxy(tablecodec.Cell(rec, cols.ProxyJump))
 	if err != nil {
-		return h, id, n, i18n.WrapS(ErrInvalidCSV, err, i18n.KeyHostStoreCSVRowInvalidField, i18n.Int("row", rowNo), i18n.Str("field", "proxy_jump"))
+		return algebraic.Zero[inventory.Node](), rowFieldErr(rowNo, "proxy_jump", err)
 	}
 	aliases, err := mapSliceErr(splitTableSemiList(tablecodec.Cell(rec, cols.Aliases)), inventory.ParseAlias)
 	if err != nil {
-		return h, id, n, i18n.WrapS(ErrInvalidCSV, err, i18n.KeyHostStoreCSVRowInvalidField, i18n.Int("row", rowNo), i18n.Str("field", "aliases"))
+		return algebraic.Zero[inventory.Node](), rowFieldErr(rowNo, "aliases", err)
 	}
 	tags, err := mapSliceErr(splitTableTagList(tablecodec.Cell(rec, cols.Tags)), inventory.ParseTag)
 	if err != nil {
-		return h, id, n, i18n.WrapS(ErrInvalidCSV, err, i18n.KeyHostStoreCSVRowInvalidField, i18n.Int("row", rowNo), i18n.Str("field", "tags"))
+		return algebraic.Zero[inventory.Node](), rowFieldErr(rowNo, "tags", err)
 	}
-	n, err = inventory.NewNode(inventory.NodeSpec{
-		ID: nid, HostRef: h.ID(), IdentityRef: algebraic.Some(id.ID()), Aliases: aliases, Tags: tags,
-		Proxy: proxy, Options: option.UnsetOptionLayer(), Origin: inventory.NewOriginManaged(),
+	return inventory.NewNode(inventory.NodeSpec{
+		ID: nid, HostRef: hostID, IdentityRef: identRef, Profiles: profiles,
+		Aliases: aliases, Tags: tags, Proxy: proxy,
+		Options: option.UnsetOptionLayer(), Origin: inventory.NewOriginManaged(),
 		SyncSource: syncSrc, Description: tablecodec.Cell(rec, cols.Description),
 	})
-	return h, id, n, err
 }
 
 func parseTableEndpoint(rawHost, rawPort string, defPort uint16) (netaddr.Endpoint, error) {

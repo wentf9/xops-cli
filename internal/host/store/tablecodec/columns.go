@@ -23,6 +23,10 @@ type ColumnMap struct {
 	Host                int
 	Port                int
 	User                int
+	AuthKind            int
+	Identity            int
+	Profiles            int
+	PasswordRef         int
 	KeyPath             int
 	CertPath            int
 	ProxyJump           int
@@ -44,6 +48,10 @@ func columnSpecs() []columnSpec {
 		{names: i18n.TableColumnAllNames(i18n.KeyHostStoreTableAliasHost), slot: func(c *ColumnMap) *int { return &c.Host }},
 		{names: i18n.TableColumnAllNames(i18n.KeyHostStoreTableAliasPort), slot: func(c *ColumnMap) *int { return &c.Port }},
 		{names: i18n.TableColumnAllNames(i18n.KeyHostStoreTableAliasUser), slot: func(c *ColumnMap) *int { return &c.User }},
+		{names: i18n.TableColumnAllNames(i18n.KeyHostStoreTableAliasAuthKind), slot: func(c *ColumnMap) *int { return &c.AuthKind }},
+		{names: i18n.TableColumnAllNames(i18n.KeyHostStoreTableAliasIdentity), slot: func(c *ColumnMap) *int { return &c.Identity }},
+		{names: i18n.TableColumnAllNames(i18n.KeyHostStoreTableAliasProfiles), slot: func(c *ColumnMap) *int { return &c.Profiles }},
+		{names: i18n.TableColumnAllNames(i18n.KeyHostStoreTableAliasPasswordRef), slot: func(c *ColumnMap) *int { return &c.PasswordRef }},
 		{names: i18n.TableColumnAllNames(i18n.KeyHostStoreTableAliasKeyPath), slot: func(c *ColumnMap) *int { return &c.KeyPath }},
 		{names: i18n.TableColumnAllNames(i18n.KeyHostStoreTableAliasCertPath), slot: func(c *ColumnMap) *int { return &c.CertPath }},
 		{names: i18n.TableColumnAllNames(i18n.KeyHostStoreTableAliasProxyJump), slot: func(c *ColumnMap) *int { return &c.ProxyJump }},
@@ -64,6 +72,7 @@ func alwaysForbiddenSecretColumns() []string {
 func DefaultHeaderlessColumns() ColumnMap {
 	return ColumnMap{
 		Name: 0, Host: 1, Port: 2, User: 3,
+		AuthKind: -1, Identity: -1, Profiles: -1, PasswordRef: -1,
 		KeyPath: -1, CertPath: -1, ProxyJump: -1, Aliases: -1, Tags: -1, Description: -1,
 	}
 }
@@ -73,6 +82,7 @@ func newHeaderColumnMap(headerLen int) ColumnMap {
 		HasHeader: true,
 		HeaderLen: headerLen,
 		Name:      -1, Host: -1, Port: -1, User: -1,
+		AuthKind: -1, Identity: -1, Profiles: -1, PasswordRef: -1,
 		KeyPath: -1, CertPath: -1, ProxyJump: -1, Aliases: -1, Tags: -1, Description: -1,
 	}
 }
@@ -236,7 +246,7 @@ func parseHeaderNormalized(header []string, ignoreUnknown bool, normMap map[stri
 			return ColumnMap{}, err
 		}
 	}
-	if cols.Host < 0 || cols.User < 0 {
+	if cols.Host < 0 {
 		return ColumnMap{}, domi18n.WrapSentinel(ports.ErrCorruptData, i18n.EF(ErrInvalidTable, i18n.KeyHostStoreCSVMissingReqColumns))
 	}
 	return cols, nil
@@ -267,8 +277,9 @@ func isHeaderRow(row []string, normMap map[string]string) bool {
 	if len(row) == 0 {
 		return false
 	}
+	hostNames := i18n.TableColumnAllNames(i18n.KeyHostStoreTableAliasHost)
 	knownCount, nonEmptyCount := 0, 0
-	hasForbidden := false
+	hasForbidden, hasHost := false, false
 	for _, cell := range row {
 		key := NormalizeHeader(cell)
 		if key == "" {
@@ -286,6 +297,9 @@ func isHeaderRow(row []string, normMap map[string]string) bool {
 		if IsKnownHeaderColumn(key) {
 			knownCount++
 		}
+		if slices.Contains(hostNames, key) {
+			hasHost = true
+		}
 	}
 	if nonEmptyCount == 0 {
 		return false
@@ -302,7 +316,7 @@ func isHeaderRow(row []string, normMap map[string]string) bool {
 	if len(row) == 4 && isNumericPort(row[2]) {
 		return false
 	}
-	return knownCount >= 2
+	return knownCount >= 2 || hasHost
 }
 
 func isNumericPort(raw string) bool {

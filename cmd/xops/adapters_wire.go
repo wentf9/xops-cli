@@ -381,11 +381,13 @@ func buildFormatImporters(
 		LocalIdentity: algebraic.Some(localID),
 	}
 	csvSpec := store.CSVImporterSpec{}
+	xlsxSpec := store.XLSXImporterSpec{}
 	if mode == runtimeModeCLI {
 		openSSHSpec.ReadFS = readFS
 		openSSHSpec.ScopedFS = scopedFS
 		openSSHSpec.HomeDir = homeDir.String()
 		csvSpec.ReadFS = readFS
+		xlsxSpec.ReadFS = readFS
 	}
 	openSSHImp, err := store.NewOpenSSHImporter(openSSHSpec)
 	if err != nil {
@@ -395,7 +397,11 @@ func buildFormatImporters(
 	if err != nil {
 		return nil, i18n.Wrap(err, i18n.KeyCmdInitComponentFailed, i18n.Msg("component", i18n.NewMessage(i18n.KeyCmdCompCSVImporter)))
 	}
-	return []ports.FormatImporter{openSSHImp, csvImp}, nil
+	xlsxImp, err := store.NewXLSXImporter(xlsxSpec)
+	if err != nil {
+		return nil, i18n.Wrap(err, i18n.KeyCmdInitComponentFailed, i18n.Msg("component", i18n.NewMessage(i18n.KeyCmdCompXLSXImporter)))
+	}
+	return []ports.FormatImporter{openSSHImp, csvImp, xlsxImp}, nil
 }
 
 func buildTerminalAdapter(stdin io.Reader, stdout io.Writer) (ports.TerminalPort, error) {

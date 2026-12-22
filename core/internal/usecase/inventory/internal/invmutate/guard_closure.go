@@ -58,6 +58,8 @@ func BuildImportGateBinding(
 		SyncMode: prep.SyncMode, SyncScope: prep.SyncScope, MergePolicy: prep.MergePolicy,
 		FollowIncludes: prep.FollowIncludes, SymlinkPolicy: prep.SymlinkPolicy,
 		IgnoreUnknownColumns: prep.IgnoreUnknownColumns, ColumnMap: prep.ColumnMap,
+		DefaultProfiles: prep.DefaultProfiles, DefaultIdentity: prep.DefaultIdentity,
+		DefaultAuthKind: prep.DefaultAuthKind, DefaultUser: prep.DefaultUser, Sheet: prep.Sheet,
 		DryRun: dryRun,
 	})
 	if err != nil {

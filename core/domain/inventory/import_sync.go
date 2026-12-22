@@ -41,6 +41,10 @@ func ComputeImportPlan(existing Graph, bundle ImportBundle, opts ImportPlanOptio
 	if err != nil {
 		return ImportPlanResult{}, err
 	}
+	bundle, err = resolvePreferProfileIdentity(existing, bundle)
+	if err != nil {
+		return ImportPlanResult{}, err
+	}
 	if opts.SyncMode == ImportSyncAddOnly {
 		return computeAddOnlyImportPlan(existing, bundle, opts, maxDepth), nil
 	}
@@ -58,7 +62,7 @@ func validateImportPlanInputs(existing Graph, bundle ImportBundle, opts ImportPl
 	}
 	if !okPol {
 		pol = ImportMergePreserveManual
-		if bundle.sourceFormat == "csv" {
+		if bundle.sourceFormat == "csv" || bundle.sourceFormat == "xlsx" {
 			pol = ImportMergeSyncNativeMetadata
 		}
 	}
@@ -114,8 +118,8 @@ func computeAddOnlyImportPlan(existing Graph, bundle ImportBundle, opts ImportPl
 	availH := classifyHostImport(existing.hosts, bundle.hosts, Host.ID, HostID.String, func(h Host) []string { return aliasStrings(h.aliases) }, Host.Equal, emit)
 	availI := classifyAssetSlice("identity", existing.identities, bundle.identities, Identity.ID, IdentityID.String, Identity.Equal, emit)
 	mergedNodes := classifyNodeImport(existing.nodes, bundle.nodes, Node.ID, NodeID.String, func(n Node) []string { return aliasStrings(n.aliases) },
-		func(n Node) bool {
-			return nodeRefsAvail(n, func(h HostID) bool { return availH[h] }, func(i IdentityID) bool { return availI[i] }, existing)
+		func(n Node) string {
+			return nodeRefConflictReason(n, func(h HostID) bool { return availH[h] }, func(i IdentityID) bool { return availI[i] }, existing)
 		}, Node.Equal, emit)
 	finalizeImportReport(existing, bundle, opts, mergedNodes, maxDepth, &report)
 	hosts := appendAddedSorted(existing.hosts, bundle.hosts, func(h Host) bool { return addedH[h.id.String()] }, func(a, b Host) int { return a.id.Compare(b.id) })
@@ -199,8 +203,8 @@ func computeSyncImportPlan(existing Graph, bundle ImportBundle, opts ImportPlanO
 		merge: func(p, c Node, nr map[string]string) (Node, error) {
 			return mergeSyncedNode(p, c, st.pol, hRemap, iRemap, nr, st.iIdx.inScopeMap())
 		},
-		refsAvail: func(n Node) bool {
-			return nodeRefsAvail(n, func(h HostID) bool { _, ok := st.hosts[h]; return ok }, func(i IdentityID) bool { _, ok := st.idents[i]; return ok }, st.existing)
+		refCheck: func(n Node) string {
+			return nodeRefConflictReason(n, func(h HostID) bool { _, ok := st.hosts[h]; return ok }, func(i IdentityID) bool { _, ok := st.idents[i]; return ok }, st.existing)
 		},
 		dropsVault: dropsNodePrivilegeSecret, emit: st.emit,
 	})
@@ -389,6 +393,9 @@ func mergeSyncedNode(prev, inc Node, pol ImportMergePolicy, hRemap map[HostID]Ho
 	}
 	if pol == ImportMergeSyncNativeMetadata {
 		spec.Aliases, spec.Tags, spec.Description = inc.aliases, inc.tags, inc.description
+		if len(inc.profiles) > 0 {
+			spec.Profiles = inc.profiles
+		}
 	}
 	return NewNode(spec)
 }
@@ -411,18 +418,26 @@ func remapNodeOrigin(origin NodeOrigin, nRemap map[string]string) (NodeOrigin, e
 		return nil, ErrInvalidNodeOrigin
 	}
 }
-func nodeRefsAvail(n Node, hasHost func(HostID) bool, hasIdent func(IdentityID) bool, g Graph) bool {
+func nodeRefConflictReason(n Node, hasHost func(HostID) bool, hasIdent func(IdentityID) bool, g Graph) string {
 	if !hasHost(n.hostRef) {
-		return false
+		return "dangling_host_or_identity_ref"
 	}
 	if iid, ok := n.identityRef.Get(); ok && !hasIdent(iid) {
-		return false
+		return "missing_identity:" + iid.String()
 	}
-	if slices.ContainsFunc(n.profiles, func(pid ProfileID) bool { _, ok := g.profileIndex[pid]; return !ok }) {
-		return false
+	for _, pid := range n.profiles {
+		if _, ok := g.profileIndex[pid]; !ok {
+			return "missing_profile:" + pid.String()
+		}
 	}
 	effID, ok := resolveEffectiveIdentityFromSlices(n, g.profiles, g.profileIndex, g.defaultIdentity)
-	return ok && hasIdent(effID)
+	if !ok {
+		return "no_effective_identity"
+	}
+	if !hasIdent(effID) {
+		return "missing_identity:" + effID.String()
+	}
+	return ""
 }
 func originKeyOf(opt algebraic.Option[SyncSource]) (syncOriginKey, bool) {
 	ss, ok := opt.Get()

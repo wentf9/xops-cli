@@ -39,6 +39,7 @@ inventory.profile_priv_ref_requires_policy: "模板设置 privilege_password_ref
 inventory.node_no_effective_identity: "节点 {node} 经节点自身、模板（profiles）与默认身份（default_identity）均未解析出有效身份"
 inventory.node_missing_profile: "节点 {node} 引用了不存在的模板 {profile}"
 inventory.empty_import_sync_source: "导入包为空，拒绝执行 {mode} 同步以保护现有资产"
+inventory.warn.profile_identity_overrides_user: "已从模板 {profile} 继承身份 {profile_identity}（用户 {profile_user}），覆盖表格行用户名 {row_user}"
 
 # ---- 网络地址与端点（core/domain/netaddr） ----
 netaddr.invalid_host: "无效的网络主机地址"

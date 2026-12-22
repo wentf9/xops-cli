@@ -68,6 +68,12 @@ type CSVImporterSpec struct {
 	ReadFS         ports.OperatorReadFS
 }
 
+type XLSXImporterSpec struct {
+	MaxImportBytes int64
+	DefaultPort    uint16
+	ReadFS         ports.OperatorReadFS
+}
+
 type OpenSSHImporterSpec struct {
 	MaxImportBytes   int64
 	LocalIdentity    algebraic.Option[ports.LocalIdentityInfo]

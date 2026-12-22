@@ -216,8 +216,19 @@ func TestRunConfigSchema_OfflineBilingualAndJSON(t *testing.T) {
 			t.Fatalf("config schema must be offline, got %d EngineFactory calls", *calls)
 		}
 		assertContainsAll(t, "csv-"+loc.String(), out.String(), []string{
-			"name", "host", "user", "port", "key_path", "cert_path", "proxy_jump", "aliases", "tags", "description",
+			"name", "host", "user", "port", "auth_kind", "identity", "profiles", "password_ref",
+			"key_path", "cert_path", "proxy_jump", "aliases", "tags", "description",
 			";", "web-01,192.0.2.10,22,deploy",
+		})
+		rtX, outX, errBufX, callsX := newRT(loc)
+		if code := RunConfig(context.Background(), rtX, []string{"schema", "--format", "xlsx"}); code != clikit.ExitOK {
+			t.Fatalf("config schema --format xlsx (%s) exit=%d stderr=%q", loc, code, errBufX.String())
+		}
+		if *callsX != 0 {
+			t.Fatalf("config schema --format xlsx must be offline, got %d EngineFactory calls", *callsX)
+		}
+		assertContainsAll(t, "xlsx-"+loc.String(), outX.String(), []string{
+			"name", "host", "user", "port", "auth_kind", "identity", "profiles", "password_ref", "--sheet",
 		})
 	}
 
@@ -255,8 +266,28 @@ func assertConfigSchemaCSVJSON(t *testing.T, newRT configTestRTFactory) {
 	if err := jsonv2.Unmarshal(out.Bytes(), &csvDoc); err != nil {
 		t.Fatalf("unmarshal csv schema json: %v raw=%q", err, out.String())
 	}
-	if !csvDoc.OK || csvDoc.Format != "csv" || csvDoc.MultiValueDelimiter != ";" || len(csvDoc.Columns) != 10 || len(csvDoc.ForbiddenColumns) != 15 {
+	if !csvDoc.OK || csvDoc.Format != "csv" || csvDoc.MultiValueDelimiter != ";" || len(csvDoc.Columns) != 14 || len(csvDoc.ForbiddenColumns) != 15 {
 		t.Fatalf("unexpected csv schema descriptor: %+v", csvDoc)
+	}
+	rtX, outX, errBufX, callsX := newRT(domi18n.LocaleEn)
+	if code := RunConfig(context.Background(), rtX, []string{"schema", "--format", "xlsx", "--json"}); code != clikit.ExitOK {
+		t.Fatalf("config schema --format xlsx --json exit=%d stderr=%q", code, errBufX.String())
+	}
+	if *callsX != 0 {
+		t.Fatalf("config schema --format xlsx --json must be offline, got %d calls", *callsX)
+	}
+	var xlsxDoc struct {
+		OK               bool                              `json:"ok"`
+		Format           string                            `json:"format"`
+		Columns          []assetconfig.ConfigCSVColumnSpec `json:"columns"`
+		ForbiddenColumns []string                          `json:"forbidden_columns"`
+		SheetSelector    string                            `json:"sheet_selector"`
+	}
+	if err := jsonv2.Unmarshal(outX.Bytes(), &xlsxDoc); err != nil {
+		t.Fatalf("unmarshal xlsx schema json: %v raw=%q", err, outX.String())
+	}
+	if !xlsxDoc.OK || xlsxDoc.Format != "xlsx" || len(xlsxDoc.Columns) != 14 || len(xlsxDoc.ForbiddenColumns) != 15 || !strings.Contains(xlsxDoc.SheetSelector, "--sheet") {
+		t.Fatalf("unexpected xlsx schema descriptor: %+v", xlsxDoc)
 	}
 }
 
@@ -303,13 +334,16 @@ func assertConfigSchemaHelpBlocks(t *testing.T, newRT configTestRTFactory) {
 		if code := RunConfig(context.Background(), rt, []string{"--help"}); code != clikit.ExitOK {
 			t.Fatalf("config --help (%s) exit=%d", loc, code)
 		}
-		assertContainsAll(t, "config-help-"+loc.String(), out.String(), []string{"config schema", "csv|openssh"})
+		assertContainsAll(t, "config-help-"+loc.String(), out.String(), []string{"config schema", "csv|xlsx|openssh"})
 
 		rt, out, _, _ = newRT(loc)
 		if code := RunConfig(context.Background(), rt, []string{"import", "--help"}); code != clikit.ExitOK {
 			t.Fatalf("config import --help (%s) exit=%d", loc, code)
 		}
-		assertContainsAll(t, "config-import-help-"+loc.String(), out.String(), []string{"key_path", "proxy_jump", "aliases", "tags", "xops config schema"})
+		assertContainsAll(t, "config-import-help-"+loc.String(), out.String(), []string{
+			"key_path", "proxy_jump", "aliases", "tags", "xops config schema",
+			"--profile", "--identity", "--auth-kind", "--default-user", "--sheet",
+		})
 	}
 }
 
@@ -602,7 +636,7 @@ func TestRunConfigFormats_OfflineStaticTextAndJSON(t *testing.T) {
 	if code := RunConfig(context.Background(), rt, []string{"formats"}); code != clikit.ExitOK {
 		t.Fatalf("config formats exit=%d stderr=%q", code, errBuf.String())
 	}
-	if *calls != 0 || out.String() != "csv\nopenssh\n" {
+	if *calls != 0 || out.String() != "csv\nopenssh\nxlsx\n" {
 		t.Fatalf("config formats offline mismatch: calls=%d out=%q", *calls, out.String())
 	}
 
@@ -610,7 +644,7 @@ func TestRunConfigFormats_OfflineStaticTextAndJSON(t *testing.T) {
 	if code := RunConfig(context.Background(), rt, []string{"formats", "--json"}); code != clikit.ExitOK {
 		t.Fatalf("config formats --json exit=%d stderr=%q", code, errBuf.String())
 	}
-	if *calls != 0 || strings.TrimSpace(out.String()) != `{"ok":true,"formats":["csv","openssh"]}` {
+	if *calls != 0 || strings.TrimSpace(out.String()) != `{"ok":true,"formats":["csv","openssh","xlsx"]}` {
 		t.Fatalf("config formats --json offline mismatch: calls=%d out=%q", *calls, out.String())
 	}
 }

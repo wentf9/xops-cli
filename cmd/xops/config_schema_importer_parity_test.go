@@ -1,6 +1,7 @@
 package main
 
 import (
+	"archive/zip"
 	"bytes"
 	"context"
 	jsonv2 "encoding/json/v2"
@@ -47,6 +48,7 @@ func runConfigSchemaJSON(t *testing.T, format string) []byte {
 func TestConfigSchemaParityWithImporters(t *testing.T) {
 	defer goleak.VerifyNone(t)
 	t.Run("csv", testCSVSchemaParityWithImporter)
+	t.Run("xlsx", testXLSXSchemaParityWithImporter)
 	t.Run("openssh", testOpenSSHSchemaParityWithImporter)
 }
 
@@ -102,16 +104,20 @@ func testCSVSchemaParityWithImporter(t *testing.T) {
 func verifyCSVSchemaColumnsAccepted(t *testing.T, ctx context.Context, imp *store.CSVImporter, schema csvSchemaJSON) {
 	t.Helper()
 	sampleVal := map[string]string{
-		"name":        "web-01",
-		"host":        "192.0.2.10",
-		"user":        "deploy",
-		"port":        "2222",
-		"key_path":    "~/.ssh/id_ed25519",
-		"cert_path":   "~/.ssh/id_ed25519-cert.pub",
-		"proxy_jump":  "bastion",
-		"aliases":     "w1;w2",
-		"tags":        "prod;web",
-		"description": "web node",
+		"name":         "web-01",
+		"host":         "192.0.2.10",
+		"user":         "deploy",
+		"port":         "2222",
+		"auth_kind":    "agent",
+		"identity":     "corp-ssh",
+		"profiles":     "prod-pw;jump-eu",
+		"password_ref": "offline/pw1",
+		"key_path":     "~/.ssh/id_ed25519",
+		"cert_path":    "~/.ssh/id_ed25519-cert.pub",
+		"proxy_jump":   "bastion",
+		"aliases":      "w1;w2",
+		"tags":         "prod;web",
+		"description":  "web node",
 	}
 	for _, col := range schema.Columns {
 		for _, hdr := range append([]string{col.Name}, col.Aliases...) {
@@ -136,11 +142,76 @@ func buildCSVWithSingleAlias(canonical, hdr string, sampleVal map[string]string)
 	case "cert_path":
 		headers = append(headers, "key_path", hdr)
 		values = append(values, sampleVal["key_path"], sampleVal["cert_path"])
+	case "identity":
+		headers = []string{"name", "host", hdr}
+		values = []string{sampleVal["name"], sampleVal["host"], sampleVal["identity"]}
 	default:
 		headers = append(headers, hdr)
 		values = append(values, sampleVal[canonical])
 	}
 	return strings.Join(headers, ",") + "\n" + strings.Join(values, ",") + "\n"
+}
+
+func testXLSXSchemaParityWithImporter(t *testing.T) {
+	var schema csvSchemaJSON
+	if err := jsonv2.Unmarshal(runConfigSchemaJSON(t, "xlsx"), &schema); err != nil {
+		t.Fatalf("unmarshal xlsx schema: %v", err)
+	}
+	if schema.Format != "xlsx" || len(schema.Columns) != 14 || len(schema.ForbiddenColumns) != 15 {
+		t.Fatalf("unexpected xlsx schema: %+v", schema)
+	}
+	imp, err := store.NewXLSXImporter(store.XLSXImporterSpec{})
+	if err != nil {
+		t.Fatalf("NewXLSXImporter: %v", err)
+	}
+	lines := strings.Split(strings.TrimSpace(schema.Example), "\n")
+	rows := make([][]string, 0, len(lines))
+	for _, line := range lines {
+		rows = append(rows, strings.Split(line, ","))
+	}
+	raw := buildParityXLSXBytes(t, map[string][][]string{"Sheet1": rows}, []string{"Sheet1"})
+	bundle, err := imp.Import(context.Background(), "example.xlsx", bytes.NewReader(raw))
+	if err != nil || len(bundle.Nodes()) != 2 {
+		t.Fatalf("XLSX schema example must import cleanly with 2 nodes: len=%d err=%v", len(bundle.Nodes()), err)
+	}
+}
+
+func buildParityXLSXBytes(t *testing.T, sheets map[string][][]string, order []string) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+	write := func(name, body string) {
+		w, err := zw.Create(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := w.Write([]byte(body)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var wb, rels strings.Builder
+	for i, name := range order {
+		num := string(rune('1' + i))
+		wb.WriteString(`<sheet name="` + name + `" sheetId="` + num + `" r:id="rId` + num + `"/>`)
+		rels.WriteString(`<Relationship Id="rId` + num + `" Target="worksheets/sheet` + num + `.xml"/>`)
+		var ws strings.Builder
+		ws.WriteString(`<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>`)
+		for _, r := range sheets[name] {
+			ws.WriteString(`<row>`)
+			for _, c := range r {
+				ws.WriteString(`<c t="inlineStr"><is><t>` + c + `</t></is></c>`)
+			}
+			ws.WriteString(`</row>`)
+		}
+		ws.WriteString(`</sheetData></worksheet>`)
+		write("xl/worksheets/sheet"+num+".xml", ws.String())
+	}
+	write("xl/workbook.xml", `<workbook xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets>`+wb.String()+`</sheets></workbook>`)
+	write("xl/_rels/workbook.xml.rels", `<Relationships>`+rels.String()+`</Relationships>`)
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
 }
 
 func testOpenSSHSchemaParityWithImporter(t *testing.T) {

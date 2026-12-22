@@ -8,6 +8,7 @@ import (
 
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
 	"github.com/wentf9/xops-cli/core/domain/inventory"
+	"github.com/wentf9/xops-cli/core/domain/option"
 	"github.com/wentf9/xops-cli/core/domain/pathalg"
 	"github.com/wentf9/xops-cli/core/engine"
 	"github.com/wentf9/xops-cli/internal/cliflag"
@@ -16,7 +17,11 @@ import (
 	"github.com/wentf9/xops-cli/internal/i18n"
 )
 
-const maxConfigImportBytes int64 = 16 << 20
+const (
+	maxConfigImportBytes       int64 = 16 << 20
+	maxConfigImportProfiles          = 8
+	configImportFormatDetectSz int64 = 64 << 10
+)
 
 type importArgs struct {
 	common               clikit.CommonFlags
@@ -36,6 +41,12 @@ type importArgs struct {
 	ignoreUnknownColumns bool
 	columnMap            map[string]string
 	columnMapSeen        map[string]bool
+	defaultProfiles      []inventory.ProfileID
+	defaultProfileSeen   map[inventory.ProfileID]bool
+	defaultIdentity      algebraic.Option[inventory.IdentityID]
+	defaultAuthKind      string
+	defaultUser          algebraic.Option[option.Username]
+	sheet                string
 }
 
 func RunFormats(rt *clikit.Runtime, args []string, helpFn func(*i18n.Localizer) string) int {
@@ -50,7 +61,7 @@ func RunFormats(rt *clikit.Runtime, args []string, helpFn func(*i18n.Localizer) 
 }
 
 func builtinImportFormats() []string {
-	return []string{"csv", "openssh"}
+	return []string{"csv", "openssh", "xlsx"}
 }
 
 type configImportClient interface {
@@ -110,6 +121,11 @@ func buildConfigImportRequest(ctx context.Context, rt *clikit.Runtime, parsed im
 		DryRun:               parsed.dryRun,
 		IgnoreUnknownColumns: parsed.ignoreUnknownColumns,
 		ColumnMap:            parsed.columnMap,
+		DefaultProfiles:      parsed.defaultProfiles,
+		DefaultIdentity:      parsed.defaultIdentity,
+		DefaultAuthKind:      parsed.defaultAuthKind,
+		DefaultUser:          parsed.defaultUser,
+		Sheet:                parsed.sheet,
 	}
 	if isImportStdinArgs(parsed) {
 		raw, inferredName, rErr := rt.ReadLocalInput(ctx, "-", pathalg.SymlinkReject, maxConfigImportBytes)
@@ -117,6 +133,9 @@ func buildConfigImportRequest(ctx context.Context, rt *clikit.Runtime, parsed im
 			return engine.ImportRequest{}, rErr
 		}
 		if parsed.format == "" {
+			if assetfmt.IsOLE2Content(raw) {
+				return engine.ImportRequest{}, i18n.EF(clikit.ErrUsage, i18n.KeyCLIConfigImportXLSUnsupported)
+			}
 			parsed.format = assetfmt.DetectImportFormatFromContent(raw)
 		}
 		if parsed.format == "" {
@@ -156,13 +175,19 @@ func buildConfigImportRequest(ctx context.Context, rt *clikit.Runtime, parsed im
 }
 
 func detectImportFormatForFile(ctx context.Context, rt *clikit.Runtime, fp pathalg.LocalSourcePath, symPol pathalg.SymlinkPolicy) (string, error) {
+	if strings.HasSuffix(strings.ToLower(fp.String()), ".xls") {
+		return "", i18n.EF(clikit.ErrUsage, i18n.KeyCLIConfigImportXLSUnsupported)
+	}
 	if fmtName := assetfmt.DetectImportFormatFromPath(fp.String()); fmtName != "" {
 		return fmtName, nil
 	}
 	if rt != nil && rt.Hooks.ReadOperatorFile != nil {
-		sample, err := rt.Hooks.ReadOperatorFile(ctx, fp, symPol, 64<<10)
+		sample, err := rt.Hooks.ReadOperatorFile(ctx, fp, symPol, configImportFormatDetectSz)
 		if err != nil {
 			return "", err
+		}
+		if assetfmt.IsOLE2Content(sample) {
+			return "", i18n.EF(clikit.ErrUsage, i18n.KeyCLIConfigImportXLSUnsupported)
 		}
 		if fmtName := assetfmt.DetectImportFormatFromContent(sample); fmtName != "" {
 			return fmtName, nil
@@ -319,6 +344,9 @@ func validateImportArgs(out importArgs) error {
 	if out.syncMode && stdinMode && strings.TrimSpace(out.syncSource) == "" && strings.TrimSpace(out.sourceName) == "" {
 		return i18n.EF(clikit.ErrUsage, i18n.KeyCLIConfigImportSyncSourceRequired)
 	}
+	if out.defaultIdentity.IsSome() && out.defaultAuthKind != "" {
+		return i18n.EF(clikit.ErrUsage, i18n.KeyCLIMutuallyExclusiveFlags, i18n.Str("flag_a", "--identity"), i18n.Str("flag_b", "--auth-kind"))
+	}
 	return nil
 }
 
@@ -339,21 +367,34 @@ func applyImportOccurrence(occ cliflag.Occurrence, out *importArgs) error {
 	case "ignore-unknown-columns":
 		out.ignoreUnknownColumns = occ.BoolVal
 	case "column-map":
-		src, dst, err := clikit.ParseKeyValue("--column-map", occ.Value)
+		return applyImportColumnMap(occ.Value, out)
+	case "profile":
+		return applyImportProfiles(occ.Value, out)
+	case "identity":
+		id, err := inventory.ParseIdentityID(strings.TrimSpace(occ.Value))
 		if err != nil {
-			return err
+			return i18n.WrapS(clikit.ErrUsage, err, i18n.KeyCLIInvalidFlagValue, i18n.Str("flag", "--identity"), i18n.BoundStr("value", occ.Value))
 		}
-		ts, td := strings.TrimSpace(src), strings.TrimSpace(dst)
-		normSrc := strings.ToLower(ts)
-		if ts == "" || td == "" || out.columnMapSeen[normSrc] {
-			return i18n.EF(clikit.ErrUsage, i18n.KeyCLIInvalidKeyValue, i18n.BoundStr("flag", "--column-map"), i18n.BoundStr("value", occ.Value))
+		out.defaultIdentity = algebraic.Some(id)
+	case "auth-kind":
+		kind := strings.ToLower(strings.TrimSpace(occ.Value))
+		if kind != "agent" && kind != "password_prompt" && kind != "private_key" {
+			return i18n.EF(clikit.ErrUsage, i18n.KeyCLIInvalidFlagValueEnum,
+				i18n.Str("flag", "--auth-kind"), i18n.Str("allowed", "agent|password_prompt|private_key"), i18n.BoundStr("value", occ.Value))
 		}
-		if out.columnMap == nil {
-			out.columnMap = make(map[string]string)
-			out.columnMapSeen = make(map[string]bool)
+		out.defaultAuthKind = kind
+	case "default-user":
+		u, err := option.ParseUsername(strings.TrimSpace(occ.Value))
+		if err != nil {
+			return i18n.WrapS(clikit.ErrUsage, err, i18n.KeyCLIInvalidFlagValue, i18n.Str("flag", "--default-user"), i18n.BoundStr("value", occ.Value))
 		}
-		out.columnMap[ts] = td
-		out.columnMapSeen[normSrc] = true
+		out.defaultUser = algebraic.Some(u)
+	case "sheet":
+		s := strings.TrimSpace(occ.Value)
+		if s == "" {
+			return i18n.EF(clikit.ErrUsage, i18n.KeyCLIInvalidFlagValue, i18n.Str("flag", "--sheet"), i18n.BoundStr("value", occ.Value))
+		}
+		out.sheet = s
 	case "format":
 		out.format = strings.ToLower(strings.TrimSpace(occ.Value))
 	case "file":
@@ -373,6 +414,57 @@ func applyImportOccurrence(occ cliflag.Occurrence, out *importArgs) error {
 		out.symlinkPolicy = p
 	default:
 		return i18n.EF(clikit.ErrUsage, i18n.KeyCLIUnknownLongFlag, i18n.BoundStr("flag", clikit.OccFlagLabel(occ)))
+	}
+	return nil
+}
+
+func applyImportColumnMap(raw string, out *importArgs) error {
+	src, dst, err := clikit.ParseKeyValue("--column-map", raw)
+	if err != nil {
+		return err
+	}
+	ts, td := strings.TrimSpace(src), strings.TrimSpace(dst)
+	normSrc := strings.ToLower(ts)
+	if ts == "" || td == "" || out.columnMapSeen[normSrc] {
+		return i18n.EF(clikit.ErrUsage, i18n.KeyCLIInvalidKeyValue, i18n.BoundStr("flag", "--column-map"), i18n.BoundStr("value", raw))
+	}
+	if out.columnMap == nil {
+		out.columnMap = make(map[string]string)
+		out.columnMapSeen = make(map[string]bool)
+	}
+	out.columnMap[ts] = td
+	out.columnMapSeen[normSrc] = true
+	return nil
+}
+
+func applyImportProfiles(raw string, out *importArgs) error {
+	parts := strings.Split(raw, ",")
+	added := 0
+	for _, part := range parts {
+		trimmed := strings.TrimSpace(part)
+		if trimmed == "" {
+			continue
+		}
+		pid, err := inventory.ParseProfileID(trimmed)
+		if err != nil {
+			return i18n.WrapS(clikit.ErrUsage, err, i18n.KeyCLIInvalidFlagValue, i18n.Str("flag", "--profile"), i18n.BoundStr("value", trimmed))
+		}
+		if out.defaultProfileSeen == nil {
+			out.defaultProfileSeen = make(map[inventory.ProfileID]bool)
+		}
+		if out.defaultProfileSeen[pid] {
+			added++
+			continue
+		}
+		if len(out.defaultProfiles) >= maxConfigImportProfiles {
+			return i18n.EF(clikit.ErrUsage, i18n.KeyHostStoreTableTooManyProfiles, i18n.Int("max", maxConfigImportProfiles))
+		}
+		out.defaultProfileSeen[pid] = true
+		out.defaultProfiles = append(out.defaultProfiles, pid)
+		added++
+	}
+	if added == 0 {
+		return i18n.EF(clikit.ErrUsage, i18n.KeyCLIInvalidFlagValue, i18n.Str("flag", "--profile"), i18n.BoundStr("value", raw))
 	}
 	return nil
 }

@@ -238,6 +238,7 @@ cli.err.mcp.unlock_stdin_forbids_stdio: "--unlock-passphrase-stdin 不能与 --t
 cli.err.config.prune_requires_sync: "--prune 必须与 --sync 同时使用"
 cli.err.config.follow_includes_requires_file: "--follow-includes 必须指定本地 --file 路径（不支持 --stdin）"
 cli.err.config.sync_source_required: "配合 --stdin 使用 --sync 时必须指定 --sync-source 或 --source-name"
+cli.err.config.xls_unsupported: "不支持旧版二进制 .xls 或已加密的 .xlsx 文件，请先在 Excel/WPS 中另存为未加密的 .xlsx 或 UTF-8 CSV"
 cli.err.hosts.default_identity_usage: "hosts default-identity 必须二选一指定 <identity_id> 或 --clear（不可同时指定）"
 cli.err.hosts.quick_add_missing_target: "hosts add 缺少目标参数 [名称] [user@]host[:port]"
 cli.err.hosts.quick_add_invalid_target: "添加目标 {target} 格式非法（期望 [user@]host[:port]）"
@@ -348,6 +349,7 @@ cmd.comp.interaction_adapter: "交互适配器"
 cmd.comp.sshfp_lookup_adapter: "SSHFP 查询适配器"
 cmd.comp.openssh_importer: "OpenSSH 导入器"
 cmd.comp.csv_importer: "CSV 导入器"
+cmd.comp.xlsx_importer: "XLSX 导入器"
 cmd.comp.process_instance_id: "进程实例 ID"
 cmd.comp.audit_sink: "审计落盘器"
 cmd.comp.audit_reconciler: "审计对账器"
@@ -535,13 +537,17 @@ cli.config.schema.csv: |
   必填列（表头不区分大小写，列顺序任意，支持中英文别名）：
     host          别名：address, hostname, addr, ip, ip_address, host_ip, endpoint, 地址, 主机地址, ip地址, 服务器地址, 内网ip, 公网ip
                   主机名、IPv4、IPv6 或 host:port（port 列为空时自动提取端口）
-    user          别名：username, login, login_user, account, 用户, 用户名, 账号, 登录用户
-                  SSH 登录用户名
 
-  可选列：
+  可选列（若未由 identity、profiles 或 CLI 默认选项提供，则需填写 user）：
     name          别名：alias, id, node, node_id, server, 名称, 节点, 节点名, 主机名, 别名, 服务器名
                   节点唯一标识 / 主别名（带表头模式下省略时按 host 确定性派生并发警告）
+    user          别名：username, login, login_user, account, 用户, 用户名, 账号, 登录用户
+                  SSH 登录用户名（配合 identity/profiles/--identity/--profile/--default-user/default_identity 时可省略）
     port          别名：ssh_port, 端口, 端口号（默认 22） SSH 端口（1..65535，兼容 22.0）
+    auth_kind     别名：auth, auth_type, 认证方式, 认证类型（agent | password_prompt | private_key | password）
+    identity      别名：identity_id, 身份, 身份id（复用已有身份 ID，不能与行内显式认证列同填）
+    profiles      别名：profile, template, templates, 模板, 复用模板（';' 或 ',' 分隔，上限 8；模板含身份时优先继承）
+    password_ref  别名：secret_ref, 密码引用, 凭据引用（凭据库引用 <store>/<item>；严禁明文密码）
     key_path      别名：key_paths, identity_file, 私钥, 私钥路径（';' 分隔；留空使用 SSH Agent）
     cert_path     别名：cert_paths, certificate_file, 证书, 证书路径（';' 分隔；需配合 key_path）
     proxy_jump    别名：jump, bastion, 跳板机, 跳板（逗号分隔跳板链路，如 bastion 或 hop1,hop2）
@@ -552,9 +558,9 @@ cli.config.schema.csv: |
   解析与容错规则：
     - 编码自动探测与转码：UTF-8、UTF-8 BOM、UTF-16 LE/BE BOM、GB18030/GBK（自动转码并发警告）。
     - '#' 开头为注释行；自动跳过空行与前 10 个非空行内的前置标题/说明行（并发警告）。
-    - 多值分隔符：key_path、cert_path、aliases 用 ';'；tags 用 ';' 或 ','。
+    - 多值分隔符：key_path、cert_path、aliases 用 ';'；tags 与 profiles 用 ';' 或 ','。
     - 无表头 4 列紧凑格式：alias,host,port,user（host 支持 IP/主机名/addr/host:port）
-    - 容错选项：--ignore-unknown-columns 忽略非机密额外列；--column-map <源=目标> 重映射列名。
+    - 默认值与容错选项：--profile、--identity、--auth-kind、--default-user、--ignore-unknown-columns、--column-map <源=目标>。
     - 禁止包含任何明文机密列（默认始终拒绝且不可被忽略）：
       password, passwd, pass, 密码, 口令, 登录密码, passphrase, secret, token, private_key, key_content, totp_secret, sudo_password, privilege_password, 私钥内容
 
@@ -562,6 +568,28 @@ cli.config.schema.csv: |
     name,host,port,user,key_path,tags,aliases
     web-01,192.0.2.10,22,deploy,~/.ssh/id_ed25519,prod;web,web;app1
     db-01,192.0.2.20,2222,ops,,prod;db,primary-db
+cli.config.schema.xlsx: |
+  XOps Excel（.xlsx）主机清单导入规范（format: xlsx）
+
+  与 CSV 共享完全一致的列名、中英文别名、禁密规则及身份/模板解耦参数。
+  必填列：host（若由 identity、profiles、--identity、--profile、--default-user 或 default_identity 提供身份，可省略 user）。
+
+  支持列名：
+    name, host, user, port, auth_kind, identity, profiles, password_ref,
+    key_path, cert_path, proxy_jump, aliases, tags, description
+
+  工作簿规则：
+    - 纯标准库零依赖解析未加密 .xlsx（拒绝旧版二进制 .xls 与加密 .xlsx）。
+    - 工作表选择：--sheet <名称|1起序号>（默认第 1 张表；存在多张非空表时发出警告并列出表名）。
+    - 支持共享字符串（含富文本并跳过拼音 <rPh>）、内联/数值/布尔单元格及稀疏列坐标。
+    - 跳过空行与前 10 个非空行内的前置标题行（并发警告）；兼容 22.0 等整数浮点端口。
+    - 安全上限：<= 256 个 zip 条目、单 XML 解压 <= 32 MiB、总解压 <= 64 MiB、<= 10000 行、<= 128 列。
+    - 多值分隔符：key_path、cert_path、aliases 用 ';'；tags 与 profiles 用 ';' 或 ','。
+
+  最小示例：
+    name,host,port,user,profiles,auth_kind,tags
+    web-01,192.0.2.10,22,,prod-pw,,prod;web
+    db-01,192.0.2.20,2222,ops,,password_prompt,prod;db
 cli.config.schema.openssh: |
   XOps OpenSSH 配置导入规范（format: openssh）
 
@@ -612,7 +640,7 @@ cli.vault.migrate.default_synced: "已更新默认凭据库 vault.default_store 
 cli.vault.migrate.source_retained: "保留了 {count} 条仍被资产配置或活跃暂存租约引用的源凭据。"
 cli.vault.migrate.rolled_back: "迁移（{from} -> {to}）已安全回滚，并清理了目标库暂存凭据。"
 cli.vault.migrate.uncertain: "迁移（{from} -> {to}）处于不确定状态；严禁重试或删除凭据，请核对配置并运行 'xops creds doctor'。"
-cli.err.config.format_undetected: "无法自动识别配置文件格式，请使用 --format 指定（支持：openssh、csv）"
+cli.err.config.format_undetected: "无法自动识别配置文件格式，请使用 --format 指定（支持：openssh、csv、xlsx）"
 cli.err.hosts.id_arg_conflict: "不能同时指定位置 ID 参数与 --id"
 cli.err.vault.migrate_same_store: "--from 与 --to 必须指定不同的凭据存储：{store}"
 cli.hint.hosts_add_identity: "提示：请使用 'xops hosts add <名称> user@host' 或 --user <用户> 指定登录用户，或传 --identity <身份 ID>，亦可先通过 'xops hosts default-identity <身份 ID>' 设置全局默认身份"

@@ -708,17 +708,17 @@ cli.help.config: |
   用法：
     xops config init    [--store <模式>] [--unlock <模式>] [--key-file <路径>] [--force]
     xops config import  [<文件>] [选项]
-    xops config schema  [--format csv|openssh] [--json]
+    xops config schema  [--format csv|xlsx|openssh] [--json]
     xops config formats [--json]
 
   子命令：
     init                  一站式初始化 config.yaml 与默认凭据库（快捷入口：'xops init'）
-    import                从 OpenSSH 配置或 CSV 表格导入/同步主机资产
-    schema                离线查看 CSV/OpenSSH 导入列规范、别名与最小示例
+    import                从 OpenSSH 配置、CSV 或 XLSX 表格导入/同步主机资产
+    schema                离线查看 CSV/XLSX/OpenSSH 导入列规范、别名与最小示例
     formats               离线列出当前支持的配置文件导入格式
 
   常用选项（config import）：
-    --format <格式>       导入格式（openssh | csv；省略时自动按文件名与内容识别）
+    --format <格式>       导入格式（openssh | csv | xlsx；省略时自动识别）
     --file <路径>         输入文件路径（也可直接作为位置参数传入；'-' 表示 stdin）
     --stdin               从标准输入读取配置内容
     --plan                仅预览变更计划与冲突，不写入配置
@@ -729,8 +729,13 @@ cli.help.config: |
     --dry-run             试运行导入流程但不落盘
     --expected-revision <rev>  并发冲突检测（乐观锁）预期版本
     --symlink-policy <策略>    软链策略：reject | contained_relative | follow_operator_source
-    --ignore-unknown-columns   忽略 CSV 中的未知非机密列（并发警告）
-    --column-map <源=目标>     重映射 CSV 列名（可重复，如 机器IP=host）
+    --sheet <名称|序号>        选择 XLSX 工作表名或从 1 开始的序号
+    --profile <id,...>         默认挂载复用模板（可重复，上限 8）
+    --identity <id>            为导入行复用已有身份 ID
+    --auth-kind <类型>         默认认证：agent | password_prompt | private_key
+    --default-user <用户>      表格行省略用户名时的回退登录用户
+    --ignore-unknown-columns   忽略表格中的未知非机密列（并发警告）
+    --column-map <源=目标>     重映射表格列名（可重复，如 机器IP=host）
 
   通用选项：
     --policy <profile>           安全策略档：direct_operator | strict_operator | strict_agent
@@ -1158,13 +1163,13 @@ cli.help.hosts.profile: |
     xops hosts profile update prod --jump bastion
 
 cli.help.config.import: |
-  将 OpenSSH 配置文件或 CSV 主机清单导入或声明式同步到资产目录。
+  将 OpenSSH 配置文件、CSV 或 XLSX 主机清单导入或声明式同步到资产目录。
 
   用法：
     xops config import [<文件>] [选项]
 
   选项：
-    --format <格式>           openssh | csv（省略时按文件名与内容自动识别）
+    --format <格式>           openssh | csv | xlsx（省略时按文件名与内容自动识别）
     --file <路径>             输入文件路径（与位置 <文件> 等价；'-' 表示标准输入）
     --stdin                   从标准输入读取导入内容
     --plan                    只读预览变更计划与冲突，不写入磁盘
@@ -1176,22 +1181,28 @@ cli.help.config.import: |
     --source-name <名称>      覆盖报告中的逻辑来源名称
     --expected-revision <rev> 预期配置版本（并发冲突检测）
     --symlink-policy <策略>   reject（默认）| contained_relative | follow_operator_source
+    --sheet <名称|序号>       选择 XLSX 工作表名或从 1 开始的序号
+    --profile <id,...>        默认挂载复用模板（可重复，上限 8）
+    --identity <id>           复用已有资产身份 ID
+    --auth-kind <类型>        默认认证：agent | password_prompt | private_key
+    --default-user <用户>     表格行省略 user 时的回退用户名
     --ignore-unknown-columns  忽略未知非机密列（并发警告，高危机密列永不忽略）
     --column-map <源=目标>    重映射自定义列名（可重复，如 机器IP=host）
 
-  CSV 列说明（表头大小写无关且顺序任意，支持中英文别名；详见 'xops config schema'）：
-    必填列：host (addr|ip|ip_address|地址)、user (username|用户|用户名)
-    可选列：name (alias|id|node|名称，缺省按 host 派生)、port (22)、
+  表格列说明（CSV/XLSX，大小写无关、顺序任意；详见 'xops config schema'）：
+    必填列：host (addr|ip|ip_address|地址)
+    可选列：name (alias|id|node|名称，缺省派生)、user (配合身份/模板可省)、
+            port (22)、auth_kind、identity、profiles、password_ref、
             key_path、cert_path、proxy_jump (jump|跳板机)、aliases、tags、desc
-    解析：自动转码 UTF-8/UTF-8-BOM/UTF-16/GB18030；跳过注释/空行/前置标题；
-          host 支持 host:port（port 列为空时自动提取端口）。
-    多值：key_path/cert_path/aliases 用 ';'，tags 用 ';' 或 ','；
+    解析：自动转码 UTF-8/UTF-8-BOM/UTF-16/GB18030；纯标准库解析 .xlsx；
+          跳过注释/空行/前置标题；host 支持 host:port。
+    多值：key_path/cert_path/aliases 用 ';'，tags/profiles 用 ';' 或 ','；
           无表头 4 列: alias,host,port,user
     禁止：默认拒绝 password/passwd/pass/密码/口令/private_key/token 等机密列。
 
   示例：
     xops config import ~/.ssh/config --plan
-    xops config import ~/.ssh/config --sync --follow-includes
+    xops config import inventory.xlsx --sheet Servers --profile prod-pw --plan
     xops config import inventory.csv --sync --prune
 
 cli.help.config.init: |
@@ -1229,15 +1240,15 @@ cli.help.config.schema: |
   离线查看 'xops config import' 支持的字段名、别名、分隔规则与最小示例。
 
   用法：
-    xops config schema [--format csv|openssh] [--json]
+    xops config schema [--format csv|xlsx|openssh] [--json]
 
   选项：
-    --format <格式>       待查看格式：csv（默认）| openssh
+    --format <格式>       待查看格式：csv（默认）| xlsx | openssh
     --json                以结构化机器可读 JSON 描述符输出
 
   示例：
     xops config schema
-    xops config schema --format csv --json
+    xops config schema --format xlsx --json
     xops config schema --format openssh
 
 cli.help.vault.lifecycle: |

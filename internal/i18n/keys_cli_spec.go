@@ -325,6 +325,7 @@ const (
 	KeyCmdCompSSHFPLookupAdapter    domi18n.MessageID = "cmd.comp.sshfp_lookup_adapter"
 	KeyCmdCompOpenSSHImporter       domi18n.MessageID = "cmd.comp.openssh_importer"
 	KeyCmdCompCSVImporter           domi18n.MessageID = "cmd.comp.csv_importer"
+	KeyCmdCompXLSXImporter          domi18n.MessageID = "cmd.comp.xlsx_importer"
 	KeyCmdCompProcessInstanceID     domi18n.MessageID = "cmd.comp.process_instance_id"
 	KeyCmdCompAuditSink             domi18n.MessageID = "cmd.comp.audit_sink"
 	KeyCmdCompAuditReconciler       domi18n.MessageID = "cmd.comp.audit_reconciler"

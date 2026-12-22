@@ -36,12 +36,16 @@ func RunSchema(rt *clikit.Runtime, args []string, helpFn func(*i18n.Localizer) s
 		return rt.WriteResult(jsonOut, ConfigCSVSchemaDescriptor(), func(w io.Writer) {
 			_, _ = io.WriteString(w, strings.TrimRight(loc.T(i18n.KeyCLIConfigSchemaCSVText), "\n")+"\n")
 		})
+	case "xlsx":
+		return rt.WriteResult(jsonOut, ConfigXLSXSchemaDescriptor(), func(w io.Writer) {
+			_, _ = io.WriteString(w, strings.TrimRight(loc.T(i18n.KeyCLIConfigSchemaXLSXText), "\n")+"\n")
+		})
 	case "openssh":
 		return rt.WriteResult(jsonOut, ConfigOpenSSHSchemaDescriptor(), func(w io.Writer) {
 			_, _ = io.WriteString(w, strings.TrimRight(loc.T(i18n.KeyCLIConfigSchemaOpenSSHText), "\n")+"\n")
 		})
 	default:
 		return rt.Fail(clikit.ExitUsage, jsonOut, i18n.EF(clikit.ErrUsage, i18n.KeyCLIInvalidFlagValueEnum,
-			i18n.Str("flag", "--format"), i18n.Str("allowed", "csv|openssh"), i18n.BoundStr("value", format)))
+			i18n.Str("flag", "--format"), i18n.Str("allowed", "csv|xlsx|openssh"), i18n.BoundStr("value", format)))
 	}
 }

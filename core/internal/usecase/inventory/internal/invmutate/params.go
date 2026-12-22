@@ -259,6 +259,11 @@ type ImportGateParamsSpec struct {
 	SymlinkPolicy        pathalg.SymlinkPolicy
 	IgnoreUnknownColumns bool
 	ColumnMap            map[string]string
+	DefaultProfiles      []inventory.ProfileID
+	DefaultIdentity      algebraic.Option[inventory.IdentityID]
+	DefaultAuthKind      string
+	DefaultUser          algebraic.Option[option.Username]
+	Sheet                string
 	DryRun               bool
 }
 
@@ -305,6 +310,25 @@ func ImportGateParams(bundle inventory.ImportBundle, spec ImportGateParamsSpec) 
 			pairs = append(pairs, strconv.Quote(k)+"="+strconv.Quote(spec.ColumnMap[k]))
 		}
 		p["column_map"] = strings.Join(pairs, ",")
+	}
+	if len(spec.DefaultProfiles) > 0 {
+		ids := make([]string, len(spec.DefaultProfiles))
+		for i, pid := range spec.DefaultProfiles {
+			ids[i] = pid.String()
+		}
+		p["default_profiles"] = strings.Join(ids, ",")
+	}
+	if id, ok := spec.DefaultIdentity.Get(); ok && id.IsValid() {
+		p["default_identity"] = id.String()
+	}
+	if ak := strings.TrimSpace(spec.DefaultAuthKind); ak != "" {
+		p["default_auth_kind"] = ak
+	}
+	if u, ok := spec.DefaultUser.Get(); ok && u.IsValid() {
+		p["default_user"] = u.String()
+	}
+	if sh := strings.TrimSpace(spec.Sheet); sh != "" {
+		p["sheet"] = sh
 	}
 	return p, nil
 }

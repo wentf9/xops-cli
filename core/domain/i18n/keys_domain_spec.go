@@ -43,6 +43,7 @@ const (
 	KeyInventoryNodeNoEffectiveIdentity      MessageID = "inventory.node_no_effective_identity"
 	KeyInventoryNodeMissingProfile           MessageID = "inventory.node_missing_profile"
 	KeyInventoryEmptyImportSyncSource        MessageID = "inventory.empty_import_sync_source"
+	KeyInventoryWarnProfileIdentOverrideUser MessageID = "inventory.warn.profile_identity_overrides_user"
 
 	KeyNetaddrInvalidHost       MessageID = "netaddr.invalid_host"
 	KeyNetaddrInvalidZone       MessageID = "netaddr.invalid_zone"

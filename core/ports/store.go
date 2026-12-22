@@ -12,6 +12,7 @@ import (
 	"github.com/wentf9/xops-cli/core/domain/fsm"
 	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
 	"github.com/wentf9/xops-cli/core/domain/inventory"
+	"github.com/wentf9/xops-cli/core/domain/option"
 	"github.com/wentf9/xops-cli/core/domain/pathalg"
 	"github.com/wentf9/xops-cli/core/domain/security"
 )
@@ -229,8 +230,13 @@ func (o FileImportOptions) MarshalJSONTo(e jEnc) error      { return enc(e, o.Is
 func (o *FileImportOptions) UnmarshalJSONFrom(c jDec) error { return dec(o, c, NewFileImportOptions) }
 
 type TabularImportOptionsSpec struct {
-	IgnoreUnknownColumns bool              `json:"ignore_unknown_columns,omitzero"`
-	ColumnMap            map[string]string `json:"column_map,omitzero"`
+	IgnoreUnknownColumns bool                                   `json:"ignore_unknown_columns,omitzero"`
+	ColumnMap            map[string]string                      `json:"column_map,omitzero"`
+	DefaultProfiles      []inventory.ProfileID                  `json:"default_profiles,omitzero"`
+	DefaultIdentity      algebraic.Option[inventory.IdentityID] `json:"default_identity,omitzero"`
+	DefaultAuthKind      string                                 `json:"default_auth_kind,omitzero"`
+	DefaultUser          algebraic.Option[option.Username]      `json:"default_user,omitzero"`
+	Sheet                string                                 `json:"sheet,omitzero"`
 }
 
 //xops:opaque
@@ -238,40 +244,98 @@ type TabularImportOptionsSpec struct {
 type TabularImportOptions struct {
 	ignoreUnknownColumns bool
 	columnMap            map[string]string
+	defaultProfiles      []inventory.ProfileID
+	defaultIdentity      algebraic.Option[inventory.IdentityID]
+	defaultAuthKind      string
+	defaultUser          algebraic.Option[option.Username]
+	sheet                string
 	valid                bool
 }
+
+const maxTabularDefaultProfiles = 8
 
 func DefaultTabularImportOptions() TabularImportOptions {
 	return TabularImportOptions{valid: true}
 }
 
 func NewTabularImportOptions(spec TabularImportOptionsSpec) (TabularImportOptions, error) {
-	if len(spec.ColumnMap) == 0 {
-		return TabularImportOptions{
-			ignoreUnknownColumns: spec.IgnoreUnknownColumns,
-			valid:                true,
-		}, nil
+	normMap, err := validateTabularColumnMap(spec.ColumnMap)
+	if err != nil {
+		return TabularImportOptions{}, err
 	}
-	norm := make(map[string]string, len(spec.ColumnMap))
-	seen := make(map[string]bool, len(spec.ColumnMap))
-	for _, k := range slices.Sorted(maps.Keys(spec.ColumnMap)) {
-		v := spec.ColumnMap[k]
+	profs, err := validateTabularDefaultProfiles(spec.DefaultProfiles)
+	if err != nil {
+		return TabularImportOptions{}, err
+	}
+	if id, ok := spec.DefaultIdentity.Get(); ok && !id.IsValid() {
+		return TabularImportOptions{}, fieldErr(ErrInvalidArgument, "default_identity")
+	}
+	authKind := strings.ToLower(strings.TrimSpace(spec.DefaultAuthKind))
+	if authKind != "" && authKind != "agent" && authKind != "password_prompt" && authKind != "private_key" {
+		return TabularImportOptions{}, fieldErr(ErrInvalidArgument, "default_auth_kind")
+	}
+	if spec.DefaultIdentity.IsSome() && authKind != "" {
+		return TabularImportOptions{}, domi18n.EF(ErrInvalidArgument, domi18n.KeyCommonMutuallyExclusive,
+			domi18n.Str("first", "default_identity"), domi18n.Str("second", "default_auth_kind"))
+	}
+	if u, ok := spec.DefaultUser.Get(); ok && !u.IsValid() {
+		return TabularImportOptions{}, fieldErr(ErrInvalidArgument, "default_user")
+	}
+	sheet := strings.TrimSpace(spec.Sheet)
+	if sheet != "" && security.HasForbiddenStrictText(sheet) {
+		return TabularImportOptions{}, fieldErr(ErrInvalidArgument, "sheet")
+	}
+	return TabularImportOptions{
+		ignoreUnknownColumns: spec.IgnoreUnknownColumns,
+		columnMap:            normMap,
+		defaultProfiles:      profs,
+		defaultIdentity:      spec.DefaultIdentity,
+		defaultAuthKind:      authKind,
+		defaultUser:          spec.DefaultUser,
+		sheet:                sheet,
+		valid:                true,
+	}, nil
+}
+
+func validateTabularColumnMap(raw map[string]string) (map[string]string, error) {
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	norm := make(map[string]string, len(raw))
+	seen := make(map[string]bool, len(raw))
+	for _, k := range slices.Sorted(maps.Keys(raw)) {
+		v := raw[k]
 		tk, tv := strings.TrimSpace(k), strings.TrimSpace(v)
 		if tk == "" || tv == "" || security.HasForbiddenStrictText(tk) || security.HasForbiddenStrictText(tv) {
-			return TabularImportOptions{}, fieldErr(ErrInvalidArgument, "column_map")
+			return nil, fieldErr(ErrInvalidArgument, "column_map")
 		}
 		lk := strings.ToLower(tk)
 		if seen[lk] {
-			return TabularImportOptions{}, fieldErr(ErrInvalidArgument, "column_map")
+			return nil, fieldErr(ErrInvalidArgument, "column_map")
 		}
 		seen[lk] = true
 		norm[tk] = tv
 	}
-	return TabularImportOptions{
-		ignoreUnknownColumns: spec.IgnoreUnknownColumns,
-		columnMap:            norm,
-		valid:                true,
-	}, nil
+	return norm, nil
+}
+
+func validateTabularDefaultProfiles(raw []inventory.ProfileID) ([]inventory.ProfileID, error) {
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	if len(raw) > maxTabularDefaultProfiles {
+		return nil, fieldErr(ErrInvalidArgument, "default_profiles")
+	}
+	out := make([]inventory.ProfileID, 0, len(raw))
+	seen := make(map[inventory.ProfileID]bool, len(raw))
+	for _, pid := range raw {
+		if !pid.IsValid() || seen[pid] {
+			return nil, fieldErr(ErrInvalidArgument, "default_profiles")
+		}
+		seen[pid] = true
+		out = append(out, pid)
+	}
+	return out, nil
 }
 
 func (o TabularImportOptions) IsValid() bool { return o.valid }
@@ -279,8 +343,26 @@ func (o TabularImportOptions) IsZero() bool  { return !o.IsValid() }
 func (o TabularImportOptions) IgnoreUnknownColumns() bool {
 	return o.IsValid() && o.ignoreUnknownColumns
 }
+func (o TabularImportOptions) DefaultAuthKind() string {
+	return algebraic.OrZero(o.IsValid(), o.defaultAuthKind)
+}
+func (o TabularImportOptions) DefaultIdentity() algebraic.Option[inventory.IdentityID] {
+	return algebraic.OrZero(o.IsValid(), o.defaultIdentity)
+}
+func (o TabularImportOptions) DefaultUser() algebraic.Option[option.Username] {
+	return algebraic.OrZero(o.IsValid(), o.defaultUser)
+}
+func (o TabularImportOptions) Sheet() string { return algebraic.OrZero(o.IsValid(), o.sheet) }
+func (o TabularImportOptions) DefaultProfiles() []inventory.ProfileID {
+	if !o.IsValid() || len(o.defaultProfiles) == 0 {
+		return nil
+	}
+	return slices.Clone(o.defaultProfiles)
+}
 func (o TabularImportOptions) HasOptions() bool {
-	return o.IsValid() && (o.ignoreUnknownColumns || len(o.columnMap) > 0)
+	return o.IsValid() && (o.ignoreUnknownColumns || len(o.columnMap) > 0 ||
+		len(o.defaultProfiles) > 0 || o.defaultIdentity.IsSome() ||
+		o.defaultAuthKind != "" || o.defaultUser.IsSome() || o.sheet != "")
 }
 func (o TabularImportOptions) ColumnMap() map[string]string {
 	if !o.IsValid() || len(o.columnMap) == 0 {
@@ -291,7 +373,12 @@ func (o TabularImportOptions) ColumnMap() map[string]string {
 func (o TabularImportOptions) Equal(other TabularImportOptions) bool {
 	return o.IsValid() && other.IsValid() &&
 		o.ignoreUnknownColumns == other.ignoreUnknownColumns &&
-		maps.Equal(o.columnMap, other.columnMap)
+		o.defaultAuthKind == other.defaultAuthKind &&
+		o.sheet == other.sheet &&
+		maps.Equal(o.columnMap, other.columnMap) &&
+		slices.EqualFunc(o.defaultProfiles, other.defaultProfiles, inventory.ProfileID.Equal) &&
+		optEqualFunc(o.defaultIdentity, other.defaultIdentity, inventory.IdentityID.Equal) &&
+		optEqualFunc(o.defaultUser, other.defaultUser, option.Username.Equal)
 }
 
 type InventoryStore interface {

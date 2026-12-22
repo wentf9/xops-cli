@@ -238,6 +238,7 @@ cli.err.mcp.unlock_stdin_forbids_stdio: "--unlock-passphrase-stdin cannot be use
 cli.err.config.prune_requires_sync: "--prune requires --sync"
 cli.err.config.follow_includes_requires_file: "--follow-includes requires a local --file path (not --stdin)"
 cli.err.config.sync_source_required: "--sync with --stdin requires --sync-source or --source-name"
+cli.err.config.xls_unsupported: "legacy binary .xls or encrypted .xlsx files are not supported; re-save as unencrypted .xlsx or UTF-8 CSV"
 cli.err.hosts.default_identity_usage: "hosts default-identity requires either <identity_id> or --clear (not both)"
 cli.err.hosts.quick_add_missing_target: "hosts add requires a target [name] [user@]host[:port]"
 cli.err.hosts.quick_add_invalid_target: "invalid add target {target} (expected [user@]host[:port])"
@@ -348,6 +349,7 @@ cmd.comp.interaction_adapter: "interaction adapter"
 cmd.comp.sshfp_lookup_adapter: "sshfp lookup adapter"
 cmd.comp.openssh_importer: "openssh importer"
 cmd.comp.csv_importer: "csv importer"
+cmd.comp.xlsx_importer: "xlsx importer"
 cmd.comp.process_instance_id: "process instance id"
 cmd.comp.audit_sink: "audit sink"
 cmd.comp.audit_reconciler: "audit reconciler"
@@ -536,13 +538,17 @@ cli.config.schema.csv: |
     host          aliases: address, hostname, addr, ip, ip_address, host_ip, endpoint
                   (plus Chinese aliases; run with --json or --lang zh to list all)
                   Hostname, IPv4, IPv6, or host:port (port extracted when port column is empty)
-    user          aliases: username, login, login_user, account (plus Chinese aliases)
-                  SSH login username
 
-  Optional Columns:
+  Optional Columns (user is required unless identity, profiles, or CLI defaults supply it):
     name          aliases: alias, id, node, node_id, server (plus Chinese aliases)
                   Unique node ID / primary alias (auto-derived from host with a warning if omitted in headered mode)
+    user          aliases: username, login, login_user, account (plus Chinese aliases)
+                  SSH login username (optional when identity/profiles/--identity/--profile/--default-user/default_identity applies)
     port          aliases: ssh_port (plus Chinese aliases; default: 22; accepts 22.0)
+    auth_kind     aliases: auth, auth_type (agent | password_prompt | private_key | password)
+    identity      aliases: identity_id (reuse an existing inventory identity ID)
+    profiles      aliases: profile, template, templates (';' or ','-separated; max 8; profile identity wins over row user)
+    password_ref  aliases: secret_ref (vault ref <store>/<item>; never a plaintext password)
     key_path      aliases: key_paths, identity_file (plus Chinese aliases; ';'-separated; empty uses SSH agent)
     cert_path     aliases: cert_paths, certificate_file (plus Chinese aliases; ';'-separated; requires key_path)
     proxy_jump    aliases: jump, bastion (plus Chinese aliases; comma-separated ProxyJump chain)
@@ -553,9 +559,9 @@ cli.config.schema.csv: |
   Rules:
     - Automatic encoding detection & transcoding: UTF-8, UTF-8 BOM, UTF-16 LE/BE BOM, GB18030/GBK (emits warning).
     - Comment lines start with '#'; blank rows and preamble title rows (first 10 non-empty rows) are skipped with a warning.
-    - Multi-value delimiters: ';' for key_path/cert_path/aliases; ';' or ',' for tags.
+    - Multi-value delimiters: ';' for key_path/cert_path/aliases; ';' or ',' for tags and profiles.
     - Headerless 4-column compact mode: alias,host,port,user (host accepts hostname/IP/addr/host:port)
-    - Tolerance flags: --ignore-unknown-columns skips extra non-secret columns; --column-map <src=dst> remaps headers.
+    - Defaults & tolerance flags: --profile, --identity, --auth-kind, --default-user, --ignore-unknown-columns, --column-map <src=dst>.
     - Forbidden plaintext secret columns (always rejected, never ignored; Chinese equivalents also rejected):
       password, passwd, pass, passphrase, secret, token, private_key, key_content, totp_secret, sudo_password, privilege_password
 
@@ -563,6 +569,28 @@ cli.config.schema.csv: |
     name,host,port,user,key_path,tags,aliases
     web-01,192.0.2.10,22,deploy,~/.ssh/id_ed25519,prod;web,web;app1
     db-01,192.0.2.20,2222,ops,,prod;db,primary-db
+cli.config.schema.xlsx: |
+  XOps Excel (.xlsx) Inventory Import Schema (format: xlsx)
+
+  Supports the exact same columns, aliases, forbidden-secret rules, and identity/profile flags as CSV.
+  Required: host (user optional when identity, profiles, --identity, --profile, --default-user, or default_identity applies).
+
+  Columns:
+    name, host, user, port, auth_kind, identity, profiles, password_ref,
+    key_path, cert_path, proxy_jump, aliases, tags, description
+
+  Workbook Rules:
+    - Pure-stdlib unencrypted .xlsx parser (legacy binary .xls and encrypted .xlsx are rejected).
+    - Sheet selection: --sheet <name|1-based-index> (defaults to sheet 1; warns when multiple non-empty sheets exist).
+    - Handles sharedStrings (including rich text, skipping ruby annotations), inlineStr/str/n/b, and sparse cell coordinates.
+    - Skips blank rows and preamble title rows (first 10 non-empty rows) with a warning; integer float ports like 22.0 are accepted.
+    - Safety limits: <= 256 zip entries, <= 32 MiB/entry, <= 64 MiB total decompressed, <= 10000 rows, <= 128 columns.
+    - Multi-value delimiters: ';' for key_path/cert_path/aliases; ';' or ',' for tags and profiles.
+
+  Minimal Example:
+    name,host,port,user,profiles,auth_kind,tags
+    web-01,192.0.2.10,22,,prod-pw,,prod;web
+    db-01,192.0.2.20,2222,ops,,password_prompt,prod;db
 cli.config.schema.openssh: |
   XOps OpenSSH Config Import Schema (format: openssh)
 
@@ -613,7 +641,7 @@ cli.vault.migrate.default_synced: "Updated vault.default_store to {store}."
 cli.vault.migrate.source_retained: "Retained {count} source secret(s) still referenced in inventory or pending leases."
 cli.vault.migrate.rolled_back: "Migration ({from} -> {to}) rolled back; cleaned up staged target secrets."
 cli.vault.migrate.uncertain: "Migration ({from} -> {to}) ended in an uncertain state; DO NOT RETRY or delete secrets. Run 'xops creds doctor'."
-cli.err.config.format_undetected: "unable to auto-detect config format; specify --format (supported: openssh, csv)"
+cli.err.config.format_undetected: "unable to auto-detect config format; specify --format (supported: openssh, csv, xlsx)"
 cli.err.hosts.id_arg_conflict: "cannot specify both positional ID and --id"
 cli.err.vault.migrate_same_store: "--from and --to must name different credential stores: {store}"
 cli.hint.hosts_add_identity: "hint: specify a login user via 'xops hosts add <name> user@host' or --user <name>, reuse an identity with --identity <id>, or configure a default with 'xops hosts default-identity <id>'"

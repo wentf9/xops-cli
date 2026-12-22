@@ -166,11 +166,15 @@ inventory:
 	if err != nil {
 		t.Fatalf("wireRuntime(CLI): %v", err)
 	}
-	assertWiredCLIConfig(t, rt)
-
 	var closedOrder []string
 	rt.shutdown.Add("entry", func(context.Context) error { return nil })
 	rt.shutdown.onStage = func(stage string) { closedOrder = append(closedOrder, stage) }
+	defer func() {
+		if cErr := rt.Close(ctx); cErr != nil {
+			t.Errorf("rt.Close: %v", cErr)
+		}
+	}()
+	assertWiredCLIConfig(t, rt)
 	if err := rt.Close(ctx); err != nil {
 		t.Fatalf("rt.Close: %v", err)
 	}
@@ -207,7 +211,7 @@ func assertWiredCLIConfig(t *testing.T, rt *wiredRuntime) {
 		t.Fatal("CLI 模式必须正向置 AllowAdHocRules == true")
 	}
 	if rt.engineCfg.Runtime.OperatorReadFS == nil || rt.engineCfg.Vault.Vault == nil || rt.engineCfg.Vault.Control == nil ||
-		rt.engineCfg.Storage.InventoryStore == nil || rt.engineCfg.Storage.JournalStore == nil || len(rt.engineCfg.Storage.Importers) != 2 ||
+		rt.engineCfg.Storage.InventoryStore == nil || rt.engineCfg.Storage.JournalStore == nil || len(rt.engineCfg.Storage.Importers) != 3 ||
 		rt.engineCfg.Vault.Agent == nil || rt.engineCfg.Network.TUNDevice == nil || rt.engineCfg.Network.X11Forward == nil || rt.engineCfg.Network.DNSResolver == nil ||
 		rt.engineCfg.Runtime.Interaction == nil || rt.engineCfg.Security.Approver == nil {
 		t.Fatalf("CLI 模式缺少 Phase 4 真实宿主适配器或审批通道装配: %+v", rt.engineCfg)
@@ -295,13 +299,20 @@ func assertMCPImportersRejectImportFile(t *testing.T, ctx context.Context, impor
 	if err != nil {
 		t.Fatalf("NewFileImportOptions: %v", err)
 	}
+	seen := make(map[string]bool, len(importers))
 	for _, imp := range importers {
+		seen[imp.Format()] = true
 		fi, ok := imp.(ports.FileFormatImporter)
 		if !ok {
 			continue
 		}
 		if _, fErr := fi.ImportFile(ctx, dummyPath, fileOpts); !errors.Is(fErr, ports.ErrUnsupported) {
 			t.Fatalf("MCP 模式导入器 %q 必须以 ReadFS==nil 拒绝 ImportFile，实际 err=%v", imp.Format(), fErr)
+		}
+	}
+	for _, want := range []string{"openssh", "csv", "xlsx"} {
+		if !seen[want] {
+			t.Fatalf("MCP 模式缺少已注册导入器 %q，实际=%v", want, seen)
 		}
 	}
 }

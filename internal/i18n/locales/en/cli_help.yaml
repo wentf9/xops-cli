@@ -708,17 +708,17 @@ cli.help.config: |
   Usage:
     xops config init    [--store <mode>] [--unlock <mode>] [--key-file <path>] [--force]
     xops config import  [<file>] [flags]
-    xops config schema  [--format csv|openssh] [--json]
+    xops config schema  [--format csv|xlsx|openssh] [--json]
     xops config formats [--json]
 
   Commands:
     init                  Initialize config.yaml and default vault (shortcut: 'xops init')
-    import                Import or sync hosts from OpenSSH config or CSV file
-    schema                Show supported CSV/OpenSSH schema, columns, and examples (offline)
+    import                Import or sync hosts from OpenSSH config, CSV, or XLSX file
+    schema                Show CSV/XLSX/OpenSSH schema, columns, and examples (offline)
     formats               List supported configuration import formats (offline)
 
   Key Flags (config import):
-    --format <format>     Import format (openssh | csv; auto-detected when omitted)
+    --format <format>     Import format (openssh | csv | xlsx; auto-detected when omitted)
     --file <path>         Input file path (or pass positionally; '-' for stdin)
     --stdin               Read configuration payload from stdin
     --plan                Preview changes and conflicts without writing to disk
@@ -729,8 +729,13 @@ cli.help.config: |
     --dry-run             Run import without persisting changes
     --expected-revision <rev>  Expected revision for conflict-safe save
     --symlink-policy <policy>  reject | contained_relative | follow_operator_source
-    --ignore-unknown-columns   Skip unknown non-secret CSV columns (with warning)
-    --column-map <src=dst>     Remap CSV headers (repeatable, e.g. server_ip=host)
+    --sheet <name|index>       Select XLSX worksheet by name or 1-based index
+    --profile <id,...>         Attach default profile(s) (repeatable, max 8)
+    --identity <id>            Reuse existing identity ID for imported rows
+    --auth-kind <kind>         Default row auth: agent | password_prompt | private_key
+    --default-user <user>      Fallback SSH user when omitted by table rows
+    --ignore-unknown-columns   Skip unknown non-secret columns (with warning)
+    --column-map <src=dst>     Remap table headers (repeatable, e.g. server_ip=host)
 
   Common Flags:
     --policy <profile>           Policy profile: direct_operator | strict_operator | strict_agent
@@ -1161,13 +1166,13 @@ cli.help.hosts.profile: |
     xops hosts profile update prod --jump bastion
 
 cli.help.config.import: |
-  Import or declaratively sync hosts from an OpenSSH config or CSV inventory.
+  Import or declaratively sync hosts from an OpenSSH config, CSV, or XLSX inventory.
 
   Usage:
     xops config import [<file>] [flags]
 
   Flags:
-    --format <format>         openssh | csv (auto-detected from name/content if omitted)
+    --format <format>         openssh | csv | xlsx (auto-detected if omitted)
     --file <path>             Input file path (same as positional <file>; '-' for stdin)
     --stdin                   Read import payload from stdin
     --plan                    Preview changes and conflicts without writing to disk
@@ -1179,22 +1184,28 @@ cli.help.config.import: |
     --source-name <name>      Override logical source label in reports
     --expected-revision <rev> Expected revision for conflict-safe save
     --symlink-policy <policy> reject (default) | contained_relative | follow_operator_source
+    --sheet <name|index>      Select XLSX worksheet by name or 1-based index
+    --profile <id,...>        Mount default profile(s) (repeatable, max 8)
+    --identity <id>           Reuse existing inventory identity ID
+    --auth-kind <kind>        Default auth: agent | password_prompt | private_key
+    --default-user <user>     Fallback SSH user when table rows omit user
     --ignore-unknown-columns  Skip unknown non-secret columns (secret columns always fail)
     --column-map <src=dst>    Remap custom headers (repeatable, e.g. server_ip=host)
 
-  CSV Columns (case-insensitive, any order; see 'xops config schema'):
-    Required:    host (address|hostname|addr|ip|ip_address), user (username)
-    Optional:    name (alias|id|node|node_id; derived if omitted), port (22),
+  Table Columns (CSV/XLSX, case-insensitive, any order; see 'xops config schema'):
+    Required:    host (address|hostname|addr|ip|ip_address)
+    Optional:    name (alias|id|node|node_id), user (username; optional with identity/profile),
+                 port (22), auth_kind, identity, profiles, password_ref,
                  key_path, cert_path, proxy_jump (jump), aliases, tags, desc
-    Parsing:     auto-decodes UTF-8/UTF-8-BOM/UTF-16/GB18030;
+    Parsing:     auto-decodes UTF-8/UTF-8-BOM/UTF-16/GB18030; pure-stdlib .xlsx;
                  skips comments/blanks/preamble rows; supports host:port.
-    Multi-value: ';' for key_path/cert_path/aliases, ';' or ',' for tags;
+    Multi-value: ';' for key_path/cert_path/aliases, ';' or ',' for tags/profiles;
                  4-col headerless: alias,host,port,user
     Forbidden:   password, passwd, pass, passphrase, secret, token, private_key.
 
   Examples:
     xops config import ~/.ssh/config --plan
-    xops config import ~/.ssh/config --sync --follow-includes
+    xops config import inventory.xlsx --sheet Servers --profile prod-pw --plan
     xops config import inventory.csv --sync --prune
 
 cli.help.config.init: |
@@ -1232,15 +1243,15 @@ cli.help.config.schema: |
   Show supported columns, aliases, rules, and minimal examples for 'xops config import' (offline).
 
   Usage:
-    xops config schema [--format csv|openssh] [--json]
+    xops config schema [--format csv|xlsx|openssh] [--json]
 
   Flags:
-    --format <format>     Format to inspect: csv (default) | openssh
+    --format <format>     Format to inspect: csv (default) | xlsx | openssh
     --json                Emit structured machine-readable schema descriptor
 
   Examples:
     xops config schema
-    xops config schema --format csv --json
+    xops config schema --format xlsx --json
     xops config schema --format openssh
 
 cli.help.vault.lifecycle: |

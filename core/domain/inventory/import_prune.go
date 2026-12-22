@@ -14,7 +14,7 @@ type syncNodeOps[N any, K comparable] struct {
 	equal      func(N, N) bool
 	remapNew   func(inc N, nodeRemap map[string]string) (N, error)
 	merge      func(prev, inc N, nodeRemap map[string]string) (N, error)
-	refsAvail  func(N) bool
+	refCheck   func(N) string
 	dropsVault func(prev, next N) bool
 	emit       func(ImportEntry)
 }
@@ -65,8 +65,8 @@ func addSyncedNode[N any, K comparable](
 		return
 	}
 	k := ops.keyOf(remapped)
-	if !ops.refsAvail(remapped) {
-		ops.emit(ImportEntry{AssetKind: "node", AssetID: ops.strOf(k), Action: ImportActionConflict, Reason: "dangling_host_or_identity_ref"})
+	if reason := ops.refCheck(remapped); reason != "" {
+		ops.emit(ImportEntry{AssetKind: "node", AssetID: ops.strOf(k), Action: ImportActionConflict, Reason: reason})
 		return
 	}
 	live[k] = remapped
@@ -84,8 +84,8 @@ func updateSyncedNode[N any, K comparable](
 		ops.emit(ImportEntry{AssetKind: "node", AssetID: prevID, Action: ImportActionConflict, Reason: err.Error()})
 		return
 	}
-	if !ops.refsAvail(merged) {
-		ops.emit(ImportEntry{AssetKind: "node", AssetID: prevID, Action: ImportActionConflict, Reason: "dangling_host_or_identity_ref"})
+	if reason := ops.refCheck(merged); reason != "" {
+		ops.emit(ImportEntry{AssetKind: "node", AssetID: prevID, Action: ImportActionConflict, Reason: reason})
 		return
 	}
 	if ops.equal(merged, prev) {

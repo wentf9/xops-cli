@@ -258,6 +258,8 @@ func toImportSourceReq(req ImportRequest) ucinv.ImportSourceRequest {
 		FilePath: req.FilePath, FollowIncludes: req.FollowIncludes, SymlinkPolicy: req.SymlinkPolicy,
 		SyncMode: req.SyncMode, SyncScope: req.SyncScope, MergePolicy: req.MergePolicy,
 		Bundle: req.Bundle, IgnoreUnknownColumns: req.IgnoreUnknownColumns, ColumnMap: req.ColumnMap,
+		DefaultProfiles: req.DefaultProfiles, DefaultIdentity: req.DefaultIdentity,
+		DefaultAuthKind: req.DefaultAuthKind, DefaultUser: req.DefaultUser, Sheet: req.Sheet,
 		Risk: req.Risk, Approver: req.Approver, OperationStream: req.OperationStream,
 	}
 }

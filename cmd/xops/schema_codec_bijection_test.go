@@ -350,12 +350,13 @@ func TestSchemaCodecBijection_CSVSchemaAndImporter(t *testing.T) {
 	schemaFile := parseRepoGoFile(t, "internal", "entry", "cli", "cmdasset", "internal", "assetconfig", "schema_spec.go")
 
 	colKeys := extractSelectorNamesWithPrefix(findFuncDecl(t, columnsFile, "columnSpecs").Body, "KeyHostStoreTableAlias")
-	schemaKeys := extractSelectorNamesWithPrefix(findFuncDecl(t, schemaFile, "ConfigCSVSchemaDescriptor").Body, "KeyHostStoreTableAlias")
-	assertStringSetEqual(t, "csv column alias keys (tablecodec/columns vs schema_spec)", colKeys, schemaKeys)
+	schemaKeys := extractSelectorNamesWithPrefix(findFuncDecl(t, schemaFile, "tableColumnSpecs").Body, "KeyHostStoreTableAlias")
+	assertStringSetEqual(t, "csv/xlsx column alias keys (tablecodec/columns vs schema_spec)", colKeys, schemaKeys)
 
 	assertCallsHelper(t, findFuncDecl(t, columnsFile, "controlledPasswordColumns").Body, "TableForbiddenPasswordColumns")
 	assertCallsHelper(t, findFuncDecl(t, columnsFile, "alwaysForbiddenSecretColumns").Body, "TableForbiddenAlwaysColumns")
 	assertCallsHelper(t, findFuncDecl(t, schemaFile, "ConfigCSVSchemaDescriptor").Body, "TableAllForbiddenColumns")
+	assertCallsHelper(t, findFuncDecl(t, schemaFile, "ConfigXLSXSchemaDescriptor").Body, "TableAllForbiddenColumns")
 
 	pwForbidden := sortedUniqueStrings(i18n.TableForbiddenPasswordColumns())
 	alwaysForbidden := sortedUniqueStrings(i18n.TableForbiddenAlwaysColumns())
