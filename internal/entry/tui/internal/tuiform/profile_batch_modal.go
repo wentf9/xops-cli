@@ -15,6 +15,7 @@ type ProfileBatchFocus uint8
 const (
 	ProfileBatchFocusProfiles ProfileBatchFocus = iota
 	ProfileBatchFocusClearIdentity
+	ProfileBatchFocusMode
 )
 
 type ProfileBatchModal struct {
@@ -23,6 +24,7 @@ type ProfileBatchModal struct {
 	focus         ProfileBatchFocus
 	profilesBuf   termkit.LineBuf
 	clearIdentity bool
+	isDetach      bool
 	submitting    bool
 	err           error
 }
@@ -45,7 +47,8 @@ func (p *ProfileBatchModal) Active() bool             { return p != nil && p.act
 func (p *ProfileBatchModal) NodeIDs() []string        { return slices.Clone(p.nodeIDs) }
 func (p *ProfileBatchModal) Focus() ProfileBatchFocus { return p.focus }
 func (p *ProfileBatchModal) ProfilesText() string     { return p.profilesBuf.Text() }
-func (p *ProfileBatchModal) ClearIdentity() bool      { return p != nil && p.clearIdentity }
+func (p *ProfileBatchModal) ClearIdentity() bool      { return p != nil && !p.isDetach && p.clearIdentity }
+func (p *ProfileBatchModal) IsDetach() bool           { return p != nil && p.isDetach }
 func (p *ProfileBatchModal) Submitting() bool         { return p != nil && p.submitting }
 func (p *ProfileBatchModal) Err() error               { return p.err }
 
@@ -94,12 +97,11 @@ func (p *ProfileBatchModal) HandleKey(msg tea.KeyPressMsg) ModalOutcome {
 	case "esc":
 		p.Close()
 		return ModalCanceled
-	case "tab", "shift+tab", "up", "down":
-		if p.focus == ProfileBatchFocusProfiles {
-			p.focus = ProfileBatchFocusClearIdentity
-		} else {
-			p.focus = ProfileBatchFocusProfiles
-		}
+	case "tab", "down":
+		p.stepFocus(1)
+		return ModalNone
+	case "shift+tab", "up":
+		p.stepFocus(-1)
 		return ModalNone
 	case "enter", "ctrl+s":
 		if p.submitting {
@@ -112,22 +114,56 @@ func (p *ProfileBatchModal) HandleKey(msg tea.KeyPressMsg) ModalOutcome {
 	}
 }
 
-func (p *ProfileBatchModal) editFocusedField(msg tea.KeyPressMsg) {
-	if p.focus == ProfileBatchFocusClearIdentity {
-		switch msg.String() {
-		case "space", " ", "left", "right":
-			p.clearIdentity = !p.clearIdentity
-			p.err = nil
-		default:
-			if msg.Code == tea.KeySpace || msg.Text == " " {
-				p.clearIdentity = !p.clearIdentity
-				p.err = nil
-			}
+func (p *ProfileBatchModal) stepFocus(delta int) {
+	if p.isDetach {
+		if p.focus == ProfileBatchFocusProfiles {
+			p.focus = ProfileBatchFocusMode
+		} else {
+			p.focus = ProfileBatchFocusProfiles
 		}
 		return
 	}
-	if EditLineBuf(&p.profilesBuf, msg) {
-		p.err = nil
+	order := [...]ProfileBatchFocus{
+		ProfileBatchFocusProfiles,
+		ProfileBatchFocusClearIdentity,
+		ProfileBatchFocusMode,
+	}
+	idx := 0
+	for i, f := range order {
+		if f == p.focus {
+			idx = i
+			break
+		}
+	}
+	next := (idx + delta + len(order)) % len(order)
+	p.focus = order[next]
+}
+
+func (p *ProfileBatchModal) editFocusedField(msg tea.KeyPressMsg) {
+	switch p.focus {
+	case ProfileBatchFocusClearIdentity:
+		if isToggleKey(msg) {
+			p.clearIdentity = !p.clearIdentity
+			p.err = nil
+		}
+	case ProfileBatchFocusMode:
+		if isToggleKey(msg) {
+			p.isDetach = !p.isDetach
+			p.err = nil
+		}
+	default:
+		if EditLineBuf(&p.profilesBuf, msg) {
+			p.err = nil
+		}
+	}
+}
+
+func isToggleKey(msg tea.KeyPressMsg) bool {
+	switch msg.String() {
+	case "space", " ", "left", "right":
+		return true
+	default:
+		return msg.Code == tea.KeySpace || msg.Text == " "
 	}
 }
 

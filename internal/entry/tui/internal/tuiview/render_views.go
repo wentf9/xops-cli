@@ -30,7 +30,21 @@ func renderHostsView(loc *i18n.Localizer, snap Snapshot) string {
 	}
 	if nSel := len(snap.SelectedNodeIDs); nSel > 0 {
 		b.WriteByte(' ')
-		b.WriteString(snap.Theme.MultiSelected.Render(loc.T(i18n.KeyTUIHostsSelectedCount, i18n.Int("count", nSel))))
+		visibleSel := 0
+		for _, h := range hosts {
+			if h.CanMutate() && snap.SelectedNodeIDs[h.NodeID] {
+				visibleSel++
+			}
+		}
+		if hidden := nSel - visibleSel; hidden > 0 {
+			b.WriteString(snap.Theme.MultiSelected.Render(loc.T(
+				i18n.KeyTUIHostsSelectedFiltered,
+				i18n.Int("count", nSel),
+				i18n.Int("hidden", hidden),
+			)))
+		} else {
+			b.WriteString(snap.Theme.MultiSelected.Render(loc.T(i18n.KeyTUIHostsSelectedCount, i18n.Int("count", nSel))))
+		}
 	}
 	b.WriteByte('\n')
 	if len(hosts) == 0 {

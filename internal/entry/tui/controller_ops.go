@@ -1,7 +1,6 @@
 package tui
 
 import (
-	"cmp"
 	"context"
 	"errors"
 
@@ -55,12 +54,18 @@ func (c *workbenchController) runManagedOp(ctx context.Context, req actionReques
 		c.runDeleteNode(ctx, req)
 	case actionDeleteHost:
 		c.runDeleteHost(ctx, req)
+	case actionBatchDeleteNodes:
+		c.runBatchDeleteNodes(ctx, req)
 	case actionProbeShell:
 		c.runProbeShell(ctx, req.target)
+	case actionBatchProbeShell:
+		c.runBatchProbeShell(ctx, req.nodeIDs)
 	case actionBatchTag:
 		c.runBatchTag(ctx, req)
 	case actionBatchAttachProfile:
-		c.runBatchAttachProfile(ctx, req)
+		c.runBatchProfile(ctx, req, false)
+	case actionBatchDetachProfile:
+		c.runBatchProfile(ctx, req, true)
 	case actionListDockerContainers:
 		c.runListDockerContainers(ctx, req.target)
 	}
@@ -293,154 +298,6 @@ func (c *workbenchController) runProbeShell(ctx context.Context, target string) 
 	})
 	c.reportHaltedIfNeeded(ctx, err)
 	sendMsg(ctx, c.prog, ProbeResultMsg{Target: target, Result: res, Err: err})
-}
-
-func (c *workbenchController) runBatchTag(ctx context.Context, req actionRequest) {
-	im := c.cfg.InventoryMutator
-	if im == nil {
-		sendMsg(ctx, c.prog, BatchTagResultMsg{Failed: len(req.nodeIDs), Err: i18n.E(i18n.KeyTUIErrInventoryMutUnsupported)})
-		return
-	}
-	nodes, curRev, err := c.fetchNodesForBatchTag(ctx)
-	if err != nil {
-		c.reportHaltedIfNeeded(ctx, err)
-		sendMsg(ctx, c.prog, BatchTagResultMsg{Failed: len(req.nodeIDs), Err: err})
-		return
-	}
-	byID := make(map[string]inventory.Node, len(nodes))
-	for _, n := range nodes {
-		byID[n.ID().String()] = n
-	}
-	succeeded, failed, firstErr := c.applyBatchTagLoop(ctx, im, byID, req, curRev)
-	var refreshed *InventoryLoadedMsg
-	if succeeded > 0 || errors.Is(firstErr, engine.ErrRevisionConflict) {
-		loaded := c.loadInventoryMsg(ctx)
-		refreshed = &loaded
-	}
-	sendMsg(ctx, c.prog, BatchTagResultMsg{Succeeded: succeeded, Failed: failed, Refreshed: refreshed, Err: firstErr})
-}
-
-func (c *workbenchController) applyBatchTagLoop(
-	ctx context.Context,
-	im InventoryMutatorClient,
-	byID map[string]inventory.Node,
-	req actionRequest,
-	curRev engine.Revision,
-) (succeeded, failed int, firstErr error) {
-	for idx, id := range req.nodeIDs {
-		if cErr := ctx.Err(); cErr != nil {
-			failed += len(req.nodeIDs) - idx
-			return succeeded, failed, cmp.Or(firstErr, cErr)
-		}
-		nextRev, uErr := c.updateSingleNodeTags(ctx, im, byID, id, req.addTags, req.removeTags, curRev)
-		if uErr == nil {
-			succeeded++
-			if nextRev.IsValid() {
-				curRev = nextRev
-			}
-			continue
-		}
-		c.reportHaltedIfNeeded(ctx, uErr)
-		failed++
-		firstErr = cmp.Or(firstErr, uErr)
-		if errors.Is(uErr, engine.ErrEngineHalted) || ctx.Err() != nil {
-			failed += len(req.nodeIDs) - idx - 1
-			return succeeded, failed, firstErr
-		}
-	}
-	return succeeded, failed, firstErr
-}
-
-func (c *workbenchController) fetchNodesForBatchTag(ctx context.Context) ([]inventory.Node, engine.Revision, error) {
-	var zeroRev engine.Revision
-	q := engine.InventoryQueryRequest{}
-	if c.cfg.InventorySnap != nil {
-		snap, err := c.cfg.InventorySnap.GetInventorySnapshot(ctx, q)
-		if err != nil {
-			return nil, zeroRev, err
-		}
-		return snap.Graph().Nodes(), snap.Revision(), nil
-	}
-	if c.cfg.Inventory == nil {
-		return nil, zeroRev, i18n.E(i18n.KeyTUIErrInventoryMutUnsupported)
-	}
-	return c.cfg.Inventory.ListNodes(ctx, q)
-}
-
-func (c *workbenchController) updateSingleNodeTags(
-	ctx context.Context,
-	im InventoryMutatorClient,
-	byID map[string]inventory.Node,
-	nodeID string,
-	addTags, removeTags []inventory.Tag,
-	curRev engine.Revision,
-) (engine.Revision, error) {
-	var zeroRev engine.Revision
-	orig, ok := byID[nodeID]
-	if !ok || !orig.OriginKind().IsPersistedInventory() {
-		return zeroRev, i18n.E(i18n.KeyTUIErrNodeReadOnly, i18n.BoundStr("target", nodeID), i18n.Str("origin", "unmanaged"))
-	}
-	updated, err := tuiform.CloneNodeWithTagChanges(orig, addTags, removeTags)
-	if err != nil {
-		return zeroRev, err
-	}
-	var exp algebraic.Option[engine.Revision]
-	if curRev.IsValid() {
-		exp = algebraic.Some(curRev)
-	}
-	res, err := im.UpdateNode(ctx, engine.NodeMutationRequest{Node: updated, ExpectedRevision: exp, ScopeSummary: "tui batch tag " + nodeID})
-	if err != nil {
-		return zeroRev, err
-	}
-	return res.Revision(), nil
-}
-
-func (c *workbenchController) runBatchAttachProfile(ctx context.Context, req actionRequest) {
-	pb := c.cfg.ProfileBatch
-	if pb == nil {
-		sendMsg(ctx, c.prog, ProfileBatchResultMsg{Err: i18n.E(i18n.KeyTUIErrInventoryMutUnsupported)})
-		return
-	}
-	expRev, err := tuiform.ParseOptionalRevision(req.expectedRev)
-	if err != nil {
-		sendMsg(ctx, c.prog, ProfileBatchResultMsg{Err: err})
-		return
-	}
-	res, err := pb.BatchAttachProfile(ctx, engine.BatchProfileRequest{
-		ProfileIDs:       req.profileIDs,
-		NodeIDs:          req.nodeIDs,
-		ClearIdentity:    req.clearIdentity,
-		ExpectedRevision: expRev,
-		ScopeSummary:     "tui batch attach profiles",
-	})
-	var msg ProfileBatchResultMsg
-	if err != nil {
-		c.reportHaltedIfNeeded(ctx, err)
-		msg.Err = err
-		if errors.Is(err, engine.ErrRevisionConflict) {
-			loaded := c.loadInventoryMsg(ctx)
-			msg.Refreshed = &loaded
-		}
-		sendMsg(ctx, c.prog, msg)
-		return
-	}
-	for _, pid := range req.profileIDs {
-		msg.Profiles = append(msg.Profiles, pid.String())
-	}
-	msg.Updated = len(res.UpdatedNodeIDs())
-	msg.Unchanged = len(res.UnchangedNodeIDs())
-	for _, id := range res.ShadowedNodeIDs() {
-		msg.Shadowed = append(msg.Shadowed, id.String())
-	}
-	for _, id := range res.PrunedIdentityIDs() {
-		msg.Pruned = append(msg.Pruned, id.String())
-	}
-	for _, id := range res.RetainedIdentityIDs() {
-		msg.Retained = append(msg.Retained, id.String())
-	}
-	loaded := c.loadInventoryMsg(ctx)
-	msg.Refreshed = &loaded
-	sendMsg(ctx, c.prog, msg)
 }
 
 func (c *workbenchController) runListDockerContainers(ctx context.Context, target string) {

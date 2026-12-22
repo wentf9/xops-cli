@@ -274,12 +274,24 @@ func renderBody(loc *i18n.Localizer, snap Snapshot) string {
 	}
 }
 
+func snapshotHasActiveModal(snap Snapshot) bool {
+	return (snap.VaultModal != nil && snap.VaultModal.Active()) ||
+		(snap.NodeForm != nil && snap.NodeForm.Active()) ||
+		(snap.ConfirmModal != nil && snap.ConfirmModal.Active()) ||
+		(snap.BatchTagModal != nil && snap.BatchTagModal.Active()) ||
+		(snap.ProfileBatchModal != nil && snap.ProfileBatchModal.Active()) ||
+		(snap.LogSourceModal != nil && snap.LogSourceModal.Active())
+}
+
 func renderFooter(loc *i18n.Localizer, snap Snapshot) string {
 	status := loc.Render(snap.StatusMsg)
 	if snap.LastErr != nil {
 		status = loc.T(i18n.KeyTUIFooterErrPrefix, i18n.BoundStr("err", loc.RenderError(snap.LastErr)))
 	}
 	help := loc.T(i18n.KeyTUIFooterHelp)
+	if snap.Section == SectionHosts && len(snap.SelectedNodeIDs) > 0 && !snap.FilterActive && !snapshotHasActiveModal(snap) {
+		help = loc.T(i18n.KeyTUIFooterBatchHelp, i18n.Int("count", len(snap.SelectedNodeIDs)))
+	}
 	if snap.Width > 0 && termkit.StringWidth(status)+2+termkit.StringWidth(help) > snap.Width {
 		return snap.Theme.Footer.Render(TruncateColsEllipsis(status, snap.Width)) +
 			"\n" + snap.Theme.Muted.Render(TruncateColsEllipsis(help, snap.Width))

@@ -406,6 +406,7 @@ func driveP4CRUDTagAndLogsFlow(t *testing.T, eng *fullP4FakeEngine, extMsgs chan
 	}
 	<-eng.listCalledCh
 	extMsgs <- tea.KeyPressMsg{Code: tea.KeyEscape}
+	extMsgs <- tea.KeyPressMsg{Code: tea.KeyEscape}
 
 	extMsgs <- tea.KeyPressMsg{Code: 'd', Text: "d"}
 	extMsgs <- tea.KeyPressMsg{Code: 'y', Text: "y"}

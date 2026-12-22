@@ -107,6 +107,22 @@ type (
 		Err    error
 	}
 
+	BatchDeleteResultMsg struct {
+		DeletedIDs  []string
+		FailedCount int
+		Revision    string
+		Committed   bool
+		Refreshed   *InventoryLoadedMsg
+		Err         error
+	}
+
+	BatchProbeResultMsg struct {
+		Succeeded   int
+		Failed      int
+		FirstFailed string
+		Err         error
+	}
+
 	BatchTagResultMsg struct {
 		Succeeded int
 		Failed    int
@@ -115,6 +131,7 @@ type (
 	}
 
 	ProfileBatchResultMsg struct {
+		IsDetach  bool
 		Profiles  []string
 		Updated   int
 		Unchanged int
@@ -154,9 +171,12 @@ const (
 	actionUpsertNodeBundle
 	actionDeleteNode
 	actionDeleteHost
+	actionBatchDeleteNodes
 	actionProbeShell
+	actionBatchProbeShell
 	actionBatchTag
 	actionBatchAttachProfile
+	actionBatchDetachProfile
 	actionListDockerContainers
 )
 

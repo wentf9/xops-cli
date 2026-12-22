@@ -212,18 +212,58 @@ func nodeFormCredentialLabelKey(authMode string) domi18n.MessageID {
 	}
 }
 
+const maxModalTargetPreview = 5
+
+func modalBodyWrapCols(totalWidth int) int {
+	if totalWidth <= 0 {
+		return 0
+	}
+	return max(totalWidth-8, 36)
+}
+
+func renderWrappedModalLines(b *strings.Builder, text string, maxCols int, style lipgloss.Style) {
+	lines := WrapTextCols(text, maxCols)
+	for i, line := range lines {
+		if i > 0 {
+			b.WriteByte('\n')
+		}
+		b.WriteString(style.Render(line))
+	}
+}
+
+func renderBatchTargetsLine(b *strings.Builder, loc *i18n.Localizer, snap Snapshot, ids []string) {
+	if len(ids) == 0 {
+		return
+	}
+	preview := SanitizeLogLine(tuiform.FormatTargetPreview(ids, maxModalTargetPreview))
+	text := loc.T(i18n.KeyTUIModalBatchTargets, i18n.BoundStr("targets", preview))
+	b.WriteByte('\n')
+	renderWrappedModalLines(b, text, modalBodyWrapCols(snap.Width), snap.Theme.Muted)
+}
+
 func renderConfirmDeleteModal(loc *i18n.Localizer, snap Snapshot) string {
 	cm := snap.ConfirmModal
-	titleKey := i18n.KeyTUIModalDeleteTitle
-	bodyKey := i18n.KeyTUIModalDeleteBody
-	if cm.IsHost() {
-		titleKey = i18n.KeyTUIModalDeleteHostTitle
-		bodyKey = i18n.KeyTUIModalDeleteHostBody
+	var title, body string
+	switch {
+	case cm.IsBatch():
+		ids := cm.NodeIDs()
+		title = loc.T(i18n.KeyTUIModalBatchDeleteTitle, i18n.Int("count", len(ids)))
+		body = loc.T(
+			i18n.KeyTUIModalBatchDeleteBody,
+			i18n.Int("count", len(ids)),
+			i18n.BoundStr("targets", SanitizeLogLine(tuiform.FormatTargetPreview(ids, maxModalTargetPreview))),
+		)
+	case cm.IsHost():
+		title = loc.T(i18n.KeyTUIModalDeleteHostTitle)
+		body = loc.T(i18n.KeyTUIModalDeleteHostBody, i18n.BoundStr("target", cm.NodeID()))
+	default:
+		title = loc.T(i18n.KeyTUIModalDeleteTitle)
+		body = loc.T(i18n.KeyTUIModalDeleteBody, i18n.BoundStr("target", cm.NodeID()))
 	}
 	var b strings.Builder
-	b.WriteString(snap.Theme.ModalTitle.Render(loc.T(titleKey)))
+	b.WriteString(snap.Theme.ModalTitle.Render(title))
 	b.WriteByte('\n')
-	b.WriteString(snap.Theme.BannerWrn.Render(loc.T(bodyKey, i18n.BoundStr("target", cm.NodeID()))))
+	renderWrappedModalLines(&b, body, modalBodyWrapCols(snap.Width), snap.Theme.BannerWrn)
 	if cm.Err() != nil {
 		b.WriteByte('\n')
 		b.WriteString(snap.Theme.FieldErr.Render(loc.RenderError(cm.Err())))
@@ -237,9 +277,10 @@ func renderBatchTagModal(loc *i18n.Localizer, snap Snapshot, frame modalFrame) (
 	bm := snap.BatchTagModal
 	var b strings.Builder
 	var hint cursorHint
+	ids := bm.NodeIDs()
 	b.WriteString(snap.Theme.ModalTitle.Render(loc.T(
 		i18n.KeyTUIModalBatchTagTitle,
-		i18n.Int("count", len(bm.NodeIDs())),
+		i18n.Int("count", len(ids)),
 	)))
 	b.WriteByte('\n')
 	addRow, addCur := renderModalInputRow(snap, loc.T(i18n.KeyTUIModalBatchTagAdd), bm.Focus() == tuiform.BatchTagFocusAdd, bm.AddText(), bm.AddViewport, frame, strings.Count(b.String(), "\n"))
@@ -261,6 +302,7 @@ func renderBatchTagModal(loc *i18n.Localizer, snap Snapshot, frame modalFrame) (
 	if remCur.valid {
 		hint = remCur
 	}
+	renderBatchTargetsLine(&b, loc, snap, ids)
 	if bm.Err() != nil {
 		b.WriteByte('\n')
 		b.WriteString(snap.Theme.FieldErr.Render(loc.RenderError(bm.Err())))
@@ -274,10 +316,12 @@ func renderProfileBatchModal(loc *i18n.Localizer, snap Snapshot, frame modalFram
 	pm := snap.ProfileBatchModal
 	var b strings.Builder
 	var hint cursorHint
-	b.WriteString(snap.Theme.ModalTitle.Render(loc.T(
-		i18n.KeyTUIModalProfileBatchTitle,
-		i18n.Int("count", len(pm.NodeIDs())),
-	)))
+	ids := pm.NodeIDs()
+	titleKey := i18n.KeyTUIModalProfileBatchTitle
+	if pm.IsDetach() {
+		titleKey = i18n.KeyTUIModalProfileBatchDetach
+	}
+	b.WriteString(snap.Theme.ModalTitle.Render(loc.T(titleKey, i18n.Int("count", len(ids)))))
 	b.WriteByte('\n')
 	profRow, profCur := renderModalInputRow(
 		snap,
@@ -293,17 +337,10 @@ func renderProfileBatchModal(loc *i18n.Localizer, snap Snapshot, frame modalFram
 		hint = profCur
 	}
 	b.WriteByte('\n')
-	check := "[ ]"
-	if pm.ClearIdentity() {
-		check = "[x]"
-	}
-	togglePrefix := "  "
-	toggleStyle := snap.Theme.FieldIdle
-	if pm.Focus() == tuiform.ProfileBatchFocusClearIdentity {
-		togglePrefix = "> "
-		toggleStyle = snap.Theme.FieldActive
-	}
-	b.WriteString(toggleStyle.Render(togglePrefix + check + " " + loc.T(i18n.KeyTUIModalProfileBatchClearIdent)))
+	b.WriteString(renderProfileBatchClearIdentityRow(loc, snap, pm))
+	b.WriteByte('\n')
+	b.WriteString(renderProfileBatchModeRow(loc, snap, pm))
+	renderBatchTargetsLine(&b, loc, snap, ids)
 	if pm.Err() != nil {
 		b.WriteByte('\n')
 		b.WriteString(snap.Theme.FieldErr.Render(loc.RenderError(pm.Err())))
@@ -311,6 +348,39 @@ func renderProfileBatchModal(loc *i18n.Localizer, snap Snapshot, frame modalFram
 	b.WriteByte('\n')
 	b.WriteString(snap.Theme.Muted.Render(loc.T(i18n.KeyTUIModalProfileBatchHint)))
 	return snap.Theme.ModalBorder.Render(b.String()), hint
+}
+
+func renderProfileBatchClearIdentityRow(loc *i18n.Localizer, snap Snapshot, pm *tuiform.ProfileBatchModal) string {
+	if pm.IsDetach() {
+		return snap.Theme.Muted.Render("  [ ] " + loc.T(i18n.KeyTUIModalProfileBatchClearIdent) + " " + loc.T(i18n.KeyTUIModalProfileBatchClearNA))
+	}
+	check := "[ ]"
+	if pm.ClearIdentity() {
+		check = "[x]"
+	}
+	prefix := "  "
+	style := snap.Theme.FieldIdle
+	if pm.Focus() == tuiform.ProfileBatchFocusClearIdentity {
+		prefix = "> "
+		style = snap.Theme.FieldActive
+	}
+	return style.Render(prefix + check + " " + loc.T(i18n.KeyTUIModalProfileBatchClearIdent))
+}
+
+func renderProfileBatchModeRow(loc *i18n.Localizer, snap Snapshot, pm *tuiform.ProfileBatchModal) string {
+	prefix := "  "
+	style := snap.Theme.FieldIdle
+	if pm.Focus() == tuiform.ProfileBatchFocusMode {
+		prefix = "> "
+		style = snap.Theme.FieldActive
+	}
+	attachLbl := loc.T(i18n.KeyTUIModalProfileBatchModeAttach)
+	detachLbl := loc.T(i18n.KeyTUIModalProfileBatchModeDetach)
+	modeVal := "[" + attachLbl + "] / " + detachLbl
+	if pm.IsDetach() {
+		modeVal = attachLbl + " / [" + detachLbl + "]"
+	}
+	return style.Render(prefix + loc.T(i18n.KeyTUIModalProfileBatchMode) + ": " + modeVal)
 }
 
 func renderLogSourceModal(loc *i18n.Localizer, snap Snapshot, frame modalFrame) (string, cursorHint) {

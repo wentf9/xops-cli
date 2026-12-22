@@ -1,6 +1,7 @@
 package tuiform
 
 import (
+	"fmt"
 	"slices"
 	"strings"
 
@@ -14,18 +15,41 @@ import (
 
 type ConfirmModal struct {
 	active     bool
-	nodeID     string
+	nodeIDs    []string
 	isHost     bool
 	submitting bool
 	err        error
 }
 
 func (c *ConfirmModal) Open(nodeID string) {
-	*c = ConfirmModal{active: true, nodeID: strings.TrimSpace(nodeID)}
+	c.OpenNodes([]string{nodeID})
+}
+
+func (c *ConfirmModal) OpenNodes(nodeIDs []string) {
+	cleaned := make([]string, 0, len(nodeIDs))
+	seen := make(map[string]bool, len(nodeIDs))
+	for _, raw := range nodeIDs {
+		id := strings.TrimSpace(raw)
+		if id == "" || seen[id] {
+			continue
+		}
+		seen[id] = true
+		cleaned = append(cleaned, id)
+	}
+	if len(cleaned) == 0 {
+		*c = ConfirmModal{}
+		return
+	}
+	*c = ConfirmModal{active: true, nodeIDs: cleaned}
 }
 
 func (c *ConfirmModal) OpenHost(hostID string) {
-	*c = ConfirmModal{active: true, nodeID: strings.TrimSpace(hostID), isHost: true}
+	id := strings.TrimSpace(hostID)
+	if id == "" {
+		*c = ConfirmModal{}
+		return
+	}
+	*c = ConfirmModal{active: true, nodeIDs: []string{id}, isHost: true}
 }
 
 func (c *ConfirmModal) Close() {
@@ -34,11 +58,28 @@ func (c *ConfirmModal) Close() {
 	c.err = nil
 }
 
-func (c *ConfirmModal) Active() bool     { return c != nil && c.active }
-func (c *ConfirmModal) NodeID() string   { return c.nodeID }
-func (c *ConfirmModal) IsHost() bool     { return c != nil && c.isHost }
-func (c *ConfirmModal) Submitting() bool { return c != nil && c.submitting }
-func (c *ConfirmModal) Err() error       { return c.err }
+func (c *ConfirmModal) Active() bool { return c != nil && c.active }
+func (c *ConfirmModal) NodeID() string {
+	if c == nil || len(c.nodeIDs) == 0 {
+		return ""
+	}
+	return c.nodeIDs[0]
+}
+func (c *ConfirmModal) NodeIDs() []string { return slices.Clone(c.nodeIDs) }
+func (c *ConfirmModal) IsBatch() bool     { return c != nil && !c.isHost && len(c.nodeIDs) > 1 }
+func (c *ConfirmModal) IsHost() bool      { return c != nil && c.isHost }
+func (c *ConfirmModal) Submitting() bool  { return c != nil && c.submitting }
+func (c *ConfirmModal) Err() error        { return c.err }
+
+func FormatTargetPreview(ids []string, maxShow int) string {
+	if len(ids) == 0 {
+		return ""
+	}
+	if maxShow <= 0 || len(ids) <= maxShow {
+		return strings.Join(ids, ", ")
+	}
+	return fmt.Sprintf("%s, ... (+%d)", strings.Join(ids[:maxShow], ", "), len(ids)-maxShow)
+}
 
 func (c *ConfirmModal) SetResult(err error) {
 	c.submitting = false
@@ -184,7 +225,7 @@ func (b *BatchTagModal) HandleKey(msg tea.KeyPressMsg) ModalOutcome {
 			b.focus = BatchTagFocusAdd
 		}
 		return ModalNone
-	case "enter":
+	case "enter", "ctrl+s":
 		if b.submitting {
 			return ModalNone
 		}

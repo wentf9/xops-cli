@@ -75,8 +75,13 @@ type HostDeleterClient interface {
 	DeleteHost(ctx context.Context, req engine.DeleteAssetRequest) (engine.MutationResult, error)
 }
 
+type NodeBatchDeleterClient interface {
+	BatchDeleteNodes(ctx context.Context, req engine.BatchDeleteNodesRequest) (engine.MutationResult, error)
+}
+
 type ProfileBatchClient interface {
 	BatchAttachProfile(ctx context.Context, req engine.BatchProfileRequest) (engine.BatchProfileResult, error)
+	BatchDetachProfile(ctx context.Context, req engine.BatchProfileRequest) (engine.BatchProfileResult, error)
 }
 
 type ShellProbeClient interface {
@@ -109,6 +114,7 @@ var (
 	_ InventorySnapshotClient = (*engine.InventoryFacade)(nil)
 	_ InventoryMutatorClient  = (*engine.InventoryFacade)(nil)
 	_ HostDeleterClient       = (*engine.InventoryFacade)(nil)
+	_ NodeBatchDeleterClient  = (*engine.InventoryFacade)(nil)
 	_ ProfileBatchClient      = (*engine.InventoryFacade)(nil)
 	_ ShellProbeClient        = (*engine.SessionFacade)(nil)
 	_ VaultControlClient      = (*engine.VaultFacade)(nil)
@@ -133,6 +139,7 @@ type Config struct {
 	InventorySnap    InventorySnapshotClient
 	InventoryMutator InventoryMutatorClient
 	HostDeleter      HostDeleterClient
+	NodeBatchDeleter NodeBatchDeleterClient
 	ProfileBatch     ProfileBatchClient
 	Vault            VaultControlClient
 	VaultSaga        VaultSagaClient
@@ -200,6 +207,9 @@ func BindEngine(cfg *Config, eng *engine.Engine) {
 	if cfg.HostDeleter == nil {
 		cfg.HostDeleter = eng.Inventory()
 	}
+	if cfg.NodeBatchDeleter == nil {
+		cfg.NodeBatchDeleter = eng.Inventory()
+	}
 	if cfg.ProfileBatch == nil {
 		cfg.ProfileBatch = eng.Inventory()
 	}
@@ -228,7 +238,7 @@ func (c *Config) bindConcreteEngine() {
 
 func (c Config) hasAnyBackend() bool {
 	return c.Engine != nil || c.Inventory != nil || c.InventorySnap != nil ||
-		c.InventoryMutator != nil || c.HostDeleter != nil || c.ProfileBatch != nil ||
+		c.InventoryMutator != nil || c.HostDeleter != nil || c.NodeBatchDeleter != nil || c.ProfileBatch != nil ||
 		c.Vault != nil || c.VaultSaga != nil || c.Probe != nil || c.Observability != nil || c.Docker != nil
 }
 

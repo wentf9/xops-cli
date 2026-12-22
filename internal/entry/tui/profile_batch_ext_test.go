@@ -21,9 +21,10 @@ import (
 
 type fakeProfileBatchEngine struct {
 	*fullP4FakeEngine
-	mu     sync.Mutex
-	reqs   []engine.BatchProfileRequest
-	doneCh chan string
+	mu         sync.Mutex
+	reqs       []engine.BatchProfileRequest
+	detachReqs []engine.BatchProfileRequest
+	doneCh     chan string
 }
 
 var _ tui.ProfileBatchClient = (*fakeProfileBatchEngine)(nil)
@@ -37,6 +38,18 @@ func (f *fakeProfileBatchEngine) BatchAttachProfile(_ context.Context, req engin
 		parts[i] = pid.String()
 	}
 	f.doneCh <- strings.Join(parts, ",")
+	return algebraic.Zero[engine.BatchProfileResult](), nil
+}
+
+func (f *fakeProfileBatchEngine) BatchDetachProfile(_ context.Context, req engine.BatchProfileRequest) (engine.BatchProfileResult, error) {
+	f.mu.Lock()
+	f.detachReqs = append(f.detachReqs, req)
+	f.mu.Unlock()
+	parts := make([]string, len(req.ProfileIDs))
+	for i, pid := range req.ProfileIDs {
+		parts[i] = pid.String()
+	}
+	f.doneCh <- "detach:" + strings.Join(parts, ",")
 	return algebraic.Zero[engine.BatchProfileResult](), nil
 }
 

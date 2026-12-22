@@ -50,8 +50,12 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.applyVaultOpResult(v)
 	case NodeMutationResultMsg:
 		m.applyNodeMutationResult(v)
+	case BatchDeleteResultMsg:
+		m.applyBatchDeleteResult(v)
 	case ProbeResultMsg:
 		m.applyProbeResult(v)
+	case BatchProbeResultMsg:
+		m.applyBatchProbeResult(v)
 	case BatchTagResultMsg:
 		m.applyBatchTagResult(v)
 	case ProfileBatchResultMsg:

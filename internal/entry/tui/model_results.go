@@ -10,7 +10,7 @@ import (
 	"github.com/wentf9/xops-cli/internal/i18n"
 )
 
-func (m *Model) openManagedHostModal(isDelete bool) {
+func (m *Model) openEditOrBindModal() {
 	item, ok := m.selectedHostItem()
 	if !ok {
 		m.chrome.lastErr = i18n.E(i18n.KeyTUIErrNoManagedNodeSelected)
@@ -18,10 +18,6 @@ func (m *Model) openManagedHostModal(isDelete bool) {
 	}
 	if item.IsStandaloneHost {
 		m.chrome.lastErr = nil
-		if isDelete {
-			m.modals.confirm.OpenHost(tuiview.PickStr(item.HostID, item.NodeID))
-			return
-		}
 		m.modals.nodeForm.OpenBindHost(item)
 		return
 	}
@@ -30,14 +26,45 @@ func (m *Model) openManagedHostModal(isDelete bool) {
 		return
 	}
 	m.chrome.lastErr = nil
-	if isDelete {
-		m.modals.confirm.Open(item.NodeID)
-		return
-	}
 	m.modals.nodeForm.OpenEdit(item)
 }
 
+func (m *Model) openDeleteModal() {
+	if ids := m.SelectedNodeIDs(); len(ids) > 0 {
+		m.chrome.lastErr = nil
+		m.modals.confirm.OpenNodes(ids)
+		return
+	}
+	item, ok := m.selectedHostItem()
+	if !ok {
+		m.chrome.lastErr = i18n.E(i18n.KeyTUIErrNoManagedNodeSelected)
+		return
+	}
+	if item.IsStandaloneHost {
+		m.chrome.lastErr = nil
+		m.modals.confirm.OpenHost(tuiview.PickStr(item.HostID, item.NodeID))
+		return
+	}
+	if !item.CanMutate() {
+		m.chrome.lastErr = i18n.E(i18n.KeyTUIErrNodeReadOnly, i18n.BoundStr("target", item.NodeID), i18n.BoundStr("origin", item.Origin))
+		return
+	}
+	m.chrome.lastErr = nil
+	m.modals.confirm.Open(item.NodeID)
+}
+
 func (m *Model) triggerHostProbe() {
+	if ids := m.SelectedNodeIDs(); len(ids) > 0 {
+		m.chrome.lastErr = nil
+		if len(ids) == 1 {
+			m.chrome.statusMsg = i18n.NewMessage(i18n.KeyTUIStatusProbing, i18n.BoundStr("target", ids[0]))
+			m.dispatchAction(actionRequest{kind: actionProbeShell, target: ids[0]})
+			return
+		}
+		m.chrome.statusMsg = i18n.NewMessage(i18n.KeyTUIStatusBatchProbing, i18n.Int("count", len(ids)))
+		m.dispatchAction(actionRequest{kind: actionBatchProbeShell, nodeIDs: ids})
+		return
+	}
 	target := m.SelectedTarget()
 	if target == "" {
 		m.chrome.lastErr = i18n.E(i18n.KeyTUIErrNoManagedNodeSelected)
@@ -254,17 +281,82 @@ func (m *Model) applyBatchTagResult(msg BatchTagResultMsg) {
 	m.chrome.statusMsg = i18n.NewMessage(i18n.KeyTUIStatusBatchTagDone, i18n.Int("ok", msg.Succeeded), i18n.Int("failed", msg.Failed))
 }
 
+func (m *Model) applyBatchDeleteResult(msg BatchDeleteResultMsg) {
+	committed := msg.Committed || (msg.Err == nil && len(msg.DeletedIDs) > 0)
+	refreshedOK := msg.Refreshed != nil && msg.Refreshed.Err == nil
+	if refreshedOK {
+		m.applyInventoryLoaded(*msg.Refreshed)
+	}
+	for _, id := range msg.DeletedIDs {
+		delete(m.hosts.selectedNodes, id)
+	}
+	if committed || len(msg.DeletedIDs) > 0 {
+		m.hosts.rev = tuiform.SelectNextInventoryRev(m.hosts.rev, msg.Revision, refreshedOK)
+		m.modals.confirm.SetResult(nil)
+		if committed {
+			m.chrome.statusMsg = i18n.NewMessage(
+				i18n.KeyTUIStatusBatchDeleted,
+				i18n.Int("count", len(msg.DeletedIDs)),
+				i18n.BoundStr("rev", tuiview.PickStr(msg.Revision, "-")),
+			)
+		} else {
+			m.chrome.statusMsg = i18n.NewMessage(
+				i18n.KeyTUIStatusBatchDeletePart,
+				i18n.Int("ok", len(msg.DeletedIDs)),
+				i18n.Int("failed", msg.FailedCount),
+			)
+		}
+	} else {
+		m.modals.confirm.SetResult(msg.Err)
+	}
+	if msg.Err != nil {
+		m.chrome.lastErr = i18n.Wrap(msg.Err, i18n.KeyTUIErrBatchDelete)
+		return
+	}
+	m.chrome.lastErr = nil
+}
+
+func (m *Model) applyBatchProbeResult(msg BatchProbeResultMsg) {
+	m.chrome.statusMsg = i18n.NewMessage(
+		i18n.KeyTUIStatusBatchProbeDone,
+		i18n.Int("ok", msg.Succeeded),
+		i18n.Int("failed", msg.Failed),
+	)
+	if msg.Err != nil {
+		m.chrome.lastErr = i18n.Wrap(
+			msg.Err,
+			i18n.KeyTUIErrBatchProbe,
+			i18n.Int("failed", msg.Failed),
+			i18n.BoundStr("target", tuiview.PickStr(msg.FirstFailed, "-")),
+		)
+		return
+	}
+	m.chrome.lastErr = nil
+}
+
 func (m *Model) applyProfileBatchResult(msg ProfileBatchResultMsg) {
 	if msg.Refreshed != nil && msg.Refreshed.Err == nil {
 		m.applyInventoryLoaded(*msg.Refreshed)
 	}
 	m.modals.profileBatch.SetResult(msg.Err)
 	if msg.Err != nil {
-		m.chrome.lastErr = i18n.Wrap(msg.Err, i18n.KeyTUIErrProfileBatch)
+		errKey := i18n.KeyTUIErrProfileBatch
+		if msg.IsDetach {
+			errKey = i18n.KeyTUIErrProfileBatchDetach
+		}
+		m.chrome.lastErr = i18n.Wrap(msg.Err, errKey)
 		return
 	}
 	m.chrome.lastErr = nil
 	clear(m.hosts.selectedNodes)
+	if msg.IsDetach {
+		m.chrome.statusMsg = i18n.NewMessage(
+			i18n.KeyTUIStatusProfileBatchDetached,
+			i18n.Int("updated", msg.Updated),
+			i18n.Int("unchanged", msg.Unchanged),
+		)
+		return
+	}
 	if len(msg.Shadowed) > 0 {
 		m.chrome.statusMsg = i18n.NewMessage(
 			i18n.KeyTUIStatusProfileBatchShadowed,

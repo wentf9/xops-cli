@@ -116,6 +116,14 @@ func (m *Model) stepConfirmModal(msg tea.KeyPressMsg) {
 	if m.modals.confirm.HandleKey(msg) != tuiform.ModalSubmitted {
 		return
 	}
+	if m.modals.confirm.IsBatch() {
+		ids := m.modals.confirm.NodeIDs()
+		m.chrome.statusMsg = i18n.NewMessage(i18n.KeyTUIStatusBatchDeleting, i18n.Int("count", len(ids)))
+		if err := m.dispatchActionChecked(actionRequest{kind: actionBatchDeleteNodes, nodeIDs: ids, expectedRev: m.hosts.rev}); err != nil {
+			m.modals.confirm.SetResult(err)
+		}
+		return
+	}
 	target := m.modals.confirm.NodeID()
 	kind := actionDeleteNode
 	m.chrome.statusMsg = i18n.NewMessage(i18n.KeyTUIStatusDeletingNode, i18n.BoundStr("target", target))
@@ -154,10 +162,18 @@ func (m *Model) stepProfileBatchModal(msg tea.KeyPressMsg) {
 		return
 	}
 	ids := m.modals.profileBatch.NodeIDs()
+	isDetach := m.modals.profileBatch.IsDetach()
+	kind := actionBatchAttachProfile
 	clearIdent := m.modals.profileBatch.ClearIdentity()
-	m.chrome.statusMsg = i18n.NewMessage(i18n.KeyTUIStatusProfileBatchApplying, i18n.Int("count", len(ids)))
+	if isDetach {
+		kind = actionBatchDetachProfile
+		clearIdent = false
+		m.chrome.statusMsg = i18n.NewMessage(i18n.KeyTUIStatusProfileBatchDetaching, i18n.Int("count", len(ids)))
+	} else {
+		m.chrome.statusMsg = i18n.NewMessage(i18n.KeyTUIStatusProfileBatchApplying, i18n.Int("count", len(ids)))
+	}
 	req := actionRequest{
-		kind: actionBatchAttachProfile, nodeIDs: ids, profileIDs: profiles,
+		kind: kind, nodeIDs: ids, profileIDs: profiles,
 		clearIdentity: clearIdent, expectedRev: m.hosts.rev,
 	}
 	if err := m.dispatchActionChecked(req); err != nil {
@@ -242,9 +258,9 @@ func (m *Model) handleHostsKey(key string) {
 	case "n":
 		m.modals.nodeForm.OpenCreate()
 	case "e":
-		m.openManagedHostModal(false)
+		m.openEditOrBindModal()
 	case "d":
-		m.openManagedHostModal(true)
+		m.openDeleteModal()
 	case "ctrl+t":
 		m.triggerHostProbe()
 	case "space", " ":
