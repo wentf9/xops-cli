@@ -356,6 +356,20 @@ func TestTableImporters_SparseXLSXAndSingleColumnHost(t *testing.T) {
 	if err != nil || len(bH4.Nodes()) != 1 || bH4.Nodes()[0].ID().String() != "host" {
 		t.Fatalf("headerless 4-col alias=host failed: err=%v nodes=%+v", err, bH4.Nodes())
 	}
+
+	// Verify .xlsx unknown-column and empty-sheet errors do not say "CSV".
+	unknownXLSX := buildTestXLSX(t, map[string][][]string{"S": {{"host", "user", "extra_room"}, {"192.0.2.3", "ops", "A1"}}}, []string{"S"})
+	if _, err := xlsxImp.Import(ctx, "unknown.xlsx", bytes.NewReader(unknownXLSX)); !errors.Is(err, store.ErrInvalidCSV) {
+		t.Fatalf("xlsx unknown column expected ErrInvalidCSV sentinel, got %v", err)
+	} else if strings.Contains(err.Error(), "CSV") {
+		t.Fatalf("xlsx unknown column error must not mention CSV: %q", err.Error())
+	}
+	emptyXLSX := buildTestXLSX(t, map[string][][]string{"S": {{"host", "user"}}}, []string{"S"})
+	if _, err := xlsxImp.Import(ctx, "empty.xlsx", bytes.NewReader(emptyXLSX)); !errors.Is(err, store.ErrInvalidCSV) {
+		t.Fatalf("xlsx empty data expected ErrInvalidCSV sentinel, got %v", err)
+	} else if !strings.Contains(err.Error(), ".xlsx") || strings.Contains(err.Error(), "CSV") {
+		t.Fatalf("xlsx empty sheet error should mention .xlsx and not CSV: %q", err.Error())
+	}
 }
 
 func buildRawXLSXEntries(t *testing.T, entries map[string]string) []byte {

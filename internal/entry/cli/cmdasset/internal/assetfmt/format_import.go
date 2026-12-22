@@ -36,6 +36,16 @@ func RenderImportFormats(rt *clikit.Runtime, formats []string, jsonOut bool) int
 	})
 }
 
+type ImportRenderMode uint8
+
+const (
+	ImportRenderPlan ImportRenderMode = iota
+	ImportRenderDryRun
+	ImportRenderApplied
+	ImportRenderNoChanges
+	ImportRenderFailed
+)
+
 func RenderImportPlan(rt *clikit.Runtime, preview engine.ImportPreview, jsonOut bool) int {
 	rep := preview.Report()
 	type view struct {
@@ -45,11 +55,11 @@ func RenderImportPlan(rt *clikit.Runtime, preview engine.ImportPreview, jsonOut 
 	}
 	loc := rt.Loc()
 	return rt.WriteResult(jsonOut, view{OK: true, BaseRevision: preview.BaseRevision(), Report: rep}, func(w io.Writer) {
-		renderImportReportText(loc, rt.StdoutStyle(false), w, i18n.KeyCLIConfigImportLabelPlan, preview.BaseRevision(), false, rep)
+		renderImportReportText(loc, rt.StdoutStyle(false), w, i18n.KeyCLIConfigImportLabelPlan, ImportRenderPlan, preview.BaseRevision(), rep)
 	})
 }
 
-func RenderImportApply(rt *clikit.Runtime, res engine.ImportResult, isSync, jsonOut bool) int {
+func RenderImportApply(rt *clikit.Runtime, res engine.ImportResult, isSync, dryRun, jsonOut bool) int {
 	rep := res.Report()
 	type view struct {
 		OK         bool                                       `json:"ok"`
@@ -62,12 +72,19 @@ func RenderImportApply(rt *clikit.Runtime, res engine.ImportResult, isSync, json
 	if isSync {
 		labelKey = i18n.KeyCLIConfigImportLabelSync
 	}
+	mode := ImportRenderNoChanges
+	switch {
+	case dryRun:
+		mode = ImportRenderDryRun
+	case res.Applied():
+		mode = ImportRenderApplied
+	}
 	loc := rt.Loc()
 	return rt.WriteResult(jsonOut, view{
 		OK: true, Applied: res.Applied(), Revision: res.Revision(), Durability: res.Durability(), Report: rep,
 	}, func(w io.Writer) {
 		st := rt.StdoutStyle(false)
-		renderImportReportText(loc, st, w, labelKey, res.Revision(), res.Applied(), rep)
+		renderImportReportText(loc, st, w, labelKey, mode, res.Revision(), rep)
 		if dur, ok := res.Durability().Get(); ok {
 			assetview.WriteDurabilityWarningIfUncertain(loc, st, w, dur)
 		}
@@ -75,13 +92,24 @@ func RenderImportApply(rt *clikit.Runtime, res engine.ImportResult, isSync, json
 }
 
 func RenderImportReportText(loc *i18n.Localizer, w io.Writer, labelKey domi18n.MessageID, rev engine.Revision, applied bool, rep inventory.ImportReport) {
-	renderImportReportText(loc, termstyle.Disabled(), w, labelKey, rev, applied, rep)
+	mode := ImportRenderNoChanges
+	switch {
+	case labelKey == i18n.KeyCLIConfigImportLabelPlan:
+		mode = ImportRenderPlan
+	case applied:
+		mode = ImportRenderApplied
+	}
+	renderImportReportText(loc, termstyle.Disabled(), w, labelKey, mode, rev, rep)
 }
 
-func renderImportReportText(loc *i18n.Localizer, st termstyle.Styler, w io.Writer, labelKey domi18n.MessageID, rev engine.Revision, applied bool, rep inventory.ImportReport) {
+func RenderImportReportTextWithMode(loc *i18n.Localizer, w io.Writer, labelKey domi18n.MessageID, mode ImportRenderMode, rev engine.Revision, rep inventory.ImportReport) {
+	renderImportReportText(loc, termstyle.Disabled(), w, labelKey, mode, rev, rep)
+}
+
+func renderImportReportText(loc *i18n.Localizer, st termstyle.Styler, w io.Writer, labelKey domi18n.MessageID, mode ImportRenderMode, rev engine.Revision, rep inventory.ImportReport) {
 	eff := clikit.EnsureLocalizer(loc)
 	revText := termkit.ShortRevision(rev.String())
-	if labelKey == i18n.KeyCLIConfigImportLabelPlan {
+	if mode == ImportRenderPlan || labelKey == i18n.KeyCLIConfigImportLabelPlan {
 		summary := eff.T(
 			i18n.KeyCLIConfigImportPlanSummary,
 			i18n.BoundStr("format", rep.SourceFormat),
@@ -95,12 +123,7 @@ func renderImportReportText(loc *i18n.Localizer, st termstyle.Styler, w io.Write
 		)
 		_, _ = fmt.Fprintln(w, st.PaintUntrusted(termstyle.RoleHeading, summary))
 	} else {
-		summaryKey := i18n.KeyCLIConfigImportDryRunSummary
-		role := termstyle.RoleMuted
-		if applied {
-			summaryKey = i18n.KeyCLIConfigImportApplySummary
-			role = termstyle.RoleSuccess
-		}
+		summaryKey, role := importSummaryKeyAndRole(mode)
 		summary := eff.T(
 			summaryKey,
 			i18n.BoundStr("label", eff.T(labelKey)),
@@ -133,6 +156,19 @@ func renderImportReportText(loc *i18n.Localizer, st termstyle.Styler, w io.Write
 		}
 		warnLine := eff.T(i18n.KeyCLIConfigImportWarnLine, i18n.BoundStr("code", warn.Code()), i18n.BoundStr("subject", warn.Subject()), i18n.BoundStr("message", msgText))
 		_, _ = fmt.Fprintln(w, st.PaintUntrusted(termstyle.RoleWarn, warnLine))
+	}
+}
+
+func importSummaryKeyAndRole(mode ImportRenderMode) (domi18n.MessageID, termstyle.Role) {
+	switch mode {
+	case ImportRenderApplied:
+		return i18n.KeyCLIConfigImportApplySummary, termstyle.RoleSuccess
+	case ImportRenderNoChanges:
+		return i18n.KeyCLIConfigImportNoOpSummary, termstyle.RoleMuted
+	case ImportRenderFailed:
+		return i18n.KeyCLIConfigImportFailedSummary, termstyle.RoleError
+	default:
+		return i18n.KeyCLIConfigImportDryRunSummary, termstyle.RoleMuted
 	}
 }
 

@@ -121,7 +121,9 @@ const (
 
 	KeyCLIConfigImportPlanSummary     domi18n.MessageID = "cli.config.import_plan_summary"
 	KeyCLIConfigImportApplySummary    domi18n.MessageID = "cli.config.import_apply_summary"
+	KeyCLIConfigImportNoOpSummary     domi18n.MessageID = "cli.config.import_noop_summary"
 	KeyCLIConfigImportDryRunSummary   domi18n.MessageID = "cli.config.import_dryrun_summary"
+	KeyCLIConfigImportFailedSummary   domi18n.MessageID = "cli.config.import_failed_summary"
 	KeyCLIConfigInitWritten           domi18n.MessageID = "cli.config.init.written"
 	KeyCLIConfigInitOverwritten       domi18n.MessageID = "cli.config.init.overwritten"
 	KeyCLIConfigInitFallbackNote      domi18n.MessageID = "cli.config.init.fallback_note"

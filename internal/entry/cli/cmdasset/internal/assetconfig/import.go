@@ -116,7 +116,7 @@ func RunImport(ctx context.Context, rt *clikit.Runtime, args []string, helpFn fu
 		if err != nil {
 			return rt.Fail(clikit.ExitGeneral, jsonOut, err)
 		}
-		return assetfmt.RenderImportApply(rt, res, parsed.syncMode, jsonOut)
+		return assetfmt.RenderImportApply(rt, res, parsed.syncMode, parsed.dryRun, jsonOut)
 	})
 }
 

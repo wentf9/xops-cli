@@ -543,7 +543,9 @@ cli.hosts.rename_kept_alias_note: "（已保留旧别名）"
 cli.hosts.rename_ok_clean: "已重命名节点 {old} -> {new}（版本 {rev}，更新跳板 {jumps}，更新父引用 {parents}）"
 cli.config.import_plan_summary: "预检计划（{format}）版本={revision}：新增 {add}，更新 {update}，裁剪 {prune}，未变更 {unchanged}，冲突 {conflict}，警告 {warnings}"
 cli.config.import_apply_summary: "{label}完成（{format}）版本={revision}：新增 {add}，更新 {update}，裁剪 {prune}，未变更 {unchanged}，冲突 {conflict}，警告 {warnings}"
+cli.config.import_noop_summary: "{label}完成（{format}，无变更）版本={revision}：新增 {add}，更新 {update}，裁剪 {prune}，未变更 {unchanged}，冲突 {conflict}，警告 {warnings}"
 cli.config.import_dryrun_summary: "{label}试运行（{format}）版本={revision}：新增 {add}，更新 {update}，裁剪 {prune}，未变更 {unchanged}，冲突 {conflict}，警告 {warnings}"
+cli.config.import_failed_summary: "{label}失败（{format}）版本={revision}：新增 {add}，更新 {update}，裁剪 {prune}，未变更 {unchanged}，冲突 {conflict}，警告 {warnings}"
 cli.config.schema.csv: |
   XOps CSV 主机清单导入规范（format: csv）
 

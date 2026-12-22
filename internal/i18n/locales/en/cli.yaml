@@ -543,7 +543,9 @@ cli.hosts.rename_kept_alias_note: " (kept old alias)"
 cli.hosts.rename_ok_clean: "Renamed node {old} -> {new} (rev {rev}, jumps updated: {jumps}, parents updated: {parents})"
 cli.config.import_plan_summary: "Plan ({format}) rev={revision}: add={add} update={update} prune={prune} unchanged={unchanged} conflict={conflict} warnings={warnings}"
 cli.config.import_apply_summary: "{label} complete ({format}) rev={revision}: add={add} update={update} prune={prune} unchanged={unchanged} conflict={conflict} warnings={warnings}"
+cli.config.import_noop_summary: "{label} complete ({format}, no changes) rev={revision}: add={add} update={update} prune={prune} unchanged={unchanged} conflict={conflict} warnings={warnings}"
 cli.config.import_dryrun_summary: "{label} dry-run ({format}) rev={revision}: add={add} update={update} prune={prune} unchanged={unchanged} conflict={conflict} warnings={warnings}"
+cli.config.import_failed_summary: "{label} failed ({format}) rev={revision}: add={add} update={update} prune={prune} unchanged={unchanged} conflict={conflict} warnings={warnings}"
 cli.config.schema.csv: |
   XOps CSV Inventory Import Schema (format: csv)
 

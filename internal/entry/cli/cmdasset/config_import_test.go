@@ -63,6 +63,30 @@ func TestRenderImportReportText_BilingualLabelsAndWarnings(t *testing.T) {
 	if !strings.Contains(enPlanBuf.String(), "Plan (csv)") || !strings.Contains(enPlanBuf.String(), "[warn]") {
 		t.Fatalf("英文 plan 摘要契约失配: %q", enPlanBuf.String())
 	}
+
+	var zhSyncNoOp, zhSyncDryRun, zhFail, enSyncNoOp, enFail bytes.Buffer
+	xlsxRep := inventory.ImportReport{SourceFormat: "xlsx", UnchangedCount: 3}
+	assetfmt.RenderImportReportTextWithMode(zhLoc, &zhSyncNoOp, i18n.KeyCLIConfigImportLabelSync, assetfmt.ImportRenderNoChanges, rev, xlsxRep)
+	assetfmt.RenderImportReportTextWithMode(zhLoc, &zhSyncDryRun, i18n.KeyCLIConfigImportLabelSync, assetfmt.ImportRenderDryRun, rev, xlsxRep)
+	assetfmt.RenderImportReportTextWithMode(zhLoc, &zhFail, i18n.KeyCLIConfigImportLabelImport, assetfmt.ImportRenderFailed, rev, xlsxRep)
+	assetfmt.RenderImportReportTextWithMode(enLoc, &enSyncNoOp, i18n.KeyCLIConfigImportLabelSync, assetfmt.ImportRenderNoChanges, rev, xlsxRep)
+	assetfmt.RenderImportReportTextWithMode(enLoc, &enFail, i18n.KeyCLIConfigImportLabelImport, assetfmt.ImportRenderFailed, rev, xlsxRep)
+
+	if !strings.Contains(zhSyncNoOp.String(), "同步完成（xlsx，无变更）") || strings.Contains(zhSyncNoOp.String(), "试运行") {
+		t.Fatalf("中文同步无变更摘要失配: %q", zhSyncNoOp.String())
+	}
+	if !strings.Contains(zhSyncDryRun.String(), "同步试运行（xlsx）") {
+		t.Fatalf("中文同步试运行摘要失配: %q", zhSyncDryRun.String())
+	}
+	if !strings.Contains(zhFail.String(), "导入失败（xlsx）") || strings.Contains(zhFail.String(), "试运行") {
+		t.Fatalf("中文导入失败摘要失配: %q", zhFail.String())
+	}
+	if !strings.Contains(enSyncNoOp.String(), "sync complete (xlsx, no changes)") || strings.Contains(enSyncNoOp.String(), "dry-run") {
+		t.Fatalf("英文同步无变更摘要失配: %q", enSyncNoOp.String())
+	}
+	if !strings.Contains(enFail.String(), "import failed (xlsx)") || strings.Contains(enFail.String(), "dry-run") {
+		t.Fatalf("英文导入失败摘要失配: %q", enFail.String())
+	}
 }
 
 func TestConfigImport_LocalizedWarningsTextAndCanonicalJSON(t *testing.T) {

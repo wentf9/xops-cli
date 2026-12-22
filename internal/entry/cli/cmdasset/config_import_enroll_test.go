@@ -232,3 +232,65 @@ func TestRunConfigImportEnroll_RenderPlanApplyHintAndFailureStates(t *testing.T)
 		t.Fatalf("unexpected uncertain json: %+v", uncDoc)
 	}
 }
+
+func TestRunConfigImportEnroll_RenderSyncNoOpDryRunAndFailedSummaries(t *testing.T) {
+	defer goleak.VerifyNone(t)
+	ctx := context.Background()
+	rev, err := engine.ParseRevision("rev-9")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	syncNoOpRes, err := engine.NewImportEnrollResult(engine.ImportEnrollResultSpec{
+		TargetStore:     "primary",
+		Applied:         false,
+		BaseRevision:    algebraic.Some(rev),
+		Revision:        algebraic.Some(rev),
+		ReusedPasswords: 2,
+		Report:          inventory.ImportReport{SourceFormat: "xlsx", UnchangedCount: 2},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rtNoOp, outNoOp, _, _ := newEnrollTestRuntime(t, domi18n.LocaleZh, "", &spyConfigImportEnrollClient{res: syncNoOpRes})
+	if code := RunConfig(ctx, rtNoOp, []string{"import", "/tmp/hosts.xlsx", "--enroll-passwords", "--sync"}); code != clikit.ExitOK {
+		t.Fatalf("sync noop failed: code=%d out=%q", code, outNoOp.String())
+	}
+	if !strings.Contains(outNoOp.String(), "同步完成（xlsx，无变更）") || strings.Contains(outNoOp.String(), "试运行") {
+		t.Fatalf("sync noop must render sync no-changes summary instead of dry-run: %q", outNoOp.String())
+	}
+
+	syncDryRes, err := engine.NewImportEnrollResult(engine.ImportEnrollResultSpec{
+		TargetStore:       "primary",
+		DryRun:            true,
+		BaseRevision:      algebraic.Some(rev),
+		PasswordsToEnroll: 1,
+		Report:            inventory.ImportReport{SourceFormat: "xlsx", AddCount: 1},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rtDry, outDry, _, _ := newEnrollTestRuntime(t, domi18n.LocaleZh, "", &spyConfigImportEnrollClient{res: syncDryRes})
+	if code := RunConfig(ctx, rtDry, []string{"import", "/tmp/hosts.xlsx", "--enroll-passwords", "--sync", "--dry-run"}); code != clikit.ExitOK {
+		t.Fatalf("sync dry-run failed: code=%d out=%q", code, outDry.String())
+	}
+	if !strings.Contains(outDry.String(), "同步试运行（xlsx）") {
+		t.Fatalf("sync dry-run must render sync dry-run summary: %q", outDry.String())
+	}
+
+	compRes, err := engine.NewImportEnrollResult(engine.ImportEnrollResultSpec{
+		TargetStore: "primary",
+		Compensated: true,
+		Report:      inventory.ImportReport{SourceFormat: "csv", AddCount: 1},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rtFail, outFail, _, _ := newEnrollTestRuntime(t, domi18n.LocaleEn, "", &spyConfigImportEnrollClient{res: compRes, err: errors.New("cas conflict")})
+	if code := RunConfig(ctx, rtFail, []string{"import", "/tmp/hosts.csv", "--enroll-passwords"}); code != clikit.ExitGeneral {
+		t.Fatalf("compensated failure exit=%d want=%d", code, clikit.ExitGeneral)
+	}
+	if !strings.Contains(outFail.String(), "import failed (csv)") || strings.Contains(outFail.String(), "dry-run") {
+		t.Fatalf("compensated failure must render failed summary instead of dry-run: %q", outFail.String())
+	}
+}

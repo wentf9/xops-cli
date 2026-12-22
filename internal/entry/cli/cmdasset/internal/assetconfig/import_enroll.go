@@ -147,8 +147,9 @@ func renderImportEnrollResult(rt *clikit.Runtime, req engine.ImportEnrollRequest
 	if runErr != nil {
 		view.Error = loc.RenderError(runErr)
 	}
+	isSync := req.SyncMode != inventory.ImportSyncAddOnly
 	if rt.WriteResult(jsonOut, view, func(w io.Writer) {
-		writeImportEnrollText(loc, w, view, runErr)
+		writeImportEnrollText(loc, w, view, isSync, runErr)
 	}) != clikit.ExitOK {
 		return clikit.ExitGeneral
 	}
@@ -158,7 +159,7 @@ func renderImportEnrollResult(rt *clikit.Runtime, req engine.ImportEnrollRequest
 	return exitCode
 }
 
-func writeImportEnrollText(loc *i18n.Localizer, w io.Writer, view importEnrollResultView, runErr error) {
+func writeImportEnrollText(loc *i18n.Localizer, w io.Writer, view importEnrollResultView, isSync bool, runErr error) {
 	rev := algebraic.Zero[engine.Revision]()
 	if r, ok := view.Revision.Get(); ok {
 		rev = r
@@ -166,10 +167,24 @@ func writeImportEnrollText(loc *i18n.Localizer, w io.Writer, view importEnrollRe
 		rev = br
 	}
 	labelKey := i18n.KeyCLIConfigImportLabelImport
-	if view.PlanOnly {
+	switch {
+	case view.PlanOnly:
 		labelKey = i18n.KeyCLIConfigImportLabelPlan
+	case isSync:
+		labelKey = i18n.KeyCLIConfigImportLabelSync
 	}
-	assetfmt.RenderImportReportText(loc, w, labelKey, rev, view.Applied, view.Report)
+	mode := assetfmt.ImportRenderNoChanges
+	switch {
+	case view.PlanOnly:
+		mode = assetfmt.ImportRenderPlan
+	case view.DryRun:
+		mode = assetfmt.ImportRenderDryRun
+	case runErr != nil && !view.Applied:
+		mode = assetfmt.ImportRenderFailed
+	case view.Applied:
+		mode = assetfmt.ImportRenderApplied
+	}
+	assetfmt.RenderImportReportTextWithMode(loc, w, labelKey, mode, rev, view.Report)
 	if view.PlanOnly || view.DryRun {
 		_, _ = fmt.Fprintln(w, loc.T(i18n.KeyCLIConfigImportEnrollPlanLine,
 			i18n.Int("count", view.PasswordsToEnroll), i18n.BoundStr("store", view.TargetStore)))

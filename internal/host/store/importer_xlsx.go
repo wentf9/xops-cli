@@ -190,7 +190,7 @@ func (i *XLSXImporter) prepareXLSXTableInput(
 		return tableBundleInput{}, mapTableCodecErr(err)
 	}
 	if len(parsed.Rows) == 0 {
-		return tableBundleInput{}, domi18n.WrapSentinel(ports.ErrCorruptData, i18n.EF(ErrInvalidCSV, i18n.KeyHostStoreCSVEmpty))
+		return tableBundleInput{}, domi18n.WrapSentinel(ports.ErrCorruptData, i18n.EF(ErrInvalidCSV, i18n.KeyHostStoreTableXLSXEmpty))
 	}
 	cols, dataRows, err := tablecodec.ScanHeaderRow(parsed.Rows, tablecodec.ColumnOptions{
 		IgnoreUnknownColumns: tabOpts.IgnoreUnknownColumns(),
@@ -201,7 +201,7 @@ func (i *XLSXImporter) prepareXLSXTableInput(
 		return tableBundleInput{}, mapTableCodecErr(err)
 	}
 	if len(dataRows) == 0 {
-		return tableBundleInput{}, domi18n.WrapSentinel(ports.ErrCorruptData, i18n.EF(ErrInvalidCSV, i18n.KeyHostStoreCSVEmpty))
+		return tableBundleInput{}, domi18n.WrapSentinel(ports.ErrCorruptData, i18n.EF(ErrInvalidCSV, i18n.KeyHostStoreTableXLSXEmpty))
 	}
 	return tableBundleInput{
 		format:        xlsxFormatName,

@@ -70,6 +70,7 @@ const (
 	KeyHostStoreTableTooManyColumns      domi18n.MessageID = "host.store.table_too_many_columns"
 	KeyHostStoreTableXLSUnsupported      domi18n.MessageID = "host.store.table_xls_unsupported"
 	KeyHostStoreTableInvalidXLSX         domi18n.MessageID = "host.store.table_invalid_xlsx"
+	KeyHostStoreTableXLSXEmpty           domi18n.MessageID = "host.store.table_xlsx_empty"
 	KeyHostStoreTableXLSXTooManyEntries  domi18n.MessageID = "host.store.table_xlsx_too_many_entries"
 	KeyHostStoreTableXLSXEntryTooLarge   domi18n.MessageID = "host.store.table_xlsx_entry_too_large"
 	KeyHostStoreTableXLSXTotalTooLarge   domi18n.MessageID = "host.store.table_xlsx_total_too_large"
