@@ -109,7 +109,7 @@ func assertMissingConfigMetaCommandsAllowed(t *testing.T, binPath string, env []
 		{"ssh_help", []string{"ssh", "--help"}, "Usage"},
 		{"config_schema_openssh", []string{"config", "schema", "--format", "openssh"}, "HostName"},
 		{"config_formats", []string{"config", "formats"}, "openssh"},
-		{"config_formats_json", []string{"config", "formats", "--json"}, `"formats":["csv","openssh"]`},
+		{"config_formats_json", []string{"config", "formats", "--json"}, `"formats":["csv","openssh","xlsx"]`},
 	}
 	for _, tc := range allowed {
 		t.Run("meta_allowed_"+tc.name, func(t *testing.T) {
