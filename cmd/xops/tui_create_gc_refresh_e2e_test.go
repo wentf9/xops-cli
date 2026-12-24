@@ -97,7 +97,7 @@ func TestTUI_RealEngineCreateOnlyCollisionAndLockedVaultGCRefresh(t *testing.T) 
 	err = conc.RunWait(ctx, func(_ context.Context, n *conc.Nursery) error {
 		if gErr := n.Go(func(tCtx context.Context) error {
 			cfg := tui.Config{
-				InventorySnap: obs, InventoryMutator: obs, Output: outObs, Environment: []string{"TERM=dumb", "NO_COLOR=1"},
+				InventorySnap: obs, InventoryMutator: obs, Output: outObs, OnViewRender: outObs.ObserveView, Environment: []string{"TERM=dumb", "NO_COLOR=1"},
 				DisableInput: true, DisableRenderer: false, DisableAltScreen: true, DisableSignalHandler: true,
 				InitialWidth: 120, InitialHeight: 40, Catalog: cat, Locale: domi18n.LocaleEn, ExternalMsgs: extMsgs,
 			}

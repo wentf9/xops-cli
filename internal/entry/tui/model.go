@@ -39,6 +39,7 @@ type ModelOptions struct {
 	Catalog           *i18n.Catalog
 	Locale            domi18n.Locale
 	OnLocaleChange    func(domi18n.Locale)
+	OnViewRender      func(string)
 }
 
 func NewModel(opts ModelOptions) Model {
@@ -74,6 +75,7 @@ func newModelWithActions(opts ModelOptions, actions chan<- actionRequest) Model 
 			catalog:           tuiview.ResolveCatalog(opts.Catalog),
 			locale:            tuiview.ResolveLocale(opts.Locale),
 			onLocaleChange:    opts.OnLocaleChange,
+			onViewRender:      opts.OnViewRender,
 			filterBar:         tuiform.NewFilterBar(),
 			statusMsg:         i18n.NewMessage(i18n.KeyTUIStatusReady),
 		},

@@ -115,7 +115,7 @@ func runSlice5TUI(t *testing.T, ctx context.Context, eng *engine.Engine, drive f
 	err := conc.RunWait(ctx, func(_ context.Context, n *conc.Nursery) error {
 		if gErr := n.Go(func(tCtx context.Context) error {
 			cfg := tui.Config{
-				Output: outObs, Environment: []string{"TERM=dumb", "NO_COLOR=1"},
+				Output: outObs, OnViewRender: outObs.ObserveView, Environment: []string{"TERM=dumb", "NO_COLOR=1"},
 				DisableInput: true, DisableRenderer: false, DisableAltScreen: true, DisableSignalHandler: true,
 				InitialWidth: 120, InitialHeight: 40, Locale: domi18n.LocaleEn, ExternalMsgs: extMsgs,
 			}
@@ -136,9 +136,7 @@ func runSlice5TUI(t *testing.T, ctx context.Context, eng *engine.Engine, drive f
 	if rErr := <-runErrCh; rErr != nil {
 		t.Fatalf("tui.Run: %v", rErr)
 	}
-	outObs.mu.Lock()
-	defer outObs.mu.Unlock()
-	return outObs.buf.String()
+	return outObs.allText()
 }
 
 func sendTUIText(ch chan<- tea.Msg, s string) {

@@ -17,6 +17,7 @@ import (
 	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
 	"github.com/wentf9/xops-cli/core/domain/inventory"
 	"github.com/wentf9/xops-cli/core/domain/netaddr"
+	"github.com/wentf9/xops-cli/core/domain/security"
 	"github.com/wentf9/xops-cli/core/engine"
 	"github.com/wentf9/xops-cli/internal/entry/tui"
 )
@@ -74,7 +75,7 @@ func TestRun_H4_CreateAndBindHostSetCreateOnlyFlag(t *testing.T) {
 	err := conc.RunWait(ctx, func(_ context.Context, n *conc.Nursery) error {
 		if gErr := n.Go(func(tCtx context.Context) error {
 			runErrCh <- tui.Run(tCtx, bindStandalone(tui.Config{
-				Output: out, Environment: []string{"TERM=dumb", "NO_COLOR=1"},
+				Output: out, OnViewRender: out.ObserveView, Environment: []string{"TERM=dumb", "NO_COLOR=1"},
 				DisableInput: true, DisableRenderer: false, DisableAltScreen: true, DisableSignalHandler: true,
 				InitialWidth: 120, InitialHeight: 36, Catalog: mustLoadCatalog(t), Locale: domi18n.LocaleEn,
 				InitialTarget: "app-01", ExternalMsgs: extMsgs,
@@ -242,6 +243,7 @@ func (f *partialBatchTagFakeEngine) ListNodes(ctx context.Context, req engine.In
 type syncOutputRecorder struct {
 	mu       sync.Mutex
 	buf      bytes.Buffer
+	views    strings.Builder
 	notifyCh chan struct{}
 }
 
@@ -249,14 +251,57 @@ func (w *syncOutputRecorder) Write(p []byte) (int, error) {
 	w.mu.Lock()
 	n, err := w.buf.Write(p)
 	w.mu.Unlock()
+	w.signal()
+	return n, err
+}
+
+func (w *syncOutputRecorder) ObserveView(content string) {
+	plain := security.StripTerminalEscapes(content, security.TerminalStripOptions{PreserveNewlines: true})
+	w.mu.Lock()
+	w.views.WriteString(plain)
+	w.views.WriteByte('\n')
+	w.mu.Unlock()
+	w.signal()
+}
+
+func (w *syncOutputRecorder) signal() {
 	select {
 	case w.notifyCh <- struct{}{}:
 	default:
 	}
-	return n, err
+}
+
+func (w *syncOutputRecorder) allText() string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.views.Len() == 0 {
+		return w.buf.String()
+	}
+	return w.views.String() + "\n" + w.buf.String()
 }
 
 func (w *syncOutputRecorder) waitContains(ctx context.Context, sub string) bool {
+	for {
+		w.mu.Lock()
+		var has bool
+		if w.views.Len() > 0 {
+			has = strings.Contains(w.views.String(), sub)
+		} else {
+			has = strings.Contains(w.buf.String(), sub)
+		}
+		w.mu.Unlock()
+		if has {
+			return true
+		}
+		select {
+		case <-w.notifyCh:
+		case <-ctx.Done():
+			return false
+		}
+	}
+}
+
+func (w *syncOutputRecorder) waitRawContains(ctx context.Context, sub string) bool {
 	for {
 		w.mu.Lock()
 		has := strings.Contains(w.buf.String(), sub)
@@ -301,7 +346,7 @@ func TestRun_M11_BatchTagPartialFailureRefreshesBeforeResultAndPreservesError(t 
 	err := conc.RunWait(ctx, func(_ context.Context, n *conc.Nursery) error {
 		if gErr := n.Go(func(tCtx context.Context) error {
 			cfg := bindFullP4(tui.Config{
-				Output: out, Environment: []string{"TERM=dumb", "NO_COLOR=1"},
+				Output: out, OnViewRender: out.ObserveView, Environment: []string{"TERM=dumb", "NO_COLOR=1"},
 				DisableInput: true, DisableRenderer: false, DisableAltScreen: true, DisableSignalHandler: true,
 				InitialWidth: 120, InitialHeight: 36, Catalog: mustLoadCatalog(t), Locale: domi18n.LocaleEn, ExternalMsgs: extMsgs,
 			}, eng.fullP4FakeEngine)
@@ -359,7 +404,7 @@ func TestTUI_InvalidExpectedRevisionFailsClosedBeforeMutation(t *testing.T) {
 	err := conc.RunWait(ctx, func(_ context.Context, n *conc.Nursery) error {
 		if gErr := n.Go(func(tCtx context.Context) error {
 			runErrCh <- tui.Run(tCtx, bindStandalone(tui.Config{
-				Output: out, Environment: []string{"TERM=dumb", "NO_COLOR=1"},
+				Output: out, OnViewRender: out.ObserveView, Environment: []string{"TERM=dumb", "NO_COLOR=1"},
 				DisableInput: true, DisableRenderer: false, DisableAltScreen: true, DisableSignalHandler: true,
 				InitialWidth: 120, InitialHeight: 36, Catalog: mustLoadCatalog(t), Locale: domi18n.LocaleEn,
 				InitialTarget: "app-01", ExternalMsgs: extMsgs,

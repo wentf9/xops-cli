@@ -62,8 +62,11 @@ func TestTUI_BatchDeleteAndProfileDetachRealEngineE2E(t *testing.T) {
 		out.waitContains(t, "Batch Attach Profiles (2 nodes)", 8*time.Second, "批量模板弹窗")
 		sendTUIText(ch, "prof-extra")
 		ch <- tea.KeyPressMsg{Code: tea.KeyTab, Mod: tea.ModShift}
+		// 先等待增量渲染器刷出 Action 聚焦中间帧，确保后续 Space 切换必走跨帧 diff 路径且观测器仍能稳定命中完整视图。
+		out.waitRawContains(t, "> Action: [Attach] / Detach", 8*time.Second, "Action 焦点中间帧")
 		ch <- tea.KeyPressMsg{Code: tea.KeySpace, Text: " "}
 		out.waitContains(t, "> Action: Attach / [Detach]", 8*time.Second, "切换解绑模式")
+		out.waitContains(t, "Batch Detach Profiles (2 nodes)", 8*time.Second, "解绑标题渲染")
 		ch <- tea.KeyPressMsg{Code: tea.KeyEnter}
 		out.waitContains(t, "Profile detach complete: 2 updated, 0 unchanged", 8*time.Second, "批量解绑完成状态")
 	})

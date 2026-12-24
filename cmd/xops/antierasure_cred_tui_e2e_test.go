@@ -25,6 +25,7 @@ import (
 	"github.com/wentf9/xops-cli/core/domain/option"
 	"github.com/wentf9/xops-cli/core/domain/pathalg"
 	"github.com/wentf9/xops-cli/core/domain/secret"
+	"github.com/wentf9/xops-cli/core/domain/security"
 	"github.com/wentf9/xops-cli/core/engine"
 	"github.com/wentf9/xops-cli/internal/entry/cli"
 	"github.com/wentf9/xops-cli/internal/entry/tui"
@@ -60,6 +61,7 @@ func (o *tuiAntiErasureObserver) SavedNodeID() string {
 type tuiOutputObserver struct {
 	mu       sync.Mutex
 	buf      strings.Builder
+	views    strings.Builder
 	notifyCh chan struct{}
 }
 
@@ -67,14 +69,60 @@ func (o *tuiOutputObserver) Write(p []byte) (int, error) {
 	o.mu.Lock()
 	n, err := o.buf.Write(p)
 	o.mu.Unlock()
+	o.signal()
+	return n, err
+}
+
+func (o *tuiOutputObserver) ObserveView(content string) {
+	plain := security.StripTerminalEscapes(content, security.TerminalStripOptions{PreserveNewlines: true})
+	o.mu.Lock()
+	o.views.WriteString(plain)
+	o.views.WriteByte('\n')
+	o.mu.Unlock()
+	o.signal()
+}
+
+func (o *tuiOutputObserver) signal() {
 	select {
 	case o.notifyCh <- struct{}{}:
 	default:
 	}
-	return n, err
+}
+
+func (o *tuiOutputObserver) allText() string {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if o.views.Len() == 0 {
+		return o.buf.String()
+	}
+	return o.views.String() + "\n" + o.buf.String()
 }
 
 func (o *tuiOutputObserver) waitContains(t *testing.T, needle string, timeout time.Duration, label string) {
+	t.Helper()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	for {
+		o.mu.Lock()
+		var matched bool
+		if o.views.Len() > 0 {
+			matched = strings.Contains(o.views.String(), needle)
+		} else {
+			matched = strings.Contains(o.buf.String(), needle)
+		}
+		o.mu.Unlock()
+		if matched {
+			return
+		}
+		select {
+		case <-o.notifyCh:
+		case <-timer.C:
+			t.Fatalf("等待 %s 超时（未在 TUI 渲染输出中观测到 %q）", label, needle)
+		}
+	}
+}
+
+func (o *tuiOutputObserver) waitRawContains(t *testing.T, needle string, timeout time.Duration, label string) {
 	t.Helper()
 	timer := time.NewTimer(timeout)
 	defer timer.Stop()
@@ -88,7 +136,7 @@ func (o *tuiOutputObserver) waitContains(t *testing.T, needle string, timeout ti
 		select {
 		case <-o.notifyCh:
 		case <-timer.C:
-			t.Fatalf("等待 %s 超时（未在 TUI 渲染输出中观测到 %q）", label, needle)
+			t.Fatalf("等待 %s 超时（未在 TUI 原始终端流中观测到 %q）", label, needle)
 		}
 	}
 }
@@ -428,7 +476,7 @@ func assertAntiErasureStep9TUINodeFormEdit(t *testing.T, ctx context.Context, en
 	err := conc.RunWait(ctx, func(_ context.Context, n *conc.Nursery) error {
 		if gErr := n.Go(func(tCtx context.Context) error {
 			cfg := tui.Config{
-				InventoryMutator: obs, Output: outObs, Environment: []string{"TERM=dumb", "NO_COLOR=1"},
+				InventoryMutator: obs, Output: outObs, OnViewRender: outObs.ObserveView, Environment: []string{"TERM=dumb", "NO_COLOR=1"},
 				DisableInput: true, DisableRenderer: false, DisableAltScreen: true, DisableSignalHandler: true,
 				InitialWidth: 120, InitialHeight: 40, ExternalMsgs: extMsgs,
 			}

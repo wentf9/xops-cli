@@ -121,7 +121,7 @@ func TestRun_PickExistingProfileAndTagsWithoutTyping_ZeroLeaks(t *testing.T) {
 	runErr := conc.RunWait(ctx, func(_ context.Context, n *conc.Nursery) error {
 		if gErr := n.Go(func(tCtx context.Context) error {
 			cfg := bindFullP4(tui.Config{
-				Output: out, Environment: []string{"TERM=dumb", "NO_COLOR=1"},
+				Output: out, OnViewRender: out.ObserveView, Environment: []string{"TERM=dumb", "NO_COLOR=1"},
 				DisableInput: true, DisableRenderer: false, DisableAltScreen: true, DisableSignalHandler: true,
 				InitialWidth: 100, InitialHeight: 30, Catalog: mustLoadCatalog(t), Locale: domi18n.LocaleEn,
 				ExternalMsgs: extMsgs,

@@ -147,7 +147,7 @@ func TestRun_PasswordNodeUsesVaultSagaAndWipesSecretBytes_ZeroLeaks(t *testing.T
 	err := conc.RunWait(ctx, func(_ context.Context, n *conc.Nursery) error {
 		if gErr := n.Go(func(tCtx context.Context) error {
 			cfg := bindFullP4(tui.Config{
-				Output: out, Environment: []string{"TERM=dumb", "NO_COLOR=1"},
+				Output: out, OnViewRender: out.ObserveView, Environment: []string{"TERM=dumb", "NO_COLOR=1"},
 				DisableInput: true, DisableRenderer: false, DisableAltScreen: true, DisableSignalHandler: true,
 				InitialWidth: 120, InitialHeight: 36, Catalog: mustLoadCatalog(t), Locale: domi18n.LocaleEn,
 				InitialTarget: "app-01", ExternalMsgs: extMsgs,
@@ -251,7 +251,7 @@ func TestRun_PasswordNodeLockedVaultAndUnsupportedSagaFailClosed(t *testing.T) {
 	err := conc.RunWait(ctx, func(_ context.Context, n *conc.Nursery) error {
 		if gErr := n.Go(func(tCtx context.Context) error {
 			cfg := bindFullP4(tui.Config{
-				Output: out, Environment: []string{"TERM=dumb", "NO_COLOR=1"},
+				Output: out, OnViewRender: out.ObserveView, Environment: []string{"TERM=dumb", "NO_COLOR=1"},
 				DisableInput: true, DisableRenderer: false, DisableAltScreen: true, DisableSignalHandler: true,
 				InitialWidth: 120, InitialHeight: 36, Catalog: mustLoadCatalog(t), Locale: domi18n.LocaleEn,
 				ExternalMsgs: extMsgs,
@@ -284,10 +284,7 @@ func TestRun_PasswordNodeLockedVaultAndUnsupportedSagaFailClosed(t *testing.T) {
 		if !out.waitContains(ctx, "Ctrl+U") {
 			t.Error("锁库失败后界面未展示 Ctrl+U 解锁引导")
 		}
-		out.mu.Lock()
-		rendered := out.buf.String()
-		out.mu.Unlock()
-		if strings.Contains(rendered, "LockedPass!1") {
+		if strings.Contains(out.allText(), "LockedPass!1") {
 			t.Error("锁库失败后渲染输出泄露了密码明文")
 		}
 		extMsgs <- tea.KeyPressMsg{Code: 'c', Mod: tea.ModCtrl}
@@ -316,7 +313,7 @@ func TestRun_PasswordNodeUnsupportedVaultSagaFailsClosedAndWipesSecret(t *testin
 	err := conc.RunWait(ctx, func(_ context.Context, n *conc.Nursery) error {
 		if gErr := n.Go(func(tCtx context.Context) error {
 			cfg := bindFullP4(tui.Config{
-				Output: out, Environment: []string{"TERM=dumb", "NO_COLOR=1"},
+				Output: out, OnViewRender: out.ObserveView, Environment: []string{"TERM=dumb", "NO_COLOR=1"},
 				DisableInput: true, DisableRenderer: false, DisableAltScreen: true, DisableSignalHandler: true,
 				InitialWidth: 120, InitialHeight: 36, Catalog: mustLoadCatalog(t), Locale: domi18n.LocaleEn,
 				ExternalMsgs: extMsgs,
@@ -348,10 +345,7 @@ func TestRun_PasswordNodeUnsupportedVaultSagaFailsClosedAndWipesSecret(t *testin
 		if !out.waitContains(ctx, "vault lock/unlock control is not supported") {
 			t.Error("VaultSaga 为空时必须报错且不得静默降级")
 		}
-		out.mu.Lock()
-		rendered := out.buf.String()
-		out.mu.Unlock()
-		if strings.Contains(rendered, "NoSagaPass!1") {
+		if strings.Contains(out.allText(), "NoSagaPass!1") {
 			t.Error("渲染输出泄露了密码明文")
 		}
 		extMsgs <- tea.KeyPressMsg{Code: 'c', Mod: tea.ModCtrl}

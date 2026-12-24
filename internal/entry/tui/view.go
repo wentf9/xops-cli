@@ -8,7 +8,11 @@ import (
 )
 
 func (m Model) View() tea.View {
-	return tuiview.RenderWorkbench(m.loc(), m.viewSnapshot())
+	v := tuiview.RenderWorkbench(m.loc(), m.viewSnapshot())
+	if m.chrome.onViewRender != nil {
+		m.chrome.onViewRender(v.Content)
+	}
+	return v
 }
 
 func (m Model) viewSnapshot() tuiview.Snapshot {

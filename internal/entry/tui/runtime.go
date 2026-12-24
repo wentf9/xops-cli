@@ -103,6 +103,7 @@ func runWorkbenchLoop(ctx context.Context, cfg Config, proj ProjectionSource, gu
 		Catalog:           cfg.Catalog,
 		Locale:            cfg.Locale,
 		OnLocaleChange:    cfg.OnLocaleChange,
+		OnViewRender:      cfg.OnViewRender,
 	}, nil)
 	firstPass := true
 

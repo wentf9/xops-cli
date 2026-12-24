@@ -253,7 +253,7 @@ func TestRun_AtomicBatchDeleteProfileDetachAndBatchProbe_ZeroLeaks(t *testing.T)
 	err := conc.RunWait(ctx, func(_ context.Context, n *conc.Nursery) error {
 		if gErr := n.Go(func(tCtx context.Context) error {
 			cfg := bindFullP4(tui.Config{
-				Output: out, Environment: []string{"TERM=dumb", "NO_COLOR=1"},
+				Output: out, OnViewRender: out.ObserveView, Environment: []string{"TERM=dumb", "NO_COLOR=1"},
 				DisableInput: true, DisableRenderer: false, DisableAltScreen: true, DisableSignalHandler: true,
 				InitialWidth: 120, InitialHeight: 36, Catalog: mustLoadCatalog(t), Locale: domi18n.LocaleEn,
 				ExternalMsgs: extMsgs,
@@ -309,9 +309,18 @@ func driveAtomicBatchOpsFlow(t *testing.T, ctx context.Context, eng *fakeBatchOp
 	}
 	sendTextKeys(extMsgs, "corp-base")
 	extMsgs <- tea.KeyPressMsg{Code: tea.KeyTab, Mod: tea.ModShift}
+	// 等待底层增量终端渲染器先刷出焦点切至 Action 行的中间帧，确定性复现跨帧 diff 跳过 "> Action: " 公共前缀的场景。
+	if !out.waitRawContains(ctx, "> Action: [Attach] / Detach") {
+		t.Error("等待 Action 焦点中间帧刷出超时")
+		return
+	}
 	extMsgs <- tea.KeyPressMsg{Code: tea.KeySpace, Text: " "}
 	if !out.waitContains(ctx, "> Action: Attach / [Detach]") {
 		t.Error("等待切换至解绑模式超时")
+		return
+	}
+	if !out.waitContains(ctx, "Batch Detach Profiles (2 nodes)") {
+		t.Error("等待解绑标题完整视图渲染超时")
 		return
 	}
 	extMsgs <- tea.KeyPressMsg{Code: tea.KeyEnter}
@@ -392,7 +401,7 @@ func TestRun_BatchDeleteSequentialFallbackPartialFailure_ZeroLeaks(t *testing.T)
 	err := conc.RunWait(ctx, func(_ context.Context, n *conc.Nursery) error {
 		if gErr := n.Go(func(tCtx context.Context) error {
 			cfg := bindFullP4(tui.Config{
-				Output: out, Environment: []string{"TERM=dumb", "NO_COLOR=1"},
+				Output: out, OnViewRender: out.ObserveView, Environment: []string{"TERM=dumb", "NO_COLOR=1"},
 				DisableInput: true, DisableRenderer: false, DisableAltScreen: true, DisableSignalHandler: true,
 				InitialWidth: 120, InitialHeight: 36, Catalog: mustLoadCatalog(t), Locale: domi18n.LocaleEn,
 				ExternalMsgs: extMsgs,
@@ -454,7 +463,7 @@ func TestRun_BatchProbePanicFailsClosedNotFalseSuccess_ZeroLeaks(t *testing.T) {
 	err := conc.RunWait(ctx, func(_ context.Context, n *conc.Nursery) error {
 		if gErr := n.Go(func(tCtx context.Context) error {
 			cfg := bindFullP4(tui.Config{
-				Output: out, Environment: []string{"TERM=dumb", "NO_COLOR=1"},
+				Output: out, OnViewRender: out.ObserveView, Environment: []string{"TERM=dumb", "NO_COLOR=1"},
 				DisableInput: true, DisableRenderer: false, DisableAltScreen: true, DisableSignalHandler: true,
 				InitialWidth: 160, InitialHeight: 36, Catalog: mustLoadCatalog(t), Locale: domi18n.LocaleEn,
 				ExternalMsgs: extMsgs,
@@ -490,9 +499,7 @@ func TestRun_BatchProbePanicFailsClosedNotFalseSuccess_ZeroLeaks(t *testing.T) {
 	if rErr := <-runErrCh; rErr != nil {
 		t.Fatalf("tui.Run: %v", rErr)
 	}
-	out.mu.Lock()
-	rendered := out.buf.String()
-	out.mu.Unlock()
+	rendered := out.allText()
 	if strings.Contains(rendered, "Batch probe complete: 2 succeeded") {
 		t.Fatalf("发生子探测 panic 时绝不可渲染假成功:\n%s", rendered)
 	}

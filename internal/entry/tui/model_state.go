@@ -23,6 +23,7 @@ type chromeState struct {
 	catalog           *i18n.Catalog
 	locale            domi18n.Locale
 	onLocaleChange    func(domi18n.Locale)
+	onViewRender      func(string)
 	filterBar         tuiform.FilterBar
 	statusMsg         domi18n.Message
 	lastErr           error

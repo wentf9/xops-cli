@@ -186,6 +186,8 @@ type Config struct {
 	Catalog        *i18n.Catalog
 	Locale         domi18n.Locale
 	OnLocaleChange func(domi18n.Locale)
+	// OnViewRender 在每次 Model.View() 产出完整视图文本时回调，供测试或无头观测器读取未受终端增量 diff 拆分的完整帧。
+	OnViewRender func(string)
 }
 
 func BindEngine(cfg *Config, eng *engine.Engine) {
