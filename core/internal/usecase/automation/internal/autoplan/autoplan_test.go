@@ -443,4 +443,16 @@ func TestAutoplan_ForwardX11Helpers(t *testing.T) {
 	if autoplan.PlanHasForwardX11(algebraic.Zero[plan.SealedConnectionPlan]()) {
 		t.Fatal("zero plan must report PlanHasForwardX11=false")
 	}
+
+	var zeroTag inventory.Tag
+	if autoplan.HasDirectSelectionInclusion(resolver.SelectionRequest{
+		Nodes:   []string{"   ", "\t"},
+		Targets: []string{"", "  "},
+		Tags:    []inventory.Tag{zeroTag},
+	}) {
+		t.Fatal("HasDirectSelectionInclusion must ignore whitespace-only Nodes/Targets and invalid Tags")
+	}
+	if !autoplan.HasDirectSelectionInclusion(resolver.SelectionRequest{Nodes: []string{" web-1 "}}) {
+		t.Fatal("HasDirectSelectionInclusion must return true for non-blank node expr")
+	}
 }

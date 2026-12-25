@@ -1,6 +1,7 @@
 package resolver
 
 import (
+	"slices"
 	"strings"
 
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
@@ -22,16 +23,14 @@ type endpointExcludeRule struct {
 }
 
 type exclusionSet struct {
-	managedNodeIDs map[string]bool
-	globs          []string
-	endpointRules  []endpointExcludeRule
-	excludeTags    map[string]bool
+	globs         []string
+	endpointRules []endpointExcludeRule
+	excludeTags   map[string]bool
 }
 
 func compileExclusionSet(g inventory.Graph, rawNodes []string, excludeTags []inventory.Tag, extraManagedSym func(string) bool) (*exclusionSet, error) {
 	es := &exclusionSet{
-		managedNodeIDs: make(map[string]bool),
-		excludeTags:    make(map[string]bool, len(excludeTags)),
+		excludeTags: make(map[string]bool, len(excludeTags)),
 	}
 	for _, t := range excludeTags {
 		if t.IsValid() {
@@ -54,14 +53,17 @@ func compileExclusionSet(g inventory.Graph, rawNodes []string, excludeTags []inv
 
 func (es *exclusionSet) addExcludeExpr(g inventory.Graph, expr string, extraManagedSym func(string) bool) error {
 	if strings.ContainsAny(expr, "*?") {
-		return es.addGlobExcludeExpr(g, expr)
+		if isMalformedBracketedAddrExpr(expr) {
+			return invalidExcludeExprErr(expr, nil)
+		}
+		return es.addGlobExcludeExpr(expr)
 	}
 	parsed, err := targetparse.ParseSpecWithManaged(expr, func(sym string) bool {
 		return hasManagedSymbolInGraph(g, sym) || (extraManagedSym != nil && extraManagedSym(sym))
 	}, ErrInvalidTarget)
 	if err != nil {
-		if strings.ContainsRune(expr, '[') {
-			return es.addGlobExcludeExpr(g, expr)
+		if strings.ContainsRune(expr, '[') && !isMalformedBracketedAddrExpr(expr) && !hasSingleColonOutsideBrackets(expr) {
+			return es.addGlobExcludeExpr(expr)
 		}
 		return err
 	}
@@ -74,84 +76,115 @@ func (es *exclusionSet) addExcludeExpr(g inventory.Graph, expr string, extraMana
 	if ch, ok := parsed.OrigHost.CanonicalHost(); ok {
 		rule.canonHost = algebraic.Some(ch)
 	}
-	rule.matched = es.expandRuleOnManaged(g, rule)
 	es.endpointRules = append(es.endpointRules, rule)
 	return nil
 }
 
-func (es *exclusionSet) addGlobExcludeExpr(g inventory.Graph, expr string) error {
-	if err := security.ValidateGlob(expr); err != nil {
-		return domi18n.WrapS(ErrInvalidTarget, err, domi18n.KeyCommonFieldInvalid, domi18n.Str("field", "exclude_nodes"), domi18n.BoundStr("value", expr))
-	}
-	es.globs = append(es.globs, expr)
-	return es.expandGlobOnManaged(g, expr)
+func invalidExcludeExprErr(expr string, cause error) error {
+	return domi18n.WrapS(ErrInvalidTarget, cause, domi18n.KeyCommonFieldInvalid, domi18n.Str("field", "exclude_nodes"), domi18n.BoundStr("value", expr))
 }
 
-func (es *exclusionSet) expandGlobOnManaged(g inventory.Graph, glob string) error {
-	if !g.IsValid() {
-		return nil
+func (es *exclusionSet) addGlobExcludeExpr(expr string) error {
+	if err := security.ValidateGlob(expr); err != nil {
+		return invalidExcludeExprErr(expr, err)
 	}
-	for _, n := range g.Nodes() {
-		matched, err := managedNodeMatchesGlob(g, n, glob)
-		if err != nil {
-			return err
+	if userGlob, hostGlob, ok := splitUserHostGlob(expr); ok {
+		if err := security.ValidateGlob(userGlob); err != nil {
+			return invalidExcludeExprErr(expr, err)
 		}
-		if matched {
-			es.managedNodeIDs[n.ID().String()] = true
+		if err := security.ValidateGlob(hostGlob); err != nil {
+			return invalidExcludeExprErr(expr, err)
 		}
 	}
+	es.globs = append(es.globs, expr)
 	return nil
 }
 
-func (es *exclusionSet) expandRuleOnManaged(g inventory.Graph, rule endpointExcludeRule) bool {
-	if !g.IsValid() {
+func isMalformedBracketedAddrExpr(expr string) bool {
+	hostPart, badAt := splitExcludeHostForValidation(expr)
+	if badAt {
+		return true
+	}
+	if len(hostPart) == 0 || hostPart[0] != '[' {
 		return false
 	}
-	matchedAny := false
-	for _, n := range g.Nodes() {
-		if managedNodeMatchesRule(g, n, rule) {
-			es.managedNodeIDs[n.ID().String()] = true
-			matchedAny = true
-		}
+	closeIdx := strings.IndexByte(hostPart, ']')
+	if closeIdx < 0 {
+		return false
 	}
-	return matchedAny
+	inner := hostPart[1:closeIdx]
+	after := hostPart[closeIdx+1:]
+	return strings.ContainsRune(inner, ':') ||
+		strings.HasPrefix(after, ":") ||
+		(after == "" && strings.ContainsRune(inner, '.'))
 }
 
-func managedNodeMatchesGlob(g inventory.Graph, n inventory.Node, glob string) (bool, error) {
-	names := collectManagedNodeNames(g, n)
-	var effUser string
-	if u, ok := effectiveManagedNodeUser(g, n); ok {
-		effUser = u.String()
+func hasSingleColonOutsideBrackets(expr string) bool {
+	hostPart, badAt := splitExcludeHostForValidation(expr)
+	if badAt {
+		return true
 	}
-	return matchGlobWithOptionalUser(glob, effUser, names)
+	inClass, classStart, colons := false, 0, 0
+	for i := range len(hostPart) {
+		switch c := hostPart[i]; {
+		case inClass:
+			if c == ']' && i > classStart {
+				inClass = false
+			}
+		case c == '[':
+			inClass, classStart = true, i+1
+			if i+1 < len(hostPart) && (hostPart[i+1] == '^' || hostPart[i+1] == '!') {
+				classStart = i + 2
+			}
+		case c == ':':
+			colons++
+		}
+	}
+	return colons == 1
+}
+
+func splitExcludeHostForValidation(expr string) (string, bool) {
+	atIdx, count := scanTopLevelAt(expr)
+	if count > 1 {
+		return "", true
+	}
+	if count == 1 {
+		if atIdx == 0 || atIdx == len(expr)-1 {
+			return "", true
+		}
+		return expr[atIdx+1:], false
+	}
+	return expr, false
 }
 
 func matchGlobWithOptionalUser(glob, effUser string, names []string) (bool, error) {
-	if userGlob, hostGlob, ok := splitUserHostGlob(glob); ok && effUser != "" {
+	if userGlob, hostGlob, ok := splitUserHostGlob(glob); ok {
+		if effUser == "" {
+			return false, nil
+		}
 		uHit, err := security.MatchGlob(userGlob, effUser)
 		if err != nil {
 			return false, domi18n.WrapSentinel(ErrInvalidTarget, err)
 		}
-		if uHit {
-			hHit, hErr := anyNameMatchesGlob(hostGlob, names)
-			if hErr != nil || hHit {
-				return hHit, hErr
-			}
+		if !uHit {
+			return false, nil
 		}
+		return anyNameMatchesGlob(hostGlob, names)
 	}
 	return anyNameMatchesGlob(glob, names)
 }
 
 func splitUserHostGlob(glob string) (userGlob, hostGlob string, ok bool) {
-	atIdx := findTopLevelAt(glob)
-	if atIdx <= 0 || atIdx >= len(glob)-1 {
+	atIdx, count := scanTopLevelAt(glob)
+	if count != 1 || atIdx <= 0 || atIdx >= len(glob)-1 {
 		return "", "", false
 	}
 	return glob[:atIdx], glob[atIdx+1:], true
 }
 
-func findTopLevelAt(glob string) int {
-	inClass, classStart, atIdx := false, 0, -1
+func scanTopLevelAt(glob string) (atIdx, count int) {
+	inClass, classStart := false, 0
+	atIdx = -1
 	for i := range len(glob) {
 		switch c := glob[i]; {
 		case inClass:
@@ -164,28 +197,14 @@ func findTopLevelAt(glob string) int {
 				classStart = i + 2
 			}
 		case c == '@':
-			if atIdx >= 0 {
-				return -1
-			}
+			count++
 			atIdx = i
 		}
 	}
-	return atIdx
+	return atIdx, count
 }
 
-func effectiveManagedNodeUser(g inventory.Graph, n inventory.Node) (z option.Username, ok bool) {
-	effID, hasID := g.EffectiveNodeIdentity(n)
-	if !hasID {
-		return z, false
-	}
-	id, found := findIdentityByID(g, effID)
-	if !found {
-		return z, false
-	}
-	return id.User(), true
-}
-
-func collectManagedNodeNames(g inventory.Graph, n inventory.Node) []string {
+func collectImmutableManagedNames(g inventory.Graph, n inventory.Node) []string {
 	aliases := n.Aliases()
 	out := make([]string, 0, 4+len(aliases))
 	out = append(out, n.ID().String())
@@ -193,7 +212,7 @@ func collectManagedNodeNames(g inventory.Graph, n inventory.Node) []string {
 		out = append(out, a.String())
 	}
 	if h, ok := findHostByID(g, n.HostRef()); ok {
-		out = append(out, h.ID().String(), h.Endpoint().Host().String())
+		out = append(out, h.ID().String())
 		for _, a := range h.Aliases() {
 			out = append(out, a.String())
 		}
@@ -214,30 +233,6 @@ func anyNameMatchesGlob(glob string, names []string) (bool, error) {
 	return false, nil
 }
 
-func managedNodeMatchesRule(g inventory.Graph, n inventory.Node, rule endpointExcludeRule) bool {
-	h, hasH := findHostByID(g, n.HostRef())
-	if !managedNodeMatchesUserPort(g, n, h, hasH, rule) {
-		return false
-	}
-	if nodeMatchesRawHost(n, rule.rawHost) {
-		return true
-	}
-	return hasH && hostMatchesRule(h, rule)
-}
-
-func managedNodeMatchesUserPort(g inventory.Graph, n inventory.Node, h inventory.Host, hasH bool, rule endpointExcludeRule) bool {
-	if u, hasU := rule.user.Get(); hasU {
-		effUser, ok := effectiveManagedNodeUser(g, n)
-		if !ok || !effUser.Equal(u) {
-			return false
-		}
-	}
-	if p, hasP := rule.port.Get(); hasP && (!hasH || h.Endpoint().Port() != p) {
-		return false
-	}
-	return true
-}
-
 func nodeMatchesRawHost(n inventory.Node, rawHost string) bool {
 	if n.ID().String() == rawHost {
 		return true
@@ -250,34 +245,49 @@ func nodeMatchesRawHost(n inventory.Node, rawHost string) bool {
 	return false
 }
 
-func hostMatchesRule(h inventory.Host, rule endpointExcludeRule) bool {
-	if h.ID().String() == rule.rawHost {
-		return true
+// UnconditionallyExcludesManagedNode reports whether n is excluded solely by
+// immutable managed metadata (tags, node/host IDs, or node/host aliases) under
+// rules/globs that carry no user or port predicate. User-, port-, or endpoint-
+// scoped rules are deferred to ExcludesResolvedSummary on the effective plan.
+func (es *exclusionSet) UnconditionallyExcludesManagedNode(g inventory.Graph, n inventory.Node) (bool, error) {
+	if es == nil {
+		return false, nil
 	}
-	for _, a := range h.Aliases() {
-		if a.String() == rule.rawHost {
-			return true
+	excluded := hasAnyTag(EffectiveNodeTags(g, n), es.excludeTags)
+	names := collectImmutableManagedNames(g, n)
+	for i := range es.endpointRules {
+		r := &es.endpointRules[i]
+		if r.user.IsSome() || r.port.IsSome() {
+			continue
+		}
+		if slices.Contains(names, r.rawHost) {
+			r.matched = true
+			excluded = true
 		}
 	}
-	ch, ok := rule.canonHost.Get()
-	return ok && h.Endpoint().Host().Equal(ch)
-}
-
-func (es *exclusionSet) ExcludesManagedNode(g inventory.Graph, n inventory.Node) bool {
-	if es == nil {
-		return false
+	if excluded {
+		return true, nil
 	}
-	if es.managedNodeIDs[n.ID().String()] {
-		return true
+	for _, glob := range es.globs {
+		if _, _, hasUser := splitUserHostGlob(glob); hasUser {
+			continue
+		}
+		hit, err := anyNameMatchesGlob(glob, names)
+		if err != nil {
+			return false, err
+		}
+		if hit {
+			return true, nil
+		}
 	}
-	return hasAnyTag(EffectiveNodeTags(g, n), es.excludeTags)
+	return false, nil
 }
 
 func (es *exclusionSet) ExcludesResolvedSummary(nodeID inventory.NodeID, s ResolvedTargetSummary) (bool, error) {
 	if es == nil {
 		return false, nil
 	}
-	excluded := es.managedNodeIDs[nodeID.String()] || es.managedNodeIDs[s.NodeLabel] || hasAnyTag(s.Tags, es.excludeTags)
+	excluded := hasAnyTag(s.Tags, es.excludeTags)
 	globHit, err := es.matchesAnyGlob(nodeID, s)
 	if err != nil {
 		return false, err
@@ -354,10 +364,8 @@ func summaryMatchesEndpointRule(rule endpointExcludeRule, names []string, origHo
 	if origHost != "" && origHost == rule.rawHost {
 		return true
 	}
-	for _, n := range names {
-		if n == rule.rawHost {
-			return true
-		}
+	if slices.Contains(names, rule.rawHost) {
+		return true
 	}
 	if ch, ok := rule.canonHost.Get(); ok && effEP.IsValid() && effEP.Host().Equal(ch) {
 		return true
@@ -367,21 +375,24 @@ func summaryMatchesEndpointRule(rule endpointExcludeRule, names []string, origHo
 
 func collectSummaryNames(nodeID inventory.NodeID, s ResolvedTargetSummary) []string {
 	out := make([]string, 0, 8+len(s.Aliases)+len(s.HostAliases))
-	out = append(out, nodeID.String())
+	if nodeID.IsValid() {
+		out = append(out, nodeID.String())
+	}
 	if s.NodeLabel != "" && s.NodeLabel != nodeID.String() {
 		out = append(out, s.NodeLabel)
 	}
-	if s.RawInput != "" {
-		out = append(out, s.RawInput)
-	}
 	for _, a := range s.Aliases {
-		out = append(out, a.String())
+		if a.IsValid() {
+			out = append(out, a.String())
+		}
 	}
-	if hid, ok := s.HostID.Get(); ok {
+	if hid, ok := s.HostID.Get(); ok && hid.IsValid() {
 		out = append(out, hid.String())
 	}
 	for _, a := range s.HostAliases {
-		out = append(out, a.String())
+		if a.IsValid() {
+			out = append(out, a.String())
+		}
 	}
 	if hops := s.Plan.Hops().Slice(); len(hops) > 0 {
 		lastHop := hops[len(hops)-1]

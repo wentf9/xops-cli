@@ -25,7 +25,7 @@ type SelectionMergeSpec struct {
 }
 
 func HasDirectSelectionInclusion(req resolver.SelectionRequest) bool {
-	return req.All || len(req.Nodes) > 0 || len(req.Tags) > 0 || len(req.Targets) > 0
+	return resolver.HasExplicitInclude(req)
 }
 
 func HasCallerSelectionInclusion(req resolver.SelectionRequest) bool {

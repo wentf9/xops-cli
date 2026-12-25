@@ -11,6 +11,7 @@ import (
 	domdns "github.com/wentf9/xops-cli/core/domain/dns"
 	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
 	"github.com/wentf9/xops-cli/core/domain/inventory"
+	"github.com/wentf9/xops-cli/core/domain/netaddr"
 	"github.com/wentf9/xops-cli/core/domain/option"
 	"github.com/wentf9/xops-cli/core/domain/plan"
 	"github.com/wentf9/xops-cli/core/domain/playbook"
@@ -59,7 +60,7 @@ func (k AssetKind) String() string {
 }
 
 func ParseAssetKind(raw string) (AssetKind, error) {
-	switch strings.ToLower(strings.TrimSpace(raw)) {
+	switch netaddr.ToLowerASCII(strings.TrimSpace(raw)) {
 	case "node":
 		return AssetKindNode, nil
 	case "host":

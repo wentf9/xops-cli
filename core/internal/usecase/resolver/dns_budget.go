@@ -2,6 +2,7 @@ package resolver
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -17,12 +18,15 @@ const (
 )
 
 type DNSBudget struct {
-	clock      ports.Clock
-	total      time.Duration
-	started    bool
-	start      time.Time
-	wallCtx    context.Context
-	wallCancel context.CancelFunc
+	mu       sync.Mutex
+	clock    ports.Clock
+	total    time.Duration
+	started  bool
+	start    time.Time
+	deadline time.Time
+	closed   bool
+	nextID   uint64
+	active   map[uint64]context.CancelFunc
 }
 
 func NewDNSBudget(clk ports.Clock, budget time.Duration) *DNSBudget {
@@ -33,10 +37,19 @@ func NewDNSBudget(clk ports.Clock, budget time.Duration) *DNSBudget {
 }
 
 func (b *DNSBudget) Close() {
-	if b != nil && b.wallCancel != nil {
-		b.wallCancel()
-		b.wallCancel = nil
-		b.wallCtx = nil
+	if b == nil {
+		return
+	}
+	b.mu.Lock()
+	b.closed = true
+	cancels := make([]context.CancelFunc, 0, len(b.active))
+	for _, cancel := range b.active {
+		cancels = append(cancels, cancel)
+	}
+	clear(b.active)
+	b.mu.Unlock()
+	for _, cancel := range cancels {
+		cancel()
 	}
 }
 
@@ -59,6 +72,9 @@ func (b *DNSBudget) LookupCNAME(ctx context.Context, adapter DNSAdapter, host st
 }
 
 func (b *DNSBudget) ProbeAddress(ctx context.Context, fn func(callCtx context.Context)) {
+	if fn == nil {
+		return
+	}
 	_ = b.run(ctx, func(callCtx context.Context) error {
 		fn(callCtx)
 		return nil
@@ -69,40 +85,106 @@ func (b *DNSBudget) run(ctx context.Context, fn func(context.Context) error) err
 	if ctx == nil {
 		return ports.ErrNilContext
 	}
+	if b == nil || fn == nil {
+		return ErrInvalidRequest
+	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	rem, err := b.remainingBudget()
+	if err != nil {
+		return err
+	}
 	if b.clock == nil {
-		callCtx, err := b.ensureWallCtx(ctx)
-		if err != nil {
-			return err
+		return b.runWithWallClock(ctx, rem, fn)
+	}
+	return b.runWithClock(ctx, rem, fn)
+}
+
+func (b *DNSBudget) effectiveTotalLocked() time.Duration {
+	if b.total <= 0 {
+		return DefaultDNSResolveBudget
+	}
+	return b.total
+}
+
+func (b *DNSBudget) remainingBudget() (time.Duration, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.closed {
+		return 0, context.Canceled
+	}
+	total := b.effectiveTotalLocked()
+	if b.clock == nil {
+		if !b.started {
+			b.deadline = time.Now().Add(total)
+			b.started = true
 		}
-		return fn(callCtx)
+		rem := time.Until(b.deadline)
+		if rem <= 0 {
+			return 0, context.DeadlineExceeded
+		}
+		if rem > total {
+			rem = total
+		}
+		return rem, nil
 	}
 	if !b.started {
 		b.start = b.clock.Now()
 		b.started = true
 	}
-	rem := b.total - b.clock.Since(b.start)
-	if rem <= 0 {
-		return context.DeadlineExceeded
+	elapsed := b.clock.Since(b.start)
+	if elapsed < 0 {
+		elapsed = 0
 	}
-	return b.runWithClock(ctx, rem, fn)
+	rem := total - elapsed
+	if rem <= 0 {
+		return 0, context.DeadlineExceeded
+	}
+	return rem, nil
 }
 
-func (b *DNSBudget) ensureWallCtx(ctx context.Context) (context.Context, error) {
-	if b.wallCtx == nil {
-		b.wallCtx, b.wallCancel = context.WithTimeout(ctx, b.total)
+func (b *DNSBudget) registerCancel(cancel context.CancelFunc) (uint64, bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.closed {
+		return 0, false
 	}
-	if err := b.wallCtx.Err(); err != nil {
-		return nil, err
+	b.nextID++
+	id := b.nextID
+	if b.active == nil {
+		b.active = make(map[uint64]context.CancelFunc, 2)
 	}
-	return b.wallCtx, nil
+	b.active[id] = cancel
+	return id, true
+}
+
+func (b *DNSBudget) unregisterCancel(id uint64) {
+	b.mu.Lock()
+	delete(b.active, id)
+	b.mu.Unlock()
+}
+
+func (b *DNSBudget) runWithWallClock(ctx context.Context, rem time.Duration, fn func(context.Context) error) error {
+	callCtx, cancel := context.WithTimeout(ctx, rem)
+	defer cancel()
+	id, ok := b.registerCancel(cancel)
+	if !ok {
+		return context.Canceled
+	}
+	defer b.unregisterCancel(id)
+	return fn(callCtx)
 }
 
 func (b *DNSBudget) runWithClock(ctx context.Context, rem time.Duration, fn func(context.Context) error) error {
 	callCtx, cancelCall := context.WithCancelCause(ctx)
 	defer cancelCall(nil)
+	id, ok := b.registerCancel(func() { cancelCall(context.Canceled) })
+	if !ok {
+		return context.Canceled
+	}
+	defer b.unregisterCancel(id)
+
 	var finished, timedOut atomic.Bool
 	done := make(chan struct{})
 	var closeOnce sync.Once
@@ -122,10 +204,21 @@ func (b *DNSBudget) runWithClock(ctx context.Context, rem time.Duration, fn func
 		finished.Store(true)
 		return nil
 	})
-	if ctx.Err() != nil {
-		return ctx.Err()
+	return classifyDNSBudgetErr(callErr, runErr, ctx.Err(), timedOut.Load())
+}
+
+func isContextErr(err error) bool {
+	return errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
+}
+
+func classifyDNSBudgetErr(callErr, runErr, parentErr error, timedOut bool) error {
+	if callErr != nil && !isContextErr(callErr) {
+		return callErr
 	}
-	if callErr != nil && timedOut.Load() {
+	if parentErr != nil {
+		return parentErr
+	}
+	if callErr != nil && timedOut {
 		return context.DeadlineExceeded
 	}
 	if callErr != nil {

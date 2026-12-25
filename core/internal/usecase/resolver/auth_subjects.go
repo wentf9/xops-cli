@@ -9,6 +9,7 @@ import (
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
 	"github.com/wentf9/xops-cli/core/domain/inventory"
 	"github.com/wentf9/xops-cli/core/domain/netaddr"
+	"github.com/wentf9/xops-cli/core/domain/option"
 	"github.com/wentf9/xops-cli/core/domain/security"
 )
 
@@ -100,9 +101,19 @@ type authTargetSpec struct {
 }
 
 func ResolveTargetAuthSubjects(g inventory.Graph, rawTarget string) TargetAuthResolution {
+	return ResolveTargetAuthSubjectsWithOptions(g, rawTarget, option.UnsetOptionLayer())
+}
+
+func ResolveTargetAuthSubjectsWithOptions(g inventory.Graph, rawTarget string, cliOpts option.OptionLayer) TargetAuthResolution {
+	if err := cliOpts.Validate(); err != nil {
+		return TargetAuthResolution{}
+	}
 	spec := extractAuthTargetSpec(rawTarget)
 	if !spec.valid {
 		return TargetAuthResolution{}
+	}
+	if cliPort, ok := cliOpts.Port().Get(); ok {
+		spec.port = algebraic.Some(cliPort)
 	}
 	if managed := collectAuthManagedNodeIDs(g, spec); len(managed) > 0 {
 		if len(managed) == 1 {
@@ -131,7 +142,7 @@ func extractAuthTargetSpec(rawTarget string) authTargetSpec {
 		return authTargetSpec{}
 	}
 	const managedPrefix = "managed:"
-	if len(s) >= len(managedPrefix) && strings.EqualFold(s[:len(managedPrefix)], managedPrefix) {
+	if len(s) >= len(managedPrefix) && netaddr.EqualFoldASCII(s[:len(managedPrefix)], managedPrefix) {
 		s = strings.TrimSpace(s[len(managedPrefix):])
 		if s == "" || netaddr.HasForbiddenTextChar(s) {
 			return authTargetSpec{}
@@ -303,7 +314,7 @@ func buildNonManagedAuthResolution(spec authTargetSpec) TargetAuthResolution {
 		}
 		add(canon)
 	}
-	lowerHost := strings.ToLower(spec.host)
+	lowerHost := netaddr.ToLowerASCII(spec.host)
 	add(lowerHost)
 	add(spec.host)
 	if primary == "" {

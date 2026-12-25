@@ -153,7 +153,9 @@ func FilterNodesByTags(g inventory.Graph, want []inventory.Tag) []inventory.Node
 	}
 	wantSet := make(map[string]bool, len(want))
 	for _, t := range want {
-		wantSet[t.String()] = true
+		if t.IsValid() {
+			wantSet[t.String()] = true
+		}
 	}
 	var out []inventory.Node
 	for _, n := range g.Nodes() {
@@ -170,7 +172,9 @@ func FilterHostsByTags(g inventory.Graph, want []inventory.Tag) []inventory.Host
 	}
 	wantSet := make(map[string]bool, len(want))
 	for _, t := range want {
-		wantSet[t.String()] = true
+		if t.IsValid() {
+			wantSet[t.String()] = true
+		}
 	}
 	var out []inventory.Host
 	for _, h := range g.Hosts() {
@@ -187,7 +191,9 @@ func FilterIdentitiesByTags(g inventory.Graph, want []inventory.Tag) []inventory
 	}
 	wantSet := make(map[string]bool, len(want))
 	for _, t := range want {
-		wantSet[t.String()] = true
+		if t.IsValid() {
+			wantSet[t.String()] = true
+		}
 	}
 	var out []inventory.Identity
 	for _, id := range g.Identities() {
@@ -204,7 +210,9 @@ func FilterProfilesByTags(g inventory.Graph, want []inventory.Tag) []inventory.P
 	}
 	wantSet := make(map[string]bool, len(want))
 	for _, t := range want {
-		wantSet[t.String()] = true
+		if t.IsValid() {
+			wantSet[t.String()] = true
+		}
 	}
 	var out []inventory.Profile
 	for _, p := range g.Profiles() {

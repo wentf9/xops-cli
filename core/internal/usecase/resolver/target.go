@@ -78,10 +78,11 @@ func NewResolvedTarget(spec ResolvedTargetSpec) ResolvedTarget {
 	if spec.NodeID == "" || spec.Origin == nil || !spec.Origin.IsValid() || !spec.Policy.IsValid() || !spec.Plan.IsValid() {
 		return ResolvedTarget{}
 	}
-	if pid, ok := spec.MatchedAdHocProfile.Get(); ok && !pid.IsValid() {
-		return ResolvedTarget{}
-	}
-	if spec.MatchedAdHocProfileProvidesIdentity && spec.MatchedAdHocProfile.IsNone() {
+	if !hasValidResolvedTargetOptionalFields(
+		spec.HostID, spec.MatchedAdHocProfile, spec.MatchedAdHocProfileProvidesIdentity,
+		spec.NodeExecution, spec.GlobalExecution, spec.Privilege, spec.PrivilegePasswordRef,
+		spec.Aliases, spec.HostAliases, spec.Tags, spec.ProfileTags, spec.HostTags,
+	) {
 		return ResolvedTarget{}
 	}
 	tb, err := plan.DeriveTargetPolicyBinding(spec.NodeID, spec.Plan)
@@ -111,20 +112,68 @@ func NewResolvedTarget(spec ResolvedTargetSpec) ResolvedTarget {
 	}
 }
 
+func hasValidResolvedTargetOptionalFields(
+	hostID algebraic.Option[inventory.HostID],
+	matchedProf algebraic.Option[inventory.ProfileID],
+	matchedProfProvidesIdent bool,
+	nodeExec, globalExec algebraic.Option[execution.LaunchProfile],
+	priv algebraic.Option[inventory.PrivilegePolicy],
+	privPassRef algebraic.Option[secret.Ref],
+	aliases, hostAliases []inventory.Alias,
+	tags, profileTags, hostTags []inventory.Tag,
+) bool {
+	if hid, ok := hostID.Get(); ok && !hid.IsValid() {
+		return false
+	}
+	if pid, ok := matchedProf.Get(); ok && !pid.IsValid() {
+		return false
+	}
+	if matchedProfProvidesIdent && matchedProf.IsNone() {
+		return false
+	}
+	if p, ok := nodeExec.Get(); ok && !p.IsValid() {
+		return false
+	}
+	if p, ok := globalExec.Get(); ok && !p.IsValid() {
+		return false
+	}
+	if p, ok := priv.Get(); ok && !p.IsValid() {
+		return false
+	}
+	if ref, ok := privPassRef.Get(); ok && !ref.IsValid() {
+		return false
+	}
+	return allAliasesValid(aliases) && allAliasesValid(hostAliases) &&
+		allTagsValid(tags) && allTagsValid(profileTags) && allTagsValid(hostTags)
+}
+
+func allAliasesValid(items []inventory.Alias) bool {
+	return !slices.ContainsFunc(items, func(a inventory.Alias) bool { return !a.IsValid() })
+}
+
+func allTagsValid(items []inventory.Tag) bool {
+	return !slices.ContainsFunc(items, func(t inventory.Tag) bool { return !t.IsValid() })
+}
+
 func (r ResolvedTarget) IsValid() bool {
 	if !r.valid || r.nodeID == "" || r.origin == nil || !r.origin.IsValid() || !r.policy.IsValid() || !r.plan.IsValid() || !r.policyBinding.IsValid() {
 		return false
 	}
-	if pid, ok := r.matchedAdHocProfile.Get(); ok && !pid.IsValid() {
-		return false
-	}
-	return !r.matchedAdHocProfileProvidesIdentity || r.matchedAdHocProfile.IsSome()
+	return hasValidResolvedTargetOptionalFields(
+		r.hostID, r.matchedAdHocProfile, r.matchedAdHocProfileProvidesIdentity,
+		r.nodeExecution, r.globalExecution, r.privilege, r.privilegePasswordRef,
+		r.aliases, r.hostAliases, r.tags, r.profileTags, r.hostTags,
+	)
 }
-func (r ResolvedTarget) IsZero() bool                    { return !r.IsValid() }
-func (r ResolvedTarget) NodeID() string                  { return r.nodeID }
-func (r ResolvedTarget) Origin() inventory.NodeOrigin    { return r.origin }
-func (r ResolvedTarget) Policy() option.EffectivePolicy  { return r.policy }
-func (r ResolvedTarget) Plan() plan.SealedConnectionPlan { return r.plan }
+func (r ResolvedTarget) IsZero() bool                 { return !r.IsValid() }
+func (r ResolvedTarget) NodeID() string               { return algebraic.OrZero(r.IsValid(), r.nodeID) }
+func (r ResolvedTarget) Origin() inventory.NodeOrigin { return algebraic.OrZero(r.IsValid(), r.origin) }
+func (r ResolvedTarget) Policy() option.EffectivePolicy {
+	return algebraic.OrZero(r.IsValid(), r.policy)
+}
+func (r ResolvedTarget) Plan() plan.SealedConnectionPlan {
+	return algebraic.OrZero(r.IsValid(), r.plan)
+}
 
 func (r ResolvedTarget) PolicyBinding() plan.TargetPolicyBinding {
 	return algebraic.OrZero(r.IsValid(), r.policyBinding)

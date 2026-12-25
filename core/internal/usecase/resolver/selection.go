@@ -6,11 +6,29 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/wentf9/xops-cli/core/domain/algebraic"
 	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
 	"github.com/wentf9/xops-cli/core/domain/inventory"
+	"github.com/wentf9/xops-cli/core/domain/netaddr"
 	"github.com/wentf9/xops-cli/core/domain/plan"
 	"github.com/wentf9/xops-cli/core/domain/playbook"
 )
+
+func HasExplicitInclude(req SelectionRequest) bool {
+	return req.All || hasNonBlankExpr(req.Nodes) || hasValidTag(req.Tags) || hasNonBlankExpr(req.Targets)
+}
+
+func hasNonBlankExpr(exprs []string) bool {
+	return slices.ContainsFunc(exprs, func(raw string) bool {
+		return strings.TrimSpace(raw) != ""
+	})
+}
+
+func hasValidTag(tags []inventory.Tag) bool {
+	return slices.ContainsFunc(tags, func(t inventory.Tag) bool {
+		return t.IsValid()
+	})
+}
 
 func ResolveSelection(
 	ctx context.Context,
@@ -62,8 +80,7 @@ func mergePlaybookBaseSelector(req SelectionRequest) (SelectionRequest, error) {
 	out.Tags = slices.Clone(req.Tags)
 	out.ExcludeNodes = slices.Clone(req.ExcludeNodes)
 	out.ExcludeTags = slices.Clone(req.ExcludeTags)
-	hasExplicitInclude := req.All || len(req.Nodes) > 0 || len(req.Tags) > 0 || len(req.Targets) > 0
-	if !hasExplicitInclude {
+	if !HasExplicitInclude(req) {
 		out.All = pbSel.All()
 		for _, nid := range pbSel.Nodes() {
 			out.Nodes = append(out.Nodes, nid.String())
@@ -85,15 +102,14 @@ func collectSelectionCandidates(
 	exSet *exclusionSet,
 	resolveFn TargetResolveFunc,
 ) ([]ResolvedTargetSummary, error) {
-	seenManaged := make(map[string]bool)
-	out, err := collectManagedInventoryCandidates(ctx, g, req, exSet, seenManaged, resolveFn)
+	out, err := collectManagedInventoryCandidates(ctx, g, req, exSet, resolveFn)
 	if err != nil {
 		return nil, err
 	}
 	exprs := make([]string, 0, len(req.Nodes)+len(req.Targets))
 	exprs = append(exprs, req.Nodes...)
 	exprs = append(exprs, req.Targets...)
-	return appendExplicitExprCandidates(ctx, g, req, exprs, seenManaged, resolveFn, out)
+	return appendExplicitExprCandidates(ctx, g, req, exprs, resolveFn, out)
 }
 
 func collectManagedInventoryCandidates(
@@ -101,10 +117,9 @@ func collectManagedInventoryCandidates(
 	g inventory.Graph,
 	req SelectionRequest,
 	exSet *exclusionSet,
-	seenManaged map[string]bool,
 	resolveFn TargetResolveFunc,
 ) ([]ResolvedTargetSummary, error) {
-	if !g.IsValid() || (!req.All && len(req.Tags) == 0) {
+	if !g.IsValid() || (!req.All && !hasValidTag(req.Tags)) {
 		return nil, nil
 	}
 	selectedNodes := g.Nodes()
@@ -113,16 +128,19 @@ func collectManagedInventoryCandidates(
 	}
 	var out []ResolvedTargetSummary
 	for _, n := range selectedNodes {
-		if exSet.ExcludesManagedNode(g, n) {
+		excluded, err := exSet.UnconditionallyExcludesManagedNode(g, n)
+		if err != nil {
+			return nil, err
+		}
+		if excluded {
 			continue
 		}
 		sum, err := resolveFn(ctx, n.ID().String(), req.CLIOptions, req.AllowDNSResolve, req.AllowAdHocRules)
 		if err != nil {
 			return nil, err
 		}
-		sum.Tags = MergeSortedUniqueTags(sum.Tags, EffectiveNodeTags(g, n))
+		enrichManagedSummaryFromNode(g, n, &sum)
 		out = append(out, sum)
-		seenManaged[n.ID().String()] = true
 	}
 	return out, nil
 }
@@ -132,7 +150,6 @@ func appendExplicitExprCandidates(
 	g inventory.Graph,
 	req SelectionRequest,
 	exprs []string,
-	seenManaged map[string]bool,
 	resolveFn TargetResolveFunc,
 	out []ResolvedTargetSummary,
 ) ([]ResolvedTargetSummary, error) {
@@ -147,26 +164,51 @@ func appendExplicitExprCandidates(
 		}
 		sum.RawInput = spec
 		if sum.OriginKind.IsPersistedInventory() {
-			enrichManagedSummaryTags(g, &sum)
-			if seenManaged[sum.NodeLabel] {
-				continue
-			}
-			seenManaged[sum.NodeLabel] = true
+			enrichManagedSummaryMetadata(g, &sum)
 		}
 		out = append(out, sum)
 	}
 	return out, nil
 }
 
-func enrichManagedSummaryTags(g inventory.Graph, sum *ResolvedTargetSummary) {
+func enrichManagedSummaryMetadata(g inventory.Graph, sum *ResolvedTargetSummary) {
 	if !g.IsValid() {
 		return
 	}
 	if nid, err := inventory.ParseNodeID(sum.NodeLabel); err == nil {
 		if n, ok := findNodeByID(g, nid); ok {
-			sum.Tags = MergeSortedUniqueTags(sum.Tags, EffectiveNodeTags(g, n))
+			enrichManagedSummaryFromNode(g, n, sum)
 		}
 	}
+}
+
+func enrichManagedSummaryFromNode(g inventory.Graph, n inventory.Node, sum *ResolvedTargetSummary) {
+	sum.Tags = MergeSortedUniqueTags(sum.Tags, EffectiveNodeTags(g, n))
+	sum.Aliases = mergeUniqueAliases(sum.Aliases, n.Aliases())
+	if h, ok := findHostByID(g, n.HostRef()); ok {
+		if sum.HostID.IsNone() {
+			sum.HostID = algebraic.Some(h.ID())
+		}
+		sum.HostAliases = mergeUniqueAliases(sum.HostAliases, h.Aliases())
+	}
+}
+
+func mergeUniqueAliases(a, b []inventory.Alias) []inventory.Alias {
+	if len(b) == 0 {
+		return a
+	}
+	seen := make(map[string]bool, len(a)+len(b))
+	out := make([]inventory.Alias, 0, len(a)+len(b))
+	for _, list := range [2][]inventory.Alias{a, b} {
+		for _, al := range list {
+			if !al.IsValid() || seen[al.String()] {
+				continue
+			}
+			seen[al.String()] = true
+			out = append(out, al)
+		}
+	}
+	return out
 }
 
 type nonPersistedCollisionStats struct {
@@ -175,21 +217,103 @@ type nonPersistedCollisionStats struct {
 	hostsByLabelPort map[string]map[string]bool
 }
 
+type managedEffectiveKey struct {
+	user string
+	host string
+	port string
+}
+
 func dedupExcludeAndSort(candidates []ResolvedTargetSummary, exSet *exclusionSet) ([]SelectionItem, error) {
-	stats := collectNonPersistedCollisionStats(candidates)
-	seenKey := make(map[string]bool, len(candidates))
-	items := make([]SelectionItem, 0, len(candidates))
+	surviving, err := filterExcludedCandidates(candidates, exSet)
+	if err != nil {
+		return nil, err
+	}
+	items, reservedManaged, err := buildSurvivingManagedItems(surviving)
+	if err != nil {
+		return nil, err
+	}
+	stats := collectNonPersistedCollisionStats(surviving)
+	items, err = appendSurvivingNonPersistedItems(items, surviving, stats, reservedManaged)
+	if err != nil {
+		return nil, err
+	}
+	slices.SortFunc(items, func(a, b SelectionItem) int {
+		return a.NodeID.Compare(b.NodeID)
+	})
+	return items, nil
+}
+
+func filterExcludedCandidates(candidates []ResolvedTargetSummary, exSet *exclusionSet) ([]ResolvedTargetSummary, error) {
+	surviving := make([]ResolvedTargetSummary, 0, len(candidates))
 	for _, s := range candidates {
+		baseID, err := SynthesizeTargetNodeID(s.NodeLabel, s.OriginKind, s.Plan)
+		if err != nil {
+			return nil, err
+		}
+		excluded, err := exSet.ExcludesResolvedSummary(baseID, s)
+		if err != nil {
+			return nil, err
+		}
+		if !excluded {
+			surviving = append(surviving, s)
+		}
+	}
+	return surviving, nil
+}
+
+func buildSurvivingManagedItems(surviving []ResolvedTargetSummary) ([]SelectionItem, map[string]bool, error) {
+	items := make([]SelectionItem, 0, len(surviving))
+	seenManaged := make(map[string]managedEffectiveKey)
+	reserved := make(map[string]bool)
+	for _, s := range surviving {
+		if !s.OriginKind.IsPersistedInventory() {
+			continue
+		}
+		nid, err := inventory.ParseNodeID(s.NodeLabel)
+		if err != nil {
+			return nil, nil, err
+		}
+		epHost, epPort := lastHopCanonicalHostPort(s)
+		effKey := managedEffectiveKey{user: lastHopUsername(s), host: epHost, port: epPort}
+		if prev, exists := seenManaged[nid.String()]; exists {
+			if prev != effKey {
+				return nil, nil, domi18n.EF(ErrInvalidRequest, domi18n.KeyUCAutoDupTargetNode, domi18n.BoundStr("node", nid.String()))
+			}
+			continue
+		}
+		tb, err := plan.DeriveTargetPolicyBinding(nid.String(), s.Plan)
+		if err != nil {
+			return nil, nil, err
+		}
+		seenManaged[nid.String()] = effKey
+		reserved[nid.String()] = true
+		items = append(items, SelectionItem{
+			NodeID:         nid,
+			TargetBinding:  tb,
+			PolicySubjects: tb.PolicySubjects(),
+			Summary:        s,
+		})
+	}
+	return items, reserved, nil
+}
+
+func appendSurvivingNonPersistedItems(
+	items []SelectionItem,
+	surviving []ResolvedTargetSummary,
+	stats nonPersistedCollisionStats,
+	reservedManaged map[string]bool,
+) ([]SelectionItem, error) {
+	seenKey := make(map[string]bool, len(surviving))
+	for _, s := range surviving {
+		if s.OriginKind.IsPersistedInventory() {
+			continue
+		}
 		opts := synthOptionsForCandidate(s, stats)
-		nid, err := synthesizeTargetNodeIDWithOpts(s.NodeLabel, s.OriginKind, s.Plan, opts)
+		nid, err := synthesizeNonPersistedDisambiguated(s, opts, reservedManaged)
 		if err != nil {
 			return nil, err
 		}
-		excluded, err := exSet.ExcludesResolvedSummary(nid, s)
-		if err != nil {
-			return nil, err
-		}
-		if excluded || seenKey[nid.String()] {
+		if seenKey[nid.String()] {
 			continue
 		}
 		tb, err := plan.DeriveTargetPolicyBinding(nid.String(), s.Plan)
@@ -204,9 +328,6 @@ func dedupExcludeAndSort(candidates []ResolvedTargetSummary, exSet *exclusionSet
 			Summary:        s,
 		})
 	}
-	slices.SortFunc(items, func(a, b SelectionItem) int {
-		return a.NodeID.Compare(b.NodeID)
-	})
 	return items, nil
 }
 
@@ -251,18 +372,18 @@ func addSetEntry(m map[string]map[string]bool, key, val string) {
 func nonPersistedBaseKey(s ResolvedTargetSummary) string {
 	epHost, epPort := lastHopCanonicalHostPort(s)
 	if epHost == "" {
-		return s.OriginKind.String() + ":" + strings.ToLower(s.NodeLabel)
+		return s.OriginKind.String() + ":" + netaddr.ToLowerASCII(s.NodeLabel)
 	}
 	return s.OriginKind.String() + ":" + epHost + ":" + epPort
 }
 
 func nonPersistedLabelKey(s ResolvedTargetSummary) string {
-	return s.OriginKind.String() + ":" + strings.ToLower(s.NodeLabel)
+	return s.OriginKind.String() + ":" + netaddr.ToLowerASCII(s.NodeLabel)
 }
 
 func nonPersistedLabelPortKey(s ResolvedTargetSummary) string {
 	_, epPort := lastHopCanonicalHostPort(s)
-	return s.OriginKind.String() + ":" + strings.ToLower(s.NodeLabel) + ":" + epPort
+	return s.OriginKind.String() + ":" + netaddr.ToLowerASCII(s.NodeLabel) + ":" + epPort
 }
 
 func lastHopCanonicalHostPort(s ResolvedTargetSummary) (string, string) {
@@ -271,7 +392,7 @@ func lastHopCanonicalHostPort(s ResolvedTargetSummary) (string, string) {
 		return "", ""
 	}
 	ep := hops[len(hops)-1].Endpoint()
-	return strings.ToLower(ep.Host().String()), strconv.Itoa(int(ep.Port()))
+	return netaddr.ToLowerASCII(ep.Host().String()), strconv.Itoa(int(ep.Port()))
 }
 
 func lastHopUsername(s ResolvedTargetSummary) string {
