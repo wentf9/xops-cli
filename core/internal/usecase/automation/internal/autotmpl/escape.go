@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"strings"
 	"unicode"
+	"unicode/utf16"
 	"unicode/utf8"
 )
 
@@ -63,7 +64,7 @@ func jsIsSpecial(r rune) bool {
 	case '\\', '\'', '"', '<', '>', '&', '=':
 		return true
 	}
-	return r < ' ' || utf8.RuneSelf <= r
+	return r < ' ' || r == 0x7F || utf8.RuneSelf <= r
 }
 
 func jsEscapeString(s string) string {
@@ -82,17 +83,27 @@ func jsEscapeString(s string) string {
 			writeJSASCII(&b, c)
 		} else {
 			r, size := utf8.DecodeRuneInString(s[i:])
-			if unicode.IsPrint(r) {
-				b.WriteString(s[i : i+size])
-			} else {
-				fmt.Fprintf(&b, "\\u%04X", r)
-			}
+			writeJSNonASCII(&b, s[i:i+size], r, size)
 			i += size - 1
 		}
 		last = i + 1
 	}
 	b.WriteString(s[last:])
 	return b.String()
+}
+
+func writeJSNonASCII(b *strings.Builder, raw string, r rune, size int) {
+	switch {
+	case r == utf8.RuneError && size == 1:
+		b.WriteString(`\uFFFD`)
+	case unicode.IsPrint(r):
+		b.WriteString(raw)
+	case r <= 0xFFFF:
+		fmt.Fprintf(b, "\\u%04X", r)
+	default:
+		r1, r2 := utf16.EncodeRune(r)
+		fmt.Fprintf(b, "\\u%04X\\u%04X", r1, r2)
+	}
 }
 
 func writeJSASCII(b *strings.Builder, c byte) {

@@ -11,7 +11,17 @@ import (
 	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
 )
 
-const maxExecDepth = 10000
+const (
+	maxExecDepth   = 10000
+	maxExecSteps   = 100000
+	maxPrintfWidth = 1 << 20
+	maxAllocBytes  = 16 << 20
+)
+
+type execBudget struct {
+	stepsLeft      int
+	allocBytesLeft int64
+}
 
 type flowSignal uint8
 
@@ -31,6 +41,7 @@ type execState struct {
 	wr        io.Writer
 	vars      []variable
 	depth     int
+	budget    *execBudget
 	renderErr error
 }
 
@@ -48,10 +59,43 @@ func Render(name, tmplText string, vars map[string]string, w io.Writer, renderEr
 		wr:        w,
 		vars:      []variable{{name: "$", value: vars}},
 		depth:     maxExecDepth,
+		budget:    &execBudget{stepsLeft: maxExecSteps, allocBytesLeft: maxAllocBytes},
 		renderErr: renderErr,
 	}
 	_, err = st.walk(vars, tree.Root)
 	return err
+}
+
+func (s *execState) consumeStep() error {
+	if s.budget == nil {
+		return nil
+	}
+	if s.budget.stepsLeft <= 0 {
+		return s.fail("exceeded maximum template execution steps (%d)", maxExecSteps)
+	}
+	s.budget.stepsLeft--
+	return nil
+}
+
+func (s *execState) checkAlloc(est int64) error {
+	if s.budget == nil {
+		return nil
+	}
+	if est < 0 || est > s.budget.allocBytesLeft {
+		return s.fail("template intermediate allocation exceeds limit (%d)", maxAllocBytes)
+	}
+	return nil
+}
+
+func (s *execState) chargeAlloc(n int64) error {
+	if s.budget == nil || n <= 0 {
+		return nil
+	}
+	if n > s.budget.allocBytesLeft {
+		return s.fail("template intermediate allocation exceeds limit (%d)", maxAllocBytes)
+	}
+	s.budget.allocBytesLeft -= n
+	return nil
 }
 
 func (s *execState) fail(format string, args ...any) error {
@@ -94,6 +138,9 @@ func (s *execState) varValue(name string) (any, error) {
 }
 
 func (s *execState) walk(dot any, node parse.Node) (flowSignal, error) {
+	if err := s.consumeStep(); err != nil {
+		return flowNone, err
+	}
 	switch n := node.(type) {
 	case *parse.ActionNode:
 		return flowNone, s.walkAction(dot, n)
@@ -187,6 +234,10 @@ func (s *execState) walkRange(dot any, r *parse.RangeNode) (flowSignal, error) {
 	return flowNone, nil
 }
 
+type rangeInt interface {
+	~int | ~int8 | ~int16 | ~int32 | ~int64 | ~uint | ~uint8 | ~uint16 | ~uint32 | ~uint64 | ~uintptr
+}
+
 func (s *execState) iterateRangeValue(val any, r *parse.RangeNode, mark int) (bool, error) {
 	switch v := val.(type) {
 	case nil:
@@ -194,13 +245,13 @@ func (s *execState) iterateRangeValue(val any, r *parse.RangeNode, mark int) (bo
 	case map[string]string:
 		return s.rangeMap(v, r, mark)
 	case int:
-		return s.rangeSignedInt(int64(v), r, mark)
+		return rangeInteger(s, v, r, mark)
 	case int64:
-		return s.rangeSignedInt(v, r, mark)
+		return rangeInteger(s, v, r, mark)
 	case uint8:
-		return s.rangeUnsignedInt(uint64(v), r, mark)
+		return rangeInteger(s, v, r, mark)
 	case uint64:
-		return s.rangeUnsignedInt(v, r, mark)
+		return rangeInteger(s, v, r, mark)
 	default:
 		return false, s.fail("range can't iterate over %v", val)
 	}
@@ -223,33 +274,14 @@ func (s *execState) rangeMap(m map[string]string, r *parse.RangeNode, mark int) 
 	return true, nil
 }
 
-func (s *execState) rangeSignedInt(n int64, r *parse.RangeNode, mark int) (bool, error) {
+func rangeInteger[T rangeInt](s *execState, n T, r *parse.RangeNode, mark int) (bool, error) {
 	if len(r.Pipe.Decl) > 1 {
 		return false, s.fail("can't use %d to iterate over more than one variable", n)
 	}
 	if n <= 0 {
 		return false, nil
 	}
-	for i := range n {
-		stopped, err := s.runRangeIter(r, mark, nil, int(i))
-		if err != nil {
-			return true, err
-		}
-		if stopped {
-			return true, nil
-		}
-	}
-	return true, nil
-}
-
-func (s *execState) rangeUnsignedInt(n uint64, r *parse.RangeNode, mark int) (bool, error) {
-	if len(r.Pipe.Decl) > 1 {
-		return false, s.fail("can't use %d to iterate over more than one variable", n)
-	}
-	if n == 0 {
-		return false, nil
-	}
-	for i := range n {
+	for i := T(0); i < n; i++ {
 		stopped, err := s.runRangeIter(r, mark, nil, i)
 		if err != nil {
 			return true, err
@@ -262,6 +294,9 @@ func (s *execState) rangeUnsignedInt(n uint64, r *parse.RangeNode, mark int) (bo
 }
 
 func (s *execState) runRangeIter(r *parse.RangeNode, mark int, index, elem any) (bool, error) {
+	if err := s.consumeStep(); err != nil {
+		return false, err
+	}
 	if err := s.bindRangeVars(r.Pipe, index, elem); err != nil {
 		return false, err
 	}
@@ -306,6 +341,9 @@ func (s *execState) bindSecondRangeVar(pipe *parse.PipeNode, index, elem any) er
 }
 
 func (s *execState) walkTemplate(dot any, t *parse.TemplateNode) error {
+	if err := s.consumeStep(); err != nil {
+		return err
+	}
 	tree := s.trees[t.Name]
 	if tree == nil || tree.Root == nil {
 		return s.fail("template %q not defined", t.Name)
@@ -326,6 +364,7 @@ func (s *execState) walkTemplate(dot any, t *parse.TemplateNode) error {
 		wr:        s.wr,
 		vars:      []variable{{name: "$", value: subDot}},
 		depth:     s.depth - 1,
+		budget:    s.budget,
 		renderErr: s.renderErr,
 	}
 	_, err := sub.walk(subDot, tree.Root)

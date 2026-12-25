@@ -97,7 +97,7 @@ func (t *pinnedTransportConn) checkDataPlane(ctx context.Context) error {
 	}
 	switch {
 	case t.pool.halted.Load():
-		return ErrGateHalted
+		return t.pool.haltCause()
 	case t.pool.closed.Load():
 		return ErrPoolClosed
 	case !t.open.Load():

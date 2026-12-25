@@ -1,5 +1,7 @@
 package actor
 
+import "math"
+
 type ringQueue[T any] struct {
 	buf   []T
 	head  int
@@ -15,8 +17,7 @@ func (q *ringQueue[T]) push(v T) {
 	if q.count == len(q.buf) {
 		q.grow()
 	}
-	tail := (q.head + q.count) % len(q.buf)
-	q.buf[tail] = v
+	q.buf[tailIndex(q.head, q.count, len(q.buf))] = v
 	q.count++
 }
 
@@ -27,7 +28,10 @@ func (q *ringQueue[T]) pop() (T, bool) {
 	}
 	v := q.buf[q.head]
 	q.buf[q.head] = zero
-	q.head = (q.head + 1) % len(q.buf)
+	q.head++
+	if q.head == len(q.buf) {
+		q.head = 0
+	}
 	q.count--
 	if len(q.buf) > ringShrinkMin && q.count <= len(q.buf)/4 {
 		q.resize(len(q.buf) / 2)
@@ -37,13 +41,18 @@ func (q *ringQueue[T]) pop() (T, bool) {
 
 func (q *ringQueue[T]) popAll(dst []T) []T {
 	if q.count == 0 {
+		clear(dst[:cap(dst)])
 		return dst[:0]
 	}
-	out := dst[:0]
-	if cap(out) < q.count {
+	var out []T
+	if cap(dst) < q.count {
+		clear(dst[:cap(dst)])
 		out = make([]T, 0, q.count)
+	} else {
+		out = dst[:0]
 	}
 	out = q.appendOrdered(out)
+	clear(out[len(out):cap(out)])
 	clear(q.buf)
 	q.head = 0
 	q.count = 0
@@ -74,8 +83,36 @@ func (q *ringQueue[T]) reset() {
 }
 
 func (q *ringQueue[T]) grow() {
-	newCap := max(ringInitCap, len(q.buf)*2)
+	q.growWithMax(math.MaxInt)
+}
+
+func (q *ringQueue[T]) growWithMax(maxCap int) {
+	newCap, ok := nextRingCap(len(q.buf), maxCap)
+	if !ok {
+		panic("actor: ringQueue capacity overflow")
+	}
 	q.resize(newCap)
+}
+
+func nextRingCap(cur, maxCap int) (int, bool) {
+	if cur < 0 || maxCap < ringInitCap || cur >= maxCap {
+		return 0, false
+	}
+	if cur < ringInitCap {
+		return ringInitCap, true
+	}
+	if cur <= maxCap/2 {
+		return cur * 2, true
+	}
+	return maxCap, true
+}
+
+func tailIndex(head, count, capLen int) int {
+	rem := capLen - head
+	if count < rem {
+		return head + count
+	}
+	return count - rem
 }
 
 func (q *ringQueue[T]) resize(newCap int) {

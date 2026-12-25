@@ -251,7 +251,7 @@ func (p *Pool) onKeepaliveFailed(inst *hopInstance, err error) {
 	p.retireSubtree(inst, ErrHopRetired, events.PoolActionEvicted, detail)
 }
 func (p *Pool) onEvictIdle(cutoff time.Time, forceAll bool, countCh chan int) {
-	evicted := 0
+	var all []*hopInstance
 	for {
 		batch := p.collectIdleLeaves(cutoff, forceAll)
 		if len(batch) == 0 {
@@ -259,12 +259,15 @@ func (p *Pool) onEvictIdle(cutoff time.Time, forceAll bool, countCh chan int) {
 		}
 		sortLeavesFirst(batch)
 		for _, inst := range batch {
-			p.retireSubtree(inst, ErrHopRetired, events.PoolActionEvicted, "idle eviction")
-			evicted++
+			all = append(all, p.collectAndDetachSubtree(inst, ErrHopRetired, events.PoolActionEvicted, "idle eviction")...)
 		}
 	}
+	if len(all) > 0 {
+		sortLeavesFirst(all)
+		p.commitActiveConnsAndTeardown(all, int64(len(p.active)))
+	}
 	if countCh != nil {
-		countCh <- evicted
+		countCh <- len(all)
 	}
 }
 func (p *Pool) collectIdleLeaves(cutoff time.Time, forceAll bool) []*hopInstance {
@@ -281,8 +284,11 @@ func (p *Pool) onAbortRoot(root *hopInstance, doneCh chan struct{}) {
 	if root == nil || !root.abortClaimed.CompareAndSwap(false, true) {
 		return
 	}
-	batch := p.collectAndDetachSubtree(root, ErrTeardownEscalated, events.PoolActionEvicted, "90ms teardown escalation abort root")
-	toClose := make([]*hopInstance, 0, len(batch))
+	var batch []*hopInstance
+	if root.inActiveMap && p.active[root.digest] == root {
+		batch = p.collectAndDetachSubtree(root, ErrTeardownEscalated, events.PoolActionEvicted, "90ms teardown escalation abort root")
+	}
+	toClose := make([]*hopInstance, 0, max(1, len(batch)))
 	restStart := 0
 	if !root.closing.Load() {
 		p.deactivateInstance(root, ErrTeardownEscalated)
@@ -303,7 +309,7 @@ func (p *Pool) onAbortRoot(root *hopInstance, doneCh chan struct{}) {
 func (p *Pool) onGateHalted(cause error, doneCh chan struct{}) {
 	defer closeSignal(doneCh)
 	if cause == nil {
-		cause = ErrGateHalted
+		cause = p.haltCause()
 	}
 	for _, inf := range p.dialing {
 		inf.dialCancel(cause)
@@ -314,6 +320,9 @@ func (p *Pool) onGateHalted(cause error, doneCh chan struct{}) {
 	p.dialingConns.Store(0)
 	batch := make([]*hopInstance, 0, len(p.active))
 	for _, inst := range p.active {
+		inst.inActiveMap = false
+		clear(inst.planDigests)
+		clear(inst.children)
 		pinned := inst.pinnedHandles
 		inst.pinnedHandles = nil
 		p.deactivateInstance(inst, cause)

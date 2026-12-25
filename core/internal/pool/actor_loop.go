@@ -37,6 +37,9 @@ func (p *Pool) cleanupAfterActorExit() {
 		p.dialingConns.Store(0)
 		batch := make([]*hopInstance, 0, len(p.active))
 		for _, inst := range p.active {
+			inst.inActiveMap = false
+			clear(inst.planDigests)
+			clear(inst.children)
 			pinned := inst.pinnedHandles
 			inst.pinnedHandles = nil
 			p.deactivateInstance(inst, cause)
@@ -205,14 +208,21 @@ func (p *Pool) ensureCapacityForNewDial() bool {
 	if p.maxConns <= 0 {
 		return true
 	}
+	var victims []*hopInstance
+	ok := true
 	for len(p.active)+len(p.dialing) >= p.maxConns {
 		victim := p.pickLRUIdleLeaf()
 		if victim == nil {
-			return false
+			ok = false
+			break
 		}
-		p.retireSubtree(victim, ErrHopRetired, events.PoolActionEvicted, "capacity lru eviction")
+		victims = append(victims, p.collectAndDetachSubtree(victim, ErrHopRetired, events.PoolActionEvicted, "capacity lru eviction")...)
 	}
-	return true
+	if len(victims) > 0 {
+		sortLeavesFirst(victims)
+		p.commitActiveConnsAndTeardown(victims, int64(len(p.active)))
+	}
+	return ok
 }
 func (p *Pool) pickLRUIdleLeaf() *hopInstance {
 	var best *hopInstance

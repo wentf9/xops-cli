@@ -51,7 +51,7 @@ func (l *Lease) checkDataPlane(ctx context.Context) error {
 		return ErrNilContext
 	}
 	if l.pool.halted.Load() {
-		return ErrGateHalted
+		return l.pool.haltCause()
 	}
 	if !l.active.Load() {
 		return ErrLeaseExpired
