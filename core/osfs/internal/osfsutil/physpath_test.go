@@ -117,6 +117,12 @@ func TestIsUnmappableWin32LinkTarget_RejectsNTDeviceAndGlobalRoot(t *testing.T) 
 		`\Device\HarddiskVolume1\Users\ops\vault.key`,
 		`\??\Device\HarddiskVolume1\vault.key`,
 		`Device\HarddiskVolume1\vault.key`,
+		`\GLOBALROOT\Device\HarddiskVolume1\vault.key`,
+		`\Volume{12345678-1234-1234-1234-1234567890ab}\vault.key`,
+		`\DosDevices\C:\Users\ops\vault.key`,
+		`\\?\Global??\C:\Users\ops\vault.key`,
+		`\??\GLOBAL\C:\Users\ops\vault.key`,
+		`//?/Volume{12345678-1234-1234-1234-1234567890ab}/vault.key`,
 		`\\.\PhysicalDrive0`,
 	}
 	for _, target := range unmappable {
@@ -191,6 +197,9 @@ func TestIsPhysicalPathContained_CrossPlatformMatrix(t *testing.T) {
 		{"unix_root_hit", "/tmp/a", "/", false, true},
 		{"unix_similar_prefix", "/tmp/ab", "/tmp/a", false, false},
 		{"unix_exact_match", "/tmp/a", "/tmp/a", false, true},
+		{"win_kelvin_sign_no_fold", "C:\\\u212A\\evil", `C:\k`, true, false},
+		{"win_long_s_no_fold", "C:\\\u017Fandbox\\evil", `C:\sandbox`, true, false},
+		{"darwin_kelvin_sign_no_fold", "/Users/\u212A/evil", "/Users/k", true, false},
 	}
 	for _, tc := range cases {
 		if got := osfsutil.IsPhysicalPathContained(tc.target, tc.root, tc.caseInsensitive); got != tc.want {

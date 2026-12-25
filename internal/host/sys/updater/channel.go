@@ -169,7 +169,7 @@ func managedDetection(ch InstallChannel, resolvedPath string) ChannelDetection {
 }
 
 func normalizeMatchPath(p string) string {
-	return strings.ToLower(strings.ReplaceAll(strings.TrimSpace(p), `\`, "/"))
+	return pathalg.ToLowerASCII(strings.ReplaceAll(strings.TrimSpace(p), `\`, "/"))
 }
 
 func (u *Upgrader) detectManagedPM(resolved, rawExe, normSlash, rawSlash string) (InstallChannel, bool) {
@@ -453,7 +453,7 @@ func pathsMatch(a, b string, foldCase bool) bool {
 		return false
 	}
 	if foldCase {
-		return strings.EqualFold(na, nb)
+		return pathalg.EqualFoldASCII(na, nb)
 	}
 	return na == nb
 }
@@ -465,8 +465,8 @@ func isPathUnderPrefix(target, root string, foldCase bool) bool {
 		return false
 	}
 	if foldCase {
-		nt = strings.ToLower(nt)
-		nr = strings.ToLower(nr)
+		nt = pathalg.ToLowerASCII(nt)
+		nr = pathalg.ToLowerASCII(nr)
 	}
 	if nt == nr {
 		return true

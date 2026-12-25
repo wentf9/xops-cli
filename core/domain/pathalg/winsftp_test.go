@@ -116,3 +116,58 @@ func assertSplitParentCase(t *testing.T, raw, wantParent, wantChild string) {
 		t.Errorf("JoinDest round-trip for %q: got (%q, %v), want %q", raw, rejoined.String(), err, d.String())
 	}
 }
+
+func TestWinSFTPNamespaceParityRegressions(t *testing.T) {
+	callerBad := []string{
+		"/GLOBAL/foo", "GLOBAL/foo", "../Device/HarddiskVolume1",
+		"../../GLOBALROOT/Device/x", "../Global??/C:/Windows",
+		"../GLOBAL/C:/Windows", "../DosDevices/C:/Windows",
+		"../??/C:/Windows", "../?/C:/Windows", "../Volume{1234}/a",
+	}
+	for _, raw := range callerBad {
+		if !HasDisallowedWinSFTPLeadingSeg(raw) {
+			t.Errorf("HasDisallowedWinSFTPLeadingSeg(%q) = false, want true", raw)
+		}
+		p, err := ParseRemotePath(raw)
+		if err != nil {
+			t.Fatalf("ParseRemotePath(%q): %v", raw, err)
+		}
+		if err := ValidateWinSFTPCallerPath(p); !errors.Is(err, ErrInvalidRemotePath) {
+			t.Errorf("ValidateWinSFTPCallerPath(%q) = %v, want ErrInvalidRemotePath", raw, err)
+		}
+	}
+	for _, okRaw := range []string{"../../../Windows/System32", "/C:/Users/Device/a", "..", "/Do\u017fDevices/a"} {
+		if HasDisallowedWinSFTPLeadingSeg(okRaw) {
+			t.Errorf("HasDisallowedWinSFTPLeadingSeg(%q) = true, want false", okRaw)
+		}
+	}
+
+	for _, badSym := range []string{`/?/C:/Windows`, `\?\C:\Windows`, `/GLOBAL/C:/Windows`, `\GLOBAL\C:\Windows`, `\Global??\C:\Windows`} {
+		if !HasDisallowedWinSFTPSymlinkPrefix(badSym) {
+			t.Errorf("HasDisallowedWinSFTPSymlinkPrefix(%q) = false, want true", badSym)
+		}
+	}
+	if HasDisallowedWinSFTPSymlinkPrefix(`\Do` + "\u017f" + `Devices\C:\Windows`) {
+		t.Error("HasDisallowedWinSFTPSymlinkPrefix must use strict ASCII fold")
+	}
+
+	unmappable := []string{
+		`\GLOBALROOT\Device\HarddiskVolume1\a`, `\GLOBALROOT`,
+		`\Volume{1234}\a`, `/Volume{1234}/a`,
+		`\DosDevices\C:\a`, `DosDevices\C:\a`,
+		`\Global??\C:\a`, `Global??\C:\a`,
+		`\GLOBAL\C:\a`, `GLOBAL\C:\a`,
+		`\??\C:\a`, `??\C:\a`, `\?\C:\a`, `?\C:\a`,
+		`Device`, `//?/C:/a`, `//./PhysicalDrive0`, `\\??\C:\a`,
+	}
+	for _, target := range unmappable {
+		if !IsUnmappableWin32LinkTarget(target) {
+			t.Errorf("IsUnmappableWin32LinkTarget(%q) = false, want true", target)
+		}
+	}
+	for _, okTarget := range []string{`C:\Sandbox\a`, `\\srv\share\sub`, `\Sandbox\sub`, `..\sandbox\sub`, `Do` + "\u017f" + `Devices\a`} {
+		if IsUnmappableWin32LinkTarget(okTarget) {
+			t.Errorf("IsUnmappableWin32LinkTarget(%q) = true, want false", okTarget)
+		}
+	}
+}

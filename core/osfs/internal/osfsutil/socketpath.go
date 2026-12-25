@@ -120,7 +120,7 @@ func buildSocketPathParts(prefix, sep string, segs []string, maxBytes int, errTo
 func NormalizeWindowsNamedPipePath(raw string) (string, error) {
 	slashed := strings.ReplaceAll(raw, "/", `\`)
 	if raw == "" || HasForbiddenControlPathRune(raw) || len(slashed) <= len(winPipePrefix) ||
-		!strings.EqualFold(slashed[:len(winPipePrefix)], winPipePrefix) || strings.ContainsRune(slashed[len(winPipePrefix):], ':') {
+		!pathalg.EqualFoldASCII(slashed[:len(winPipePrefix)], winPipePrefix) || strings.ContainsRune(slashed[len(winPipePrefix):], ':') {
 		return "", fmt.Errorf("%w: invalid Windows named pipe path %s", ports.ErrInvalidArgument, raw)
 	}
 	rest := slashed[len(winPipePrefix):]
@@ -426,7 +426,7 @@ func splitCleanConfineSegs(rest string) ([]string, bool) {
 
 func equalConfineSeg(a, b string, isWindows bool) bool {
 	if isWindows {
-		return strings.EqualFold(a, b)
+		return pathalg.EqualFoldASCII(a, b)
 	}
 	return a == b
 }

@@ -133,6 +133,54 @@ func TestScopedKeyAllowlist_PlainVaultCertAgentAndAdversarial(t *testing.T) {
 	t.Run("plain_vault_cert_and_relative_anchor", testScopedAllowlistPlainVaultCert)
 	t.Run("unbound_encrypted_key_agent_match_with_cert", testScopedAllowlistAgentMatchWithCert)
 	t.Run("insecure_perm_and_symlink_rejected", testScopedAllowlistInsecurePermAndSymlink)
+	t.Run("windows_drive_strict_ascii_case_fold", testScopedAllowlistWindowsStrictASCIIFold)
+}
+
+func testScopedAllowlistWindowsStrictASCIIFold(t *testing.T) {
+	ctx := context.Background()
+	clk := sim.NewSimClock(sim.DefaultBaseTime())
+	simFS := sim.NewSimScopedRootFS(clk)
+	spyFS := &spyScopedFS{inner: simFS}
+
+	winDir, err := pathalg.ParseLocalDir(`C:\Users\k`)
+	if err != nil {
+		t.Fatalf("ParseLocalDir(winDir): %v", err)
+	}
+	if err := simFS.EnsureRoot(winDir, 0o700); err != nil {
+		t.Fatalf("EnsureRoot: %v", err)
+	}
+	plainSigner, plainPEM, _, plainPub := makeEd25519Fixture(t, "")
+	keyDest := writeScopedFile(t, simFS, winDir, "id_plain", 0o600, plainPEM)
+
+	allowlist, err := keysigner.NewScopedKeyAllowlist(algebraic.None[pathalg.LocalDir](), []keysigner.ScopedKeyFileSpec{
+		{RootDir: winDir, FileName: keyDest, Kind: keysigner.ScopedKeyFilePrivateKey},
+	})
+	if err != nil {
+		t.Fatalf("NewScopedKeyAllowlist: %v", err)
+	}
+	ks, err := keysigner.NewKeySigner(keysigner.Config{
+		ScopedFS: spyFS, AllowedKeyFiles: allowlist, Entropy: tck.NewDeterministicEntropy(23),
+	})
+	if err != nil {
+		t.Fatalf("NewKeySigner: %v", err)
+	}
+
+	// Kelvin sign U+212A must NOT match allowlisted ASCII 'k' path on Windows drives.
+	spyFS.calls.Store(0)
+	kelvinAuth, _ := inventory.NewAuthPrivateKey(
+		algebraic.NewNonEmpty(mustKeySpec(t, "C:/Users/\u212A/id_plain")),
+		algebraic.None[inventory.KeyPassphraseBinding](),
+		nil,
+	)
+	if _, err := ks.ListPublicKeys(ctx, kelvinAuth); !errors.Is(err, ports.ErrAuthFailed) || !errors.Is(err, ports.ErrPermissionDenied) {
+		t.Fatalf("Kelvin U+212A 路径不得命中白名单 C:/Users/k/id_plain，实际=%v", err)
+	}
+	if spyFS.calls.Load() != 0 {
+		t.Fatalf("Kelvin U+212A 路径不得触发任何 ScopedFS 调用，实际=%d", spyFS.calls.Load())
+	}
+
+	// Legitimate ASCII case variation must still match allowlist.
+	assertScopedKeySignOK(t, ctx, ks, "c:/users/K/ID_PLAIN", plainPub.Fingerprint(), ssh.KeyAlgoED25519, plainSigner.PublicKey())
 }
 
 func testScopedAllowlistValidation(t *testing.T) {

@@ -272,6 +272,7 @@ func TestFinding4_WindowsNTFSSymlinkNormalizationAndRejections(t *testing.T) {
 		`\\?\Volume{1234}\Windows`, `Volume{1234}\Windows`, `\Volume{1234}\Windows`,
 		`\\.\PhysicalDrive0`, `\\127.0.0.1\C$\Windows`, `//server/share`, `/\server\share`, `\/server/share`,
 		`\Device\HarddiskVolume1\Windows`, `\DosDevices\C:\Windows`, `\Global??\C:\Windows`, `\GLOBALROOT\Device\x`,
+		`/?/PhysicalDrive0`, `\?\PhysicalDrive0`, `/GLOBAL/PhysicalDrive0`, `\GLOBAL\PhysicalDrive0`,
 		`C:Windows\foo`, `C:\Users\file.txt:$DATA`, `sub\file:ads`,
 	}
 	for _, raw := range disallowed {
@@ -593,6 +594,8 @@ func assertWinCallerPathRejections(t *testing.T, winNS remotecanon.RemoteNamespa
 		{`/DosDevices/C:/Windows`, domi18n.KeyPathalgReasonDisallowedPfx},
 		{`/Global??/C:/Windows`, domi18n.KeyPathalgReasonDisallowedPfx},
 		{`/GLOBALROOT/Device/x`, domi18n.KeyPathalgReasonDisallowedPfx},
+		{`/GLOBAL/foo`, domi18n.KeyPathalgReasonDisallowedPfx},
+		{`../Device/HarddiskVolume1`, domi18n.KeyPathalgReasonDisallowedPfx},
 		{`/Volume{1234}/Windows`, domi18n.KeyPathalgReasonDisallowedPfx},
 		{`Volume{1234}/Windows`, domi18n.KeyPathalgReasonDisallowedPfx},
 		{`C:/Users/wentf/a:ads`, domi18n.KeyPathalgReasonWinADSColon},

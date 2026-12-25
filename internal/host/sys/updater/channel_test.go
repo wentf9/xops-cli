@@ -650,3 +650,35 @@ func assertBareDriveRootHomeRejected(t *testing.T, stateDir pathalg.LocalDir, sy
 		t.Fatalf("bare POSIX root HOME=/ must not match ChannelScript: det=%+v err=%v", det, dErr)
 	}
 }
+
+func TestChannelPathHelpers_StrictASCIIFold(t *testing.T) {
+	if !pathsMatch(`C:\Users\Ops\xops.exe`, "c:/users/ops/xops.exe", true) {
+		t.Fatal("pathsMatch must match ASCII case variations when foldCase=true")
+	}
+	if pathsMatch("C:\\Users\\\u017Fecret\\xops.exe", `C:\Users\secret\xops.exe`, true) {
+		t.Fatal("pathsMatch must NOT fold Long S U+017F to ASCII 's'")
+	}
+	if pathsMatch("C:\\Users\\\u212A\\xops.exe", `C:\Users\k\xops.exe`, true) {
+		t.Fatal("pathsMatch must NOT fold Kelvin U+212A to ASCII 'k'")
+	}
+
+	if !isPathUnderPrefix(`C:\Users\Ops\bin\xops.exe`, `c:\users\ops`, true) {
+		t.Fatal("isPathUnderPrefix must match ASCII case variations when foldCase=true")
+	}
+	if isPathUnderPrefix("C:\\Users\\\u212A\\xops.exe", `C:\Users\k`, true) {
+		t.Fatal("isPathUnderPrefix must NOT fold Kelvin U+212A to ASCII 'k'")
+	}
+	if isPathUnderPrefix("C:\\Users\\\u0130\\xops.exe", "C:\\Users\\i\u0307", true) {
+		t.Fatal("isPathUnderPrefix must NOT fold dotted capital I U+0130 via Unicode ToLower")
+	}
+
+	if got := normalizeMatchPath("/Cellar/xops/bin"); got != "/cellar/xops/bin" {
+		t.Fatalf("normalizeMatchPath ASCII = %q, want /cellar/xops/bin", got)
+	}
+	if got := normalizeMatchPath("C:\\\u212A\\bin"); got == "c:/k/bin" {
+		t.Fatalf("normalizeMatchPath must NOT fold Kelvin U+212A to 'k', got %q", got)
+	}
+	if got := normalizeMatchPath("C:\\\u0130\\bin"); got == "c:/i\u0307/bin" {
+		t.Fatalf("normalizeMatchPath must NOT fold dotted capital I U+0130 via Unicode ToLower, got %q", got)
+	}
+}

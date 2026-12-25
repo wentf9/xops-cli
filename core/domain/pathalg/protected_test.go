@@ -325,3 +325,133 @@ func assertMatcherHitsAndMisses(t *testing.T, matcher ProtectedPathMatcher, hits
 		}
 	}
 }
+
+func TestProtectedPathMatcherWin32AuditRegressions(t *testing.T) {
+	matcher, err := NewProtectedPathMatcher([]string{
+		"C:/Windows/**",
+		"K:/Windows/**",
+		`//filesrv/secrets/**`,
+	})
+	if err != nil {
+		t.Fatalf("NewProtectedPathMatcher: %v", err)
+	}
+
+	mustHit := []string{
+		// Defect 1: Global?? NT namespace alias
+		`\\?\Global??\C:\Windows\win.ini`,
+		`\\?\GLOBALROOT\Global??\C:\Windows\win.ini`,
+		`\??\Global??\C:\Windows\win.ini`,
+		`\\?\GLOBALROOT\Global??\UNC\127.0.0.1\C$\Windows\win.ini`,
+		// Defect 2: //??/, \\??\, /tmp/../\??\, 3+ slashes, /a/..//?/, /?/C:/..., \tmp\..\??\
+		`//??/C:/Windows/win.ini`,
+		`\\??\C:\Windows\win.ini`,
+		`/tmp/../\??\C:\Windows\win.ini`,
+		`\tmp\..\??\C:\Windows\win.ini`,
+		`\\\?\C:\Windows\win.ini`,
+		`///?/C:/Windows/win.ini`,
+		`\\\??\C:\Windows\win.ini`,
+		`/a/..//?/C:/Windows/win.ini`,
+		`/?/C:/Windows/win.ini`,
+		`\\\localhost\C$\Windows\win.ini`,
+		// Defect 3: UNC FQDN server dot, share trailing dot/space/ADS, RFC 6761 *.localhost
+		`\\filesrv.\secrets\prod.key`,
+		`\\filesrv\secrets \prod.key`,
+		`\\filesrv\secrets.\prod.key`,
+		`\\filesrv\secrets:$DATA\prod.key`,
+		`\\127.0.0.1\C$ \Windows\win.ini`,
+		`\\127.0.0.1\C$.\Windows\win.ini`,
+		`\\127.0.0.1\C$:$DATA\Windows\win.ini`,
+		`\\127.0.0.1\C$ .:$DATA\Windows\win.ini`,
+		`\\a.localhost\C$\Windows\win.ini`,
+		`\\sub.a.LOCALHOST.\C$.\Windows\win.ini`,
+	}
+	mustMiss := []string{
+		// Strict ASCII fold: U+017F (Long S, unchanged by NFC) must NOT fold to ASCII 's'
+		`\\?\Do` + "\u017f" + `Devices\C:\Windows\win.ini`,
+		`\\filesrv\` + "\u017f" + `ecrets\prod.key`,
+		`\\notlocalhost\C$\Windows\win.ini`,
+	}
+	assertMatcherHitsAndMisses(t, matcher, mustHit, mustMiss)
+	// Direct parseWin32UNCBody check (before NFC): Kelvin sign U+212A must NOT ASCII-fold to 'k'
+	if _, sh, _, ok := parseWin32UNCBody("127.0.0.1/\u212a$/Windows"); !ok || sh == "k$" {
+		t.Fatalf("parseWin32UNCBody must use strict ASCII fold, got share=%q ok=%v", sh, ok)
+	}
+
+	// RemotePath cleaned from //?/C:/Windows/win.ini -> /?/C:/Windows/win.ini must still hit C:/Windows/**
+	rp := mustRemotePath(t, "//?/C:/Windows/win.ini")
+	if m, err := matcher.MatchRemotePath(rp); err != nil || !m.Matched() {
+		t.Fatalf("MatchRemotePath(%q) = (matched=%v, err=%v), 期望命中", rp.String(), m.Matched(), err)
+	}
+}
+
+func TestParseProtectedRuleDotDotRoundTripAndWin32SelfMatch(t *testing.T) {
+	badRules := []string{
+		"**/..",
+		"**/../etc",
+		"**/a/../../etc",
+		"/etc/..",
+		"/etc/../var",
+		"C:/Windows/..",
+		"C:/Windows/.. /foo",
+		"C:/Windows/..:$DATA/foo",
+		"//?/UNC/??/share",
+		"//?/UNC/?/share",
+		"//?/UNC/c:/share",
+		"//.../share",
+		"//filesrv/...",
+		"//filesrv/:$DATA",
+	}
+	for _, pat := range badRules {
+		if r, err := ParseProtectedRule(pat); !errors.Is(err, ErrInvalidProtectedRule) || r.IsValid() {
+			t.Fatalf("ParseProtectedRule(%q) = (valid=%v canonical=%q err=%v), 期望 ErrInvalidProtectedRule", pat, r.IsValid(), r.Canonical(), err)
+		}
+	}
+
+	roundTripRules := []string{
+		"**",
+		"**/.ssh/**",
+		"/",
+		"/**",
+		"/etc/./passwd",
+		"///etc/passwd",
+		"/?/foo",
+		"/./C:/Windows/**",
+		"/./??/PhysicalDrive0",
+		"C:/Windows./**",
+		"C:/Windows /**",
+		"C:/Windows:$DATA/**",
+		"//filesrv./secrets./**",
+		`\\.\.\C:\Windows\**`,
+		`\\.\GLOBALROOT.\PhysicalDrive0`,
+	}
+	for _, pat := range roundTripRules {
+		r1, err := ParseProtectedRule(pat)
+		if err != nil || !r1.IsValid() || r1.Canonical() == "" {
+			t.Fatalf("ParseProtectedRule(%q) 失败: valid=%v canon=%q err=%v", pat, r1.IsValid(), r1.Canonical(), err)
+		}
+		r2, err := ParseProtectedRule(r1.Canonical())
+		if err != nil || !r2.IsValid() || r2.Canonical() != r1.Canonical() || r2.Class() != r1.Class() {
+			t.Fatalf("Canonical 往返破坏: %q -> %q -> (%q, %v)", pat, r1.Canonical(), r2.Canonical(), err)
+		}
+	}
+
+	winMatcher, err := NewProtectedPathMatcher([]string{
+		"C:/Windows./**",
+		"//filesrv./secrets./**",
+	})
+	if err != nil {
+		t.Fatalf("NewProtectedPathMatcher(Win32 trailing dot rules): %v", err)
+	}
+	assertMatcherHitsAndMisses(t, winMatcher, []string{
+		"C:/Windows./foo",
+		"C:/Windows/foo",
+		`\\filesrv.\secrets.\prod.key`,
+		`\\filesrv\secrets\prod.key`,
+	}, []string{
+		"C:/Windows2/foo",
+	})
+	res, err := winMatcher.Match("C:/Windows./foo")
+	if err != nil || !res.Matched() || !res.Rules()[0].IsValid() {
+		t.Fatalf("Win32 规则自匹配结果必须合法: matched=%v rules=%+v err=%v", res.Matched(), res.Rules(), err)
+	}
+}

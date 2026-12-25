@@ -111,9 +111,23 @@ func FuzzProtectedPathMatcher(f *testing.F) {
 
 func checkFuzzProtectedPathMatcher(t *testing.T, pattern, target string) {
 	t.Helper()
-	matcher, err := NewProtectedPathMatcher([]string{pattern})
+	rule, err := ParseProtectedRule(pattern)
 	if err != nil {
+		if rule.IsValid() {
+			t.Fatalf("失败返回有效 ProtectedRule: %+v", rule)
+		}
 		return
+	}
+	if !rule.IsValid() || rule.Canonical() == "" {
+		t.Fatalf("有效 ProtectedRule 必须含非空 Canonical: pattern=%q canon=%q", pattern, rule.Canonical())
+	}
+	ruleRT, errRT := ParseProtectedRule(rule.Canonical())
+	if errRT != nil || !ruleRT.IsValid() || ruleRT.Canonical() != rule.Canonical() || ruleRT.Class() != rule.Class() {
+		t.Fatalf("ProtectedRule Canonical 往返破坏: %q -> %q -> (%q, %v)", pattern, rule.Canonical(), ruleRT.Canonical(), errRT)
+	}
+	matcher, err := NewClassifiedProtectedPathMatcher([]ProtectedRule{rule})
+	if err != nil {
+		t.Fatalf("NewClassifiedProtectedPathMatcher(%q): %v", rule.Canonical(), err)
 	}
 	r1, err1 := matcher.Match(target)
 	r2, err2 := matcher.Match(target)
@@ -122,6 +136,11 @@ func checkFuzzProtectedPathMatcher(t *testing.T, pattern, target string) {
 	}
 	if err1 != nil {
 		return
+	}
+	for _, rm := range r1.Rules() {
+		if !rm.IsValid() {
+			t.Fatalf("命中项 ProtectedRuleMatch 无效: pattern=%q target=%q match=%+v", pattern, target, rm)
+		}
 	}
 	if !r1.SameZones(r2) || r1.IntroducesNewZoneOver(r2) {
 		t.Fatalf("同输入匹配区域不一致: %v vs %v", r1.Zones(), r2.Zones())

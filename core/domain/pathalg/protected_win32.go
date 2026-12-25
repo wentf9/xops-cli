@@ -72,11 +72,9 @@ func appendBackslashFallbackCandidates(out []matchCandidate, nfcTarget string) [
 		ns:   nsPOSIX,
 		segs: splitCleanAbsSegments(cleaned),
 	})
-	if collapsed := collapseLeadingPosixForWin32(cleaned); collapsed != cleaned {
-		if winCands, ok := extractWin32Candidates(collapsed); ok {
-			for _, c := range winCands {
-				out = appendCandidateUnique(out, c)
-			}
+	if winCands, ok := extractWin32Candidates(collapseLeadingPosixForWin32(cleaned)); ok {
+		for _, c := range winCands {
+			out = appendCandidateUnique(out, c)
 		}
 	}
 	return out
@@ -113,10 +111,18 @@ func collapseLeadingPosixForWin32(raw string) string {
 	if hasWin32DevicePrefix(cleaned) || hasTwoSepPrefix(cleaned) {
 		return cleaned
 	}
+	if strings.HasPrefix(cleaned, "/?/") {
+		return "//?/" + cleaned[3:]
+	}
 	if len(cleaned) > 1 {
 		tail := cleaned[1:]
 		if hasWin32DevicePrefix(tail) || hasTwoSepPrefix(tail) || hasDrivePrefix(tail) {
 			return tail
+		}
+		if seg, after, ok := cutWin32FirstSegment(tail); ok && isPeelableNTNamespaceSeg(seg) {
+			if spec := peelWin32DeviceTail(after); spec.ns == nsWinDrive || spec.ns == nsWinUNC {
+				return "//?/" + tail
+			}
 		}
 	}
 	return raw
@@ -170,7 +176,11 @@ func peelWin32DeviceTail(tail string) win32HeaderSpec {
 		if !hasAfter {
 			return win32HeaderSpec{ns: nsWinDevice, rest: cur}
 		}
-		if strings.EqualFold(seg, "UNC") {
+		if seg == "." {
+			cur = trimLeadingSeps(after)
+			continue
+		}
+		if equalFoldASCII(seg, "UNC") {
 			if srv, sh, rest, ok := parseWin32UNCBody(after); ok {
 				return win32HeaderSpec{ns: nsWinUNC, server: srv, share: sh, rest: rest}
 			}
@@ -186,9 +196,10 @@ func peelWin32DeviceTail(tail string) win32HeaderSpec {
 
 func isPeelableNTNamespaceSeg(seg string) bool {
 	return seg == "??" ||
-		strings.EqualFold(seg, "GLOBALROOT") ||
-		strings.EqualFold(seg, "GLOBAL") ||
-		strings.EqualFold(seg, "DosDevices")
+		equalFoldASCII(seg, "GLOBALROOT") ||
+		equalFoldASCII(seg, "GLOBAL") ||
+		equalFoldASCII(seg, "Global??") ||
+		equalFoldASCII(seg, "DosDevices")
 }
 
 func cutWin32FirstSegment(s string) (seg, after string, ok bool) {
@@ -205,32 +216,53 @@ func trimLeadingSeps(s string) string {
 
 func isPathSep(b byte) bool { return b == '/' || b == '\\' }
 
+func countLeadingSeps(p string) int {
+	n := 0
+	for n < len(p) && isPathSep(p[n]) {
+		n++
+	}
+	return n
+}
+
 func hasWin32DevicePrefix(p string) bool {
-	if len(p) < 4 {
-		return false
-	}
-	if isPathSep(p[0]) && isPathSep(p[1]) && (p[2] == '?' || p[2] == '.') && isPathSep(p[3]) {
-		return true
-	}
-	return isPathSep(p[0]) && p[1] == '?' && p[2] == '?' && isPathSep(p[3])
+	_, ok := stripWin32DevicePrefix(p)
+	return ok
 }
 
 func stripWin32DevicePrefix(p string) (string, bool) {
-	if !hasWin32DevicePrefix(p) {
+	n := countLeadingSeps(p)
+	if n == 1 {
+		if len(p) >= 4 && p[1] == '?' && p[2] == '?' && isPathSep(p[3]) {
+			return p[4:], true
+		}
 		return "", false
 	}
-	return p[4:], true
+	if n < 2 {
+		return "", false
+	}
+	if len(p) >= n+2 && (p[n] == '?' || p[n] == '.') && isPathSep(p[n+1]) {
+		return p[n+2:], true
+	}
+	if len(p) >= n+3 && p[n] == '?' && p[n+1] == '?' && isPathSep(p[n+2]) {
+		return p[n+3:], true
+	}
+	return "", false
 }
 
 func hasTwoSepPrefix(p string) bool {
-	return len(p) > 2 && isPathSep(p[0]) && isPathSep(p[1]) && !isPathSep(p[2])
+	_, ok := stripTwoSepPrefix(p)
+	return ok
 }
 
 func stripTwoSepPrefix(p string) (string, bool) {
-	if !hasTwoSepPrefix(p) {
+	n := countLeadingSeps(p)
+	if n < 2 || n >= len(p) {
 		return "", false
 	}
-	return p[2:], true
+	if n == 2 || strings.ContainsRune(p[:n], '\\') {
+		return p[n:], true
+	}
+	return "", false
 }
 
 func hasDrivePrefix(p string) bool {
@@ -259,7 +291,7 @@ func parseWin32UNCBody(body string) (server, share, rest string, ok bool) {
 	if srv == "" {
 		return "", "", "", false
 	}
-	server = strings.ToLower(srv)
+	server = strings.TrimRight(toLowerASCII(srv), ".")
 	if !hasAfter {
 		return server, "", "", true
 	}
@@ -268,7 +300,16 @@ func parseWin32UNCBody(body string) (server, share, rest string, ok bool) {
 		return server, "", "", true
 	}
 	sh, tail, _ := strings.Cut(afterSrv, "/")
-	return server, strings.ToLower(sh), tail, true
+	return server, canonicalWin32UNCShare(sh), tail, true
+}
+
+func canonicalWin32UNCShare(raw string) string {
+	s := raw
+	if colon := strings.IndexByte(s, ':'); colon >= 0 {
+		s = s[:colon]
+	}
+	s = strings.TrimRight(s, ". ")
+	return toLowerASCII(s)
 }
 
 func appendLoopbackAdminDrive(cands []matchCandidate, server, share string, segs []string) []matchCandidate {
@@ -276,7 +317,7 @@ func appendLoopbackAdminDrive(cands []matchCandidate, server, share string, segs
 		return cands
 	}
 	drive := toUpperASCII(share[0])
-	trimmed := strings.TrimRight(strings.ToLower(server), ".")
+	trimmed := strings.TrimRight(toLowerASCII(server), ".")
 	if trimmed == "" {
 		return append(cands, matchCandidate{ns: nsWinDrive, drive: drive, segs: segs})
 	}
@@ -287,7 +328,8 @@ func appendLoopbackAdminDrive(cands []matchCandidate, server, share string, segs
 	if err != nil {
 		return append(cands, matchCandidate{ns: nsWinDrive, drive: drive, segs: segs})
 	}
-	if host.String() == "localhost" {
+	hs := host.String()
+	if hs == "localhost" || strings.HasSuffix(hs, ".localhost") {
 		return append(cands, matchCandidate{ns: nsWinDrive, drive: drive, segs: segs})
 	}
 	if addr, isIP := host.Addr(); isIP && addr.Unmap().IsLoopback() {
@@ -295,6 +337,24 @@ func appendLoopbackAdminDrive(cands []matchCandidate, server, share string, segs
 	}
 	return cands
 }
+
+// ToLowerASCII lowercases only ASCII 'A'..'Z', avoiding Unicode folds (e.g. Kelvin U+212A -> 'k').
+func ToLowerASCII(s string) string {
+	for i := range len(s) {
+		if s[i] >= 'A' && s[i] <= 'Z' {
+			b := []byte(s)
+			for j := i; j < len(b); j++ {
+				if b[j] >= 'A' && b[j] <= 'Z' {
+					b[j] += 'a' - 'A'
+				}
+			}
+			return string(b)
+		}
+	}
+	return s
+}
+
+func toLowerASCII(s string) string { return ToLowerASCII(s) }
 
 func appendIPv6LiteralAdminDrive(cands []matchCandidate, prefix string, drive byte, segs []string) []matchCandidate {
 	addrPart, zonePart, hasZone := strings.Cut(prefix, "s")

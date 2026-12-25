@@ -28,6 +28,8 @@ func TestRelSegmentsUnderRoot(t *testing.T) {
 		{"win_drive_mismatch", `C:\Sandbox`, `D:\Sandbox\sub`, true, nil, true},
 		{"win_prefix_collision", `C:\Sandbox`, `C:\Sandbox2\sub`, true, nil, true},
 		{"win_root_rejected", `C:\`, `C:\sub`, true, nil, true},
+		{"win_kelvin_sign_no_fold", `C:\k`, "C:\\\u212A\\evil", true, nil, true},
+		{"win_long_s_no_fold", `C:\sandbox`, "C:\\\u017Fandbox\\evil", true, nil, true},
 	}
 	for _, tc := range cases {
 		got, err := RelSegmentsUnderRoot(tc.root, tc.target, tc.isWin, ports.ErrPermissionDenied)

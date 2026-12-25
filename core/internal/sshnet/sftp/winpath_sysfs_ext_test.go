@@ -488,6 +488,9 @@ func TestSFTP_WindowsRejectsDisallowedWirePathsAndPOSIXPreservesLiterals(t *test
 		{`/DosDevices/C:/Windows`, domi18n.KeyPathalgReasonDisallowedPfx},
 		{`/Global??/C:/Windows`, domi18n.KeyPathalgReasonDisallowedPfx},
 		{`/GLOBALROOT/Device/x`, domi18n.KeyPathalgReasonDisallowedPfx},
+		{`/GLOBAL/foo`, domi18n.KeyPathalgReasonDisallowedPfx},
+		{`../Device/HarddiskVolume1`, domi18n.KeyPathalgReasonDisallowedPfx},
+		{`../../Global??/C:/Windows`, domi18n.KeyPathalgReasonDisallowedPfx},
 		{`/Volume{1234}/Windows`, domi18n.KeyPathalgReasonDisallowedPfx},
 		{`Volume{1234}/Windows`, domi18n.KeyPathalgReasonDisallowedPfx},
 		{`C:/Users/wentf/a:ads`, domi18n.KeyPathalgReasonWinADSColon},
@@ -512,6 +515,8 @@ func TestSFTP_WindowsRejectsDisallowedWirePathsAndPOSIXPreservesLiterals(t *test
 	posixSrv := newWireRecordSFTPServer("/home/alice")
 	posixSrv.nodes[`foo\bar`] = &wireStubNode{data: []byte("bs")}
 	posixSrv.nodes[`/tmp/a:b`] = &wireStubNode{data: []byte("colon")}
+	posixSrv.nodes[`/GLOBAL/foo`] = &wireStubNode{data: []byte("global")}
+	posixSrv.nodes[`../Device/HarddiskVolume1`] = &wireStubNode{data: []byte("dev")}
 	posixCli := openWireRecordSFTPClient(t, posixSrv)
 	defer func() { _ = posixCli.Close() }()
 	if _, err := posixCli.Stat(ctx, mustParseRemotePath(t, `foo\bar`)); err != nil {
@@ -519,6 +524,29 @@ func TestSFTP_WindowsRejectsDisallowedWirePathsAndPOSIXPreservesLiterals(t *test
 	}
 	if _, err := posixCli.Stat(ctx, mustParseRemotePath(t, `/tmp/a:b`)); err != nil {
 		t.Fatalf("POSIX Stat(/tmp/a:b): %v", err)
+	}
+	if _, err := posixCli.Stat(ctx, mustParseRemotePath(t, `/GLOBAL/foo`)); err != nil {
+		t.Fatalf("POSIX Stat(/GLOBAL/foo): %v", err)
+	}
+	if _, err := posixCli.Stat(ctx, mustParseRemotePath(t, `../Device/HarddiskVolume1`)); err != nil {
+		t.Fatalf("POSIX Stat(../Device/HarddiskVolume1): %v", err)
+	}
+
+	// Cold-cache Win32 clients: each path must trigger needsWinNamespaceCheck before any prior Win32 op.
+	for _, coldRaw := range []string{`/GLOBAL/foo`, `../Device/HarddiskVolume1`, `../../Global??/C:/Windows`} {
+		coldSrv := newWireRecordSFTPServer("/C:/Users/wentf")
+		coldCli := openWireRecordSFTPClient(t, coldSrv)
+		_, err := coldCli.Stat(ctx, mustParseRemotePath(t, coldRaw))
+		_ = coldCli.Close()
+		if !errors.Is(err, ports.ErrInvalidArgument) {
+			t.Fatalf("Cold-cache Windows Stat(%q) = %v, want ErrInvalidArgument", coldRaw, err)
+		}
+		assertWinWireReasonKey(t, coldRaw, err, domi18n.KeyPathalgReasonDisallowedPfx)
+		for _, r := range coldSrv.snapshotReqs() {
+			if r.pktType != fxpRealpath || r.path1 != "." {
+				t.Fatalf("Cold-cache 受禁 Windows 路径 %q 不得发送到远端线缆: %+v", coldRaw, r)
+			}
+		}
 	}
 }
 

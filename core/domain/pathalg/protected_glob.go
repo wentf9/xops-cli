@@ -1,7 +1,6 @@
 package pathalg
 
 import (
-	"path"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -57,6 +56,9 @@ func compileProtectedRule(nfcPattern string) (compiledProtectedRule, string, err
 		return compiledProtectedRule{}, "", err
 	}
 	canonical := formatCanonicalRule(ns, drive, server, share, segs)
+	if canonical == "" {
+		return compiledProtectedRule{}, "", domi18n.EF(ErrInvalidProtectedRule, domi18n.KeyCommonFieldInvalid, domi18n.Str("field", "pattern"), domi18n.BoundStr("value", nfcPattern))
+	}
 	if !hasWildcard {
 		segs = append(segs, compiledGlobSeg{isDoubleStar: true, raw: "**"})
 	}
@@ -98,43 +100,105 @@ func formatCanonicalRule(ns pathNamespace, drive byte, server, share string, seg
 
 func parseProtectedRuleHeader(nfcPattern string) (ns pathNamespace, drive byte, server, share string, segs []string, err error) {
 	if strings.HasPrefix(nfcPattern, "**/") || nfcPattern == "**" {
-		rawSegs := cleanRuleSegments(strings.ReplaceAll(nfcPattern, "\\", "/"))
+		rawSegs, sErr := cleanStrictRuleSegments(strings.ReplaceAll(nfcPattern, "\\", "/"))
+		if sErr != nil {
+			return nsInvalid, 0, "", "", nil, sErr
+		}
+		if len(rawSegs) == 0 || rawSegs[0] != "**" {
+			return nsInvalid, 0, "", "", nil, domi18n.EF(ErrInvalidProtectedRule, domi18n.KeyCommonFieldInvalid, domi18n.Str("field", "pattern"), domi18n.BoundStr("value", nfcPattern))
+		}
 		return nsUniversal, 0, "", "", rawSegs, nil
 	}
 	if spec, ok := parseWin32HeaderSpec(nfcPattern); ok {
 		return finalizeWin32RuleHeader(nfcPattern, spec)
 	}
 	if strings.HasPrefix(nfcPattern, "/") {
-		cleaned := path.Clean(nfcPattern)
-		rawSegs := splitCleanAbsSegments(cleaned)
+		rawSegs, sErr := cleanStrictRuleSegments(nfcPattern[1:])
+		if sErr != nil {
+			return nsInvalid, 0, "", "", nil, sErr
+		}
+		cleaned := "/" + strings.Join(rawSegs, "/")
+		if spec, ok := parseWin32HeaderSpec(cleaned); ok {
+			return finalizeWin32RuleHeader(nfcPattern, spec)
+		}
 		return nsPOSIX, 0, "", "", rawSegs, nil
 	}
 	return nsInvalid, 0, "", "", nil, domi18n.EF(ErrInvalidProtectedRule, domi18n.KeyCommonFieldInvalid, domi18n.Str("field", "pattern"), domi18n.BoundStr("value", nfcPattern))
 }
 
 func finalizeWin32RuleHeader(nfcPattern string, spec win32HeaderSpec) (pathNamespace, byte, string, string, []string, error) {
-	rawSegs := cleanRuleSegments(strings.ReplaceAll(spec.rest, "\\", "/"))
+	rawSegs, err := canonicalWin32RuleSegments(spec.rest)
+	if err != nil {
+		return nsInvalid, 0, "", "", nil, err
+	}
 	switch spec.ns {
 	case nsWinDrive:
 		return nsWinDrive, spec.drive, "", "", rawSegs, nil
 	case nsWinUNC:
-		if spec.share == "" {
+		if !isValidProtectedUNCServer(spec.server) || spec.share == "" {
 			return nsInvalid, 0, "", "", nil, domi18n.EF(ErrInvalidProtectedRule, domi18n.KeyCommonFieldInvalid, domi18n.Str("field", "unc_rule"), domi18n.BoundStr("value", nfcPattern))
 		}
 		return nsWinUNC, 0, spec.server, spec.share, rawSegs, nil
 	case nsWinDevice:
-		if len(rawSegs) == 0 {
-			return nsInvalid, 0, "", "", nil, domi18n.EF(ErrInvalidProtectedRule, domi18n.KeyCommonFieldInvalid, domi18n.Str("field", "win32_device_rule"), domi18n.BoundStr("value", nfcPattern))
-		}
-		return nsWinDevice, 0, "", "", rawSegs, nil
+		return finalizeWin32DeviceRuleHeader(nfcPattern, rawSegs)
 	default:
 		return nsInvalid, 0, "", "", nil, domi18n.EF(ErrInvalidProtectedRule, domi18n.KeyCommonFieldInvalid, domi18n.Str("field", "win32_rule"), domi18n.BoundStr("value", nfcPattern))
 	}
 }
 
-func cleanRuleSegments(rest string) []string {
-	cleaned := path.Clean("/" + rest)
-	return splitCleanAbsSegments(cleaned)
+func finalizeWin32DeviceRuleHeader(nfcPattern string, rawSegs []string) (pathNamespace, byte, string, string, []string, error) {
+	if len(rawSegs) == 0 {
+		return nsInvalid, 0, "", "", nil, domi18n.EF(ErrInvalidProtectedRule, domi18n.KeyCommonFieldInvalid, domi18n.Str("field", "win32_device_rule"), domi18n.BoundStr("value", nfcPattern))
+	}
+	joined := strings.Join(rawSegs, "/")
+	if peeled := peelWin32DeviceTail(joined); peeled.ns != nsWinDevice || peeled.rest != joined {
+		return finalizeWin32RuleHeader(nfcPattern, peeled)
+	}
+	return nsWinDevice, 0, "", "", rawSegs, nil
+}
+
+func isValidProtectedUNCServer(server string) bool {
+	return server != "" && server != "?" && server != "??" && !hasDrivePrefix(server)
+}
+
+func cleanStrictRuleSegments(rest string) ([]string, error) {
+	var segs []string
+	for seg := range strings.SplitSeq(rest, "/") {
+		if seg == "" || seg == "." {
+			continue
+		}
+		if seg == ".." {
+			return nil, domi18n.EF(ErrInvalidProtectedRule, domi18n.KeyPathalgTraversalForbidden, domi18n.BoundStr("segment", ".."))
+		}
+		segs = append(segs, seg)
+	}
+	return segs, nil
+}
+
+func canonicalWin32RuleSegments(rest string) ([]string, error) {
+	slashed := strings.ReplaceAll(rest, "\\", "/")
+	var segs []string
+	for seg := range strings.SplitSeq(slashed, "/") {
+		if seg == "" {
+			continue
+		}
+		if colon := strings.IndexByte(seg, ':'); colon >= 0 {
+			seg = seg[:colon]
+		}
+		seg = strings.TrimRight(seg, " ")
+		if seg == ".." {
+			return nil, domi18n.EF(ErrInvalidProtectedRule, domi18n.KeyPathalgTraversalForbidden, domi18n.BoundStr("segment", ".."))
+		}
+		if seg == "" || seg == "." {
+			continue
+		}
+		seg = strings.TrimRight(seg, ". ")
+		if seg == "" {
+			continue
+		}
+		segs = append(segs, seg)
+	}
+	return segs, nil
 }
 
 func compileRuleSegments(rawSegs []string) ([]compiledGlobSeg, bool, error) {

@@ -57,12 +57,19 @@ func HasCleanWinDrivePrefix(s string) bool {
 }
 
 func HasDisallowedWinSFTPLeadingSeg(raw string) bool {
-	s := strings.TrimPrefix(raw, "/")
-	seg := s
-	if idx := strings.IndexByte(s, '/'); idx >= 0 {
-		seg = s[:idx]
+	s := raw
+	for {
+		s = strings.TrimLeft(s, "/")
+		if s == "" {
+			return false
+		}
+		seg, rest, _ := strings.Cut(s, "/")
+		if seg == "." || seg == ".." {
+			s = rest
+			continue
+		}
+		return isDisallowedWinNamespaceSeg(seg)
 	}
-	return seg == "?" || isDisallowedNTNamespaceSeg(seg) || hasASCIIPrefixFold(seg, "Volume{")
 }
 
 func HasDisallowedWinSFTPSymlinkPrefix(raw string) bool {
@@ -75,26 +82,23 @@ func HasDisallowedWinSFTPSymlinkPrefix(raw string) bool {
 	if len(raw) == 0 || !isWinSep(raw[0]) {
 		return false
 	}
-	rest := raw[1:]
-	seg := rest
-	if idx := strings.IndexAny(rest, `/\`); idx >= 0 {
-		seg = rest[:idx]
-	}
-	return isDisallowedNTNamespaceSeg(seg) || hasASCIIPrefixFold(seg, "Volume{")
+	seg, _, _ := cutWin32FirstSegment(raw[1:])
+	return isDisallowedWinNamespaceSeg(seg)
 }
 
 func isWinSep(b byte) bool { return b == '/' || b == '\\' }
 
 func IsUnmappableWin32LinkTarget(cleaned string) bool {
-	if cleaned == "" {
+	if cleaned == "" || hasWin32DevicePrefix(cleaned) {
 		return true
 	}
-	norm := strings.ToLower(strings.ReplaceAll(cleaned, "/", `\`))
-	return strings.HasPrefix(norm, "volume{") ||
-		strings.HasPrefix(norm, `globalroot\`) || norm == "globalroot" ||
-		strings.HasPrefix(norm, `\device\`) || norm == `\device` ||
-		strings.HasPrefix(norm, `device\`) ||
-		strings.HasPrefix(norm, `\\.\`)
+	n := countLeadingSeps(cleaned)
+	if n >= 2 {
+		seg, _, _ := cutWin32FirstSegment(cleaned[n:])
+		return seg == "" || seg == "?" || seg == "." || seg == "??"
+	}
+	seg, _, _ := cutWin32FirstSegment(cleaned[n:])
+	return isDisallowedWinNamespaceSeg(seg)
 }
 
 func IsLinuxSysFSPath(p RemotePath) bool {
@@ -124,11 +128,16 @@ func (d LocalDir) SplitParent() (LocalDir, LocalRootedDest, bool) {
 }
 
 func isDisallowedNTNamespaceSeg(seg string) bool {
-	return seg == "??" ||
-		equalFoldASCII(seg, "Device") ||
-		equalFoldASCII(seg, "DosDevices") ||
-		equalFoldASCII(seg, "Global??") ||
-		equalFoldASCII(seg, "GLOBALROOT")
+	return isPeelableNTNamespaceSeg(seg) || equalFoldASCII(seg, "Device")
+}
+
+func isDisallowedWinNamespaceSeg(seg string) bool {
+	return seg == "?" || isDisallowedNTNamespaceSeg(seg) || hasASCIIPrefixFold(seg, "Volume{")
+}
+
+// EqualFoldASCII compares two strings case-insensitively on ASCII letters only.
+func EqualFoldASCII(a, b string) bool {
+	return equalFoldASCII(a, b)
 }
 
 func equalFoldASCII(a, b string) bool {

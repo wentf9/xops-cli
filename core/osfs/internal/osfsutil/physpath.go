@@ -284,7 +284,7 @@ func expandWinLinkTarget(
 
 func StripWin32ExtendedPrefix(p string) string {
 	for _, uncPfx := range [2]string{`\\?\UNC\`, `\??\UNC\`} {
-		if len(p) >= len(uncPfx) && strings.EqualFold(p[:len(uncPfx)], uncPfx) {
+		if len(p) >= len(uncPfx) && pathalg.EqualFoldASCII(p[:len(uncPfx)], uncPfx) {
 			return `\\` + p[len(uncPfx):]
 		}
 	}
@@ -318,7 +318,7 @@ func normalizeForContainment(raw string, caseInsensitive bool) (string, bool) {
 		norm = norm[:len(norm)-1]
 	}
 	if caseInsensitive {
-		norm = strings.ToLower(norm)
+		norm = pathalg.ToLowerASCII(norm)
 	}
 	return norm, norm != ""
 }

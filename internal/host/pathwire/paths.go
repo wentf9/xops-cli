@@ -272,10 +272,14 @@ func toUpperASCII(b byte) byte {
 }
 
 func equalNormPath(a, b string) bool {
+	return equalNormPathFor(a, b, runtime.GOOS == "windows" || runtime.GOOS == "darwin")
+}
+
+func equalNormPathFor(a, b string, caseInsensitive bool) bool {
 	na := strings.TrimRight(strings.ReplaceAll(a, `\`, "/"), "/")
 	nb := strings.TrimRight(strings.ReplaceAll(b, `\`, "/"), "/")
-	if runtime.GOOS == "windows" || runtime.GOOS == "darwin" {
-		return strings.EqualFold(na, nb)
+	if caseInsensitive {
+		return pathalg.EqualFoldASCII(na, nb)
 	}
 	return na == nb
 }

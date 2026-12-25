@@ -3,7 +3,6 @@ package keysigner
 import (
 	"context"
 	"errors"
-	"strings"
 
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
 	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
@@ -127,7 +126,7 @@ func (a ScopedKeyAllowlist) canonicalLookupKey(src pathalg.LocalSourcePath) (str
 	case pathalg.LocalPathPOSIXAbs:
 		return src.String(), true, nil
 	case pathalg.LocalPathWindowsDrive:
-		return strings.ToLower(src.String()), true, nil
+		return pathalg.ToLowerASCII(src.String()), true, nil
 	case pathalg.LocalPathRelative:
 		base, hasBase := a.baseDir.Get()
 		if !hasBase || !base.IsValid() || !base.IsAbs() {
@@ -157,7 +156,7 @@ func canonicalScopedEntryKey(rootDir pathalg.LocalDir, fileName pathalg.LocalRoo
 		return "", err
 	}
 	if joined.Kind() == pathalg.LocalPathWindowsDrive {
-		return strings.ToLower(joined.String()), nil
+		return pathalg.ToLowerASCII(joined.String()), nil
 	}
 	return joined.String(), nil
 }
