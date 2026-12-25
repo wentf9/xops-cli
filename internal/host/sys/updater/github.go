@@ -6,6 +6,7 @@ import (
 	jsonv2 "encoding/json/v2"
 	"errors"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"net/url"
@@ -286,7 +287,11 @@ func (u *Upgrader) doBoundedGET(
 	if resp.StatusCode != http.StatusOK {
 		return nil, i18n.EF(ErrInvalidRelease, i18n.KeyHostUpdaterHTTPStatus, i18n.Str("status", formatHTTPStatus(resp.StatusCode)), i18n.BoundStr("url", sanitizeURLForError(parsed)))
 	}
-	data, err := io.ReadAll(io.LimitReader(resp.Body, maxBytes+1))
+	lr := io.Reader(resp.Body)
+	if maxBytes < math.MaxInt64 {
+		lr = io.LimitReader(resp.Body, maxBytes+1)
+	}
+	data, err := io.ReadAll(lr)
 	if err != nil {
 		return nil, mapHTTPRequestError(err, parsed)
 	}

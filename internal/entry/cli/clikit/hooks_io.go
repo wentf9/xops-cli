@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"strings"
 
 	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
@@ -286,7 +287,11 @@ func ReadBounded(r io.Reader, maxBytes int64) ([]byte, error) {
 	if maxBytes <= 0 {
 		maxBytes = 16 << 20
 	}
-	data, err := io.ReadAll(io.LimitReader(r, maxBytes+1))
+	lr := r
+	if maxBytes < math.MaxInt64 {
+		lr = io.LimitReader(r, maxBytes+1)
+	}
+	data, err := io.ReadAll(lr)
 	if err != nil {
 		return nil, err
 	}

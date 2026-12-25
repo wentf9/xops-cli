@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"io"
+	"math"
 	"strings"
 
 	"golang.org/x/crypto/ssh"
@@ -190,8 +191,12 @@ func ReadBoundedFile(ctx context.Context, readFS ports.OperatorReadFS, path path
 		if size > maxBytes {
 			return ports.ErrLimitExceeded
 		}
+		lr := io.Reader(r)
+		if maxBytes < math.MaxInt64 {
+			lr = io.LimitReader(r, maxBytes+1)
+		}
 		var rErr error
-		data, rErr = io.ReadAll(io.LimitReader(r, maxBytes+1))
+		data, rErr = io.ReadAll(lr)
 		if rErr != nil {
 			clear(data)
 			data = nil

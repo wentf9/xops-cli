@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"math"
 	"strings"
 
 	"github.com/wentf9/xops-cli/core/domain/netaddr"
@@ -124,7 +125,11 @@ func (st *loadState) readFileBounded(ctx context.Context, filePath pathalg.Local
 			return i18n.EF(ports.ErrLimitExceeded, i18n.KeyHostSizeExceedsLimit, i18n.Int64("max", st.maxTotalBytes))
 		}
 		readCap := min(st.maxFileBytes, remaining)
-		buf, rErr := io.ReadAll(io.LimitReader(r, readCap+1))
+		lr := io.Reader(r)
+		if readCap < math.MaxInt64 {
+			lr = io.LimitReader(r, readCap+1)
+		}
+		buf, rErr := io.ReadAll(lr)
 		if rErr != nil {
 			return rErr
 		}

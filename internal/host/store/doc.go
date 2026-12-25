@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"io/fs"
+	"math"
 	"strings"
 	"unicode/utf8"
 
@@ -135,7 +136,11 @@ func writeAll(w io.Writer, data []byte) error {
 }
 
 func readBoundedStream(r io.Reader, maxBytes int64) ([]byte, error) {
-	raw, err := io.ReadAll(io.LimitReader(r, maxBytes+1))
+	lr := r
+	if maxBytes < math.MaxInt64 {
+		lr = io.LimitReader(r, maxBytes+1)
+	}
+	raw, err := io.ReadAll(lr)
 	if err != nil {
 		return nil, err
 	}

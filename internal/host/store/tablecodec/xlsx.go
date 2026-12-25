@@ -7,6 +7,7 @@ import (
 	"encoding/xml"
 	"errors"
 	"io"
+	"math"
 	"path"
 	"slices"
 	"strconv"
@@ -115,6 +116,10 @@ func openXLSXReader(raw []byte) (*xlsxReader, error) {
 }
 
 func (xr *xlsxReader) readEntry(entryPath string) ([]byte, error) {
+	return xr.readEntryBounded(entryPath, MaxXLSXEntryBytes, MaxXLSXTotalBytes)
+}
+
+func (xr *xlsxReader) readEntryBounded(entryPath string, maxEntryBytes, maxTotalBytes int64) ([]byte, error) {
 	f, ok := xr.files[entryPath]
 	if !ok {
 		return nil, nil
@@ -125,21 +130,25 @@ func (xr *xlsxReader) readEntry(entryPath string) ([]byte, error) {
 	}
 	defer func() { _ = rc.Close() }()
 
-	rem := MaxXLSXTotalBytes - xr.totalRead
+	rem := maxTotalBytes - xr.totalRead
 	if rem < 0 {
-		return nil, i18n.EF(ErrLimitExceeded, i18n.KeyHostStoreTableXLSXTotalTooLarge, i18n.Int64("max", MaxXLSXTotalBytes))
+		return nil, i18n.EF(ErrLimitExceeded, i18n.KeyHostStoreTableXLSXTotalTooLarge, i18n.Int64("max", maxTotalBytes))
 	}
-	limit := min(MaxXLSXEntryBytes, rem)
-	data, err := io.ReadAll(io.LimitReader(rc, limit+1))
+	limit := min(maxEntryBytes, rem)
+	lr := io.Reader(rc)
+	if limit < math.MaxInt64 {
+		lr = io.LimitReader(rc, limit+1)
+	}
+	data, err := io.ReadAll(lr)
 	if err != nil {
 		return nil, domi18n.WrapSentinel(ports.ErrCorruptData, domi18n.WrapSentinel(ErrInvalidXLSX, err))
 	}
-	if int64(len(data)) > MaxXLSXEntryBytes {
+	if int64(len(data)) > maxEntryBytes {
 		return nil, i18n.EF(ErrLimitExceeded, i18n.KeyHostStoreTableXLSXEntryTooLarge,
-			i18n.BoundStr("entry", entryPath), i18n.Int64("max", MaxXLSXEntryBytes))
+			i18n.BoundStr("entry", entryPath), i18n.Int64("max", maxEntryBytes))
 	}
-	if xr.totalRead+int64(len(data)) > MaxXLSXTotalBytes {
-		return nil, i18n.EF(ErrLimitExceeded, i18n.KeyHostStoreTableXLSXTotalTooLarge, i18n.Int64("max", MaxXLSXTotalBytes))
+	if int64(len(data)) > rem {
+		return nil, i18n.EF(ErrLimitExceeded, i18n.KeyHostStoreTableXLSXTotalTooLarge, i18n.Int64("max", maxTotalBytes))
 	}
 	xr.totalRead += int64(len(data))
 	return data, nil

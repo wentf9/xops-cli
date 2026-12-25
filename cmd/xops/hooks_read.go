@@ -4,6 +4,7 @@ import (
 	"context"
 	"io"
 	"maps"
+	"math"
 	"path/filepath"
 	"slices"
 
@@ -170,7 +171,11 @@ func readOperatorFileHook(
 				i18n.Int64("max", maxBytes),
 			)
 		}
-		buf, rErr := io.ReadAll(io.LimitReader(rd, maxBytes+1))
+		lr := io.Reader(rd)
+		if maxBytes < math.MaxInt64 {
+			lr = io.LimitReader(rd, maxBytes+1)
+		}
+		buf, rErr := io.ReadAll(lr)
 		if rErr != nil {
 			return rErr
 		}

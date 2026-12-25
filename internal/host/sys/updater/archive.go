@@ -11,6 +11,7 @@ import (
 	"errors"
 	"io"
 	"io/fs"
+	"math"
 	"strings"
 
 	"github.com/wentf9/xops-cli/internal/i18n"
@@ -176,9 +177,9 @@ func extractTarGzSingle(archiveName string, data []byte, expectedEntry string, m
 	}
 	defer func() { _ = gz.Close() }()
 
-	streamLimit := maxBytes + tarFramingSlack
-	if streamLimit < maxBytes {
-		streamLimit = maxBytes
+	streamLimit := int64(math.MaxInt64)
+	if maxBytes <= math.MaxInt64-tarFramingSlack {
+		streamLimit = maxBytes + tarFramingSlack
 	}
 	tr := tar.NewReader(io.LimitReader(gz, streamLimit))
 	hdr, err := tr.Next()
@@ -266,7 +267,11 @@ func validateZipEntry(archiveName string, f *zip.File, expectedEntry string, max
 }
 
 func readBoundedEntry(r io.Reader, entryName string, maxBytes int64) ([]byte, error) {
-	payload, err := io.ReadAll(io.LimitReader(r, maxBytes+1))
+	lr := r
+	if maxBytes < math.MaxInt64 {
+		lr = io.LimitReader(r, maxBytes+1)
+	}
+	payload, err := io.ReadAll(lr)
 	if err != nil {
 		return nil, i18n.WrapS(ErrUnsafeArchive, err, i18n.KeyHostUpdaterArchiveInvalid, i18n.BoundStr("asset", entryName))
 	}

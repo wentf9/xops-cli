@@ -6,6 +6,7 @@ import (
 	jsonv2 "encoding/json/v2"
 	"errors"
 	"io"
+	"math"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -276,7 +277,11 @@ func (r *FileReconciler) readLockPendingOps(lf ports.LockedFile) ([]security.Ope
 	if _, err := lf.Seek(0, io.SeekStart); err != nil {
 		return nil, err
 	}
-	raw, err := io.ReadAll(io.LimitReader(lf, r.maxLockBytes+1))
+	lr := io.Reader(lf)
+	if r.maxLockBytes < math.MaxInt64 {
+		lr = io.LimitReader(lf, r.maxLockBytes+1)
+	}
+	raw, err := io.ReadAll(lr)
 	if err != nil {
 		return nil, err
 	}

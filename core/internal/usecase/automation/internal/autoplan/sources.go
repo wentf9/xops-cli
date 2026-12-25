@@ -6,6 +6,7 @@ import (
 	"io"
 	"io/fs"
 	"maps"
+	"math"
 
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
 	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
@@ -203,8 +204,12 @@ func (l LocalSourceLoader) readLocalSourceBounded(
 		if size > maxBytes {
 			return domi18n.EF(ports.ErrLimitExceeded, domi18n.KeyUCAutoLocalSourceLimit, domi18n.BoundStr("source", src.String()), domi18n.Int64("size", size), domi18n.Int64("limit", maxBytes))
 		}
+		lr := io.Reader(r)
+		if maxBytes < math.MaxInt64 {
+			lr = io.LimitReader(r, maxBytes+1)
+		}
 		var rErr error
-		data, rErr = io.ReadAll(io.LimitReader(r, maxBytes+1))
+		data, rErr = io.ReadAll(lr)
 		if rErr == nil && int64(len(data)) > maxBytes {
 			return domi18n.EF(
 				ports.ErrLimitExceeded,
