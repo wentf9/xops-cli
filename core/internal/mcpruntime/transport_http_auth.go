@@ -63,7 +63,7 @@ func appendUniqueCaseFold(base []string, extra string) []string {
 	if extra == "" {
 		return out
 	}
-	if slices.ContainsFunc(out, func(v string) bool { return strings.EqualFold(strings.TrimSpace(v), extra) }) {
+	if slices.ContainsFunc(out, func(v string) bool { return netaddr.EqualFoldASCII(strings.TrimSpace(v), extra) }) {
 		return out
 	}
 	return append(out, extra)
@@ -221,7 +221,7 @@ func (s *Server) validateAllowedHost(rawHost string) error {
 		return nil
 	}
 	if slices.ContainsFunc(s.allowedHosts, func(allowed string) bool {
-		return strings.EqualFold(strings.TrimSpace(allowed), rawHost) || strings.EqualFold(strings.TrimSpace(allowed), host)
+		return netaddr.EqualFoldASCII(strings.TrimSpace(allowed), rawHost) || netaddr.EqualFoldASCII(strings.TrimSpace(allowed), host)
 	}) {
 		return nil
 	}
@@ -240,7 +240,7 @@ func (s *Server) validateAllowedOrigin(origin string) error {
 		return nil
 	}
 	if slices.ContainsFunc(s.allowedOrigins, func(allowed string) bool {
-		return strings.EqualFold(strings.TrimSpace(allowed), origin)
+		return netaddr.EqualFoldASCII(strings.TrimSpace(allowed), origin)
 	}) {
 		return nil
 	}

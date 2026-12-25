@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/wentf9/xops-cli/core/domain/netaddr"
 	"github.com/wentf9/xops-cli/core/ports"
 	"github.com/wentf9/xops-cli/internal/i18n"
 )
@@ -103,12 +104,12 @@ func buildAllowedRedirectHosts(apiBaseURL string, extraHosts []string) []string 
 		"release-assets.githubusercontent.com",
 	}
 	if parsed, err := url.Parse(strings.TrimSpace(apiBaseURL)); err == nil {
-		if h := strings.ToLower(parsed.Hostname()); h != "" && !slices.Contains(hosts, h) {
+		if h := netaddr.ToLowerASCII(parsed.Hostname()); h != "" && !slices.Contains(hosts, h) {
 			hosts = append(hosts, h)
 		}
 	}
 	for _, raw := range extraHosts {
-		h := strings.ToLower(strings.TrimSpace(raw))
+		h := netaddr.ToLowerASCII(strings.TrimSpace(raw))
 		if h != "" && !slices.Contains(hosts, h) {
 			hosts = append(hosts, h)
 		}
@@ -120,10 +121,10 @@ func validateRedirect(req *http.Request, via []*http.Request, allowedHosts []str
 	if len(via) >= maxHTTPRedirects {
 		return i18n.EF(ErrInvalidRelease, i18n.KeyHostUpdaterRedirectBlocked, i18n.BoundStr("url", sanitizeURLForError(req.URL)))
 	}
-	if req.URL.User != nil || !strings.EqualFold(req.URL.Scheme, "https") {
+	if req.URL.User != nil || !netaddr.EqualFoldASCII(req.URL.Scheme, "https") {
 		return i18n.EF(ErrInvalidRelease, i18n.KeyHostUpdaterRedirectBlocked, i18n.BoundStr("url", sanitizeURLForError(req.URL)))
 	}
-	host := strings.ToLower(req.URL.Hostname())
+	host := netaddr.ToLowerASCII(req.URL.Hostname())
 	if !slices.Contains(allowedHosts, host) {
 		return i18n.EF(ErrInvalidRelease, i18n.KeyHostUpdaterRedirectBlocked, i18n.BoundStr("url", sanitizeURLForError(req.URL)))
 	}
@@ -138,11 +139,11 @@ func redirectLeftOriginHost(targetHost string, via []*http.Request) bool {
 		return false
 	}
 	originHost := via[0].URL.Host
-	if !strings.EqualFold(targetHost, originHost) {
+	if !netaddr.EqualFoldASCII(targetHost, originHost) {
 		return true
 	}
 	for _, prev := range via[1:] {
-		if !strings.EqualFold(prev.URL.Host, originHost) {
+		if !netaddr.EqualFoldASCII(prev.URL.Host, originHost) {
 			return true
 		}
 	}
@@ -214,7 +215,7 @@ func (u *Upgrader) downloadAsset(ctx context.Context, client *http.Client, relea
 			return nil, err
 		}
 		apiHost := apiBaseHost(u.apiBaseURL)
-		if apiHost == "" || !strings.EqualFold(parsedAssetURL.Host, apiHost) {
+		if apiHost == "" || !netaddr.EqualFoldASCII(parsedAssetURL.Host, apiHost) {
 			return nil, i18n.EF(ErrInvalidRelease, i18n.KeyHostUpdaterURLBlocked, i18n.BoundStr("url", sanitizeURLForError(parsedAssetURL)))
 		}
 		targetURL = assetURL
@@ -231,10 +232,10 @@ func parseAllowedHTTPSURL(rawURL string, allowedHosts []string) (*url.URL, error
 	if err != nil || parsed == nil {
 		return nil, i18n.EF(ErrInvalidRelease, i18n.KeyHostUpdaterURLBlocked, i18n.BoundStr("url", rawURL))
 	}
-	if parsed.User != nil || !strings.EqualFold(parsed.Scheme, "https") {
+	if parsed.User != nil || !netaddr.EqualFoldASCII(parsed.Scheme, "https") {
 		return nil, i18n.EF(ErrInvalidRelease, i18n.KeyHostUpdaterURLBlocked, i18n.BoundStr("url", sanitizeURLForError(parsed)))
 	}
-	host := strings.ToLower(parsed.Hostname())
+	host := netaddr.ToLowerASCII(parsed.Hostname())
 	if !slices.Contains(allowedHosts, host) {
 		return nil, i18n.EF(ErrInvalidRelease, i18n.KeyHostUpdaterURLBlocked, i18n.BoundStr("url", sanitizeURLForError(parsed)))
 	}
@@ -274,7 +275,7 @@ func (u *Upgrader) doBoundedGET(
 	if accept != "" {
 		req.Header.Set("Accept", accept)
 	}
-	if apiHost := apiBaseHost(u.apiBaseURL); token != "" && apiHost != "" && strings.EqualFold(parsed.Host, apiHost) {
+	if apiHost := apiBaseHost(u.apiBaseURL); token != "" && apiHost != "" && netaddr.EqualFoldASCII(parsed.Host, apiHost) {
 		req.Header.Set("Authorization", "Bearer "+token)
 	}
 	resp, err := client.Do(req)

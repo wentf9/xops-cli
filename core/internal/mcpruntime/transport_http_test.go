@@ -1081,3 +1081,42 @@ func assertHTTPServerClosePrecedesGateHalted(t *testing.T) {
 	srv.writeHTTPSessionCreateErr(recCreate, gate.ErrGateHalted)
 	check503Closed("writeHTTPSessionCreateErr", recCreate)
 }
+
+func TestHTTPAuth_RejectsUnicodeCaseFoldBypassOnLoopbackHostAndOrigin(t *testing.T) {
+	if err := validateHTTPBindPolicy("localho\u017ft:8080", false, false); !errors.Is(err, ErrNonLoopbackAddress) {
+		t.Fatalf("validateHTTPBindPolicy(localho\\u017ft:8080) = %v, want ErrNonLoopbackAddress", err)
+	}
+	if err := checkLoopbackHostName("localho\u017ft"); !errors.Is(err, ErrNonLoopbackAddress) {
+		t.Fatalf("checkLoopbackHostName(localho\\u017ft) = %v, want ErrNonLoopbackAddress", err)
+	}
+
+	s := &Server{
+		allowedHosts:   []string{"xops.example.com", "k8s.local"},
+		allowedOrigins: []string{"https://xops.example.com", "https://k8s.local"},
+		valid:          true,
+	}
+	for _, goodHost := range []string{"localhost", "LOCALHOST:8080", "XOPS.Example.COM", "K8S.LOCAL:8443"} {
+		if err := s.validateAllowedHost(goodHost); err != nil {
+			t.Fatalf("validateAllowedHost(%q) unexpected error: %v", goodHost, err)
+		}
+	}
+	for _, badHost := range []string{"localho\u017ft", "localho\u017ft:8080", "xop\u017f.example.com", "xop\u017f.example.com:8443", "\u212a8s.local"} {
+		if err := s.validateAllowedHost(badHost); err == nil {
+			t.Fatalf("validateAllowedHost(%q) succeeded, want Unicode case-fold rejection", badHost)
+		}
+	}
+	for _, goodOrigin := range []string{"http://localhost", "https://LOCALHOST:8443", "HTTPS://XOPS.EXAMPLE.COM", "https://K8S.LOCAL"} {
+		if err := s.validateAllowedOrigin(goodOrigin); err != nil {
+			t.Fatalf("validateAllowedOrigin(%q) unexpected error: %v", goodOrigin, err)
+		}
+	}
+	for _, badOrigin := range []string{"http://localho\u017ft", "https://localho\u017ft:8443", "https://xop\u017f.example.com", "https://\u212a8s.local"} {
+		if err := s.validateAllowedOrigin(badOrigin); err == nil {
+			t.Fatalf("validateAllowedOrigin(%q) succeeded, want Unicode case-fold rejection", badOrigin)
+		}
+	}
+	merged := appendUniqueCaseFold([]string{"https://xop\u017f.example.com"}, "https://xops.example.com")
+	if len(merged) != 2 {
+		t.Fatalf("appendUniqueCaseFold must not treat U+017F lookalike as duplicate of ASCII origin: %v", merged)
+	}
+}

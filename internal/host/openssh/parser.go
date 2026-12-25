@@ -182,7 +182,7 @@ func (st *loadState) parseLine(ctx context.Context, filePath string, lineNo int,
 		return configStmt{}, false, i18n.WrapS(ErrInvalidConfig, err, i18n.KeyHostOpenSSHLineError,
 			i18n.BoundStr("file", filePath), i18n.Int("line", lineNo))
 	}
-	switch strings.ToLower(key) {
+	switch netaddr.ToLowerASCII(key) {
 	case "host":
 		return parseHostStmt(filePath, lineNo, key, val)
 	case "match":

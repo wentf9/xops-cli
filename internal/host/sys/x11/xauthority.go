@@ -8,6 +8,7 @@ import (
 	"net/netip"
 	"strings"
 
+	"github.com/wentf9/xops-cli/core/domain/netaddr"
 	"github.com/wentf9/xops-cli/core/domain/pathalg"
 	"github.com/wentf9/xops-cli/core/domain/secret"
 	"github.com/wentf9/xops-cli/core/ports"
@@ -265,10 +266,10 @@ func scoreTCPXAuth(family uint16, addr []byte, disp Display, localHost string) i
 		return scoreTCPIPXAuth(family, addr, dispIP, localHost)
 	}
 	host := disp.Host()
-	if strings.EqualFold(host, "localhost") {
+	if netaddr.EqualFoldASCII(host, "localhost") {
 		return scoreTCPLocalhostXAuth(family, addr, localHost)
 	}
-	if family == xauthFamilyLocal && (string(addr) == host || (localHost != "" && strings.EqualFold(host, localHost) && string(addr) == localHost)) {
+	if family == xauthFamilyLocal && (string(addr) == host || (localHost != "" && netaddr.EqualFoldASCII(host, localHost) && string(addr) == localHost)) {
 		return 4
 	}
 	return 0

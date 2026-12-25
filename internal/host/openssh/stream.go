@@ -260,7 +260,7 @@ func newCanonicalizeOptionDiag(filePath string, lineNo int, directive string) St
 }
 
 func deprecatedCanonicalizeDirective(key string) (string, bool) {
-	switch strings.ToLower(key) {
+	switch netaddr.ToLowerASCII(key) {
 	case "canonicalizehostname":
 		return "CanonicalizeHostname", true
 	case "canonicaldomains":

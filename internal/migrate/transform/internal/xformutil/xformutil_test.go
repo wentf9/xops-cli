@@ -150,6 +150,17 @@ func assertProxyJumpAmbiguityIssues(t *testing.T, lookup xformutil.ProxyJumpLook
 	if _, iss := xformutil.RewriteProxyJumpChain("[2001:0db8::1]:22", lookup); len(iss) != 1 || iss[0].CanonicalHop != "[2001:db8::1]:22" || iss[0].CanonicalHost != "2001:db8::1" {
 		t.Fatalf("非规范 IPv6 歧义端点应携带规范去重字段: %+v", iss)
 	}
+	uniLookup := xformutil.ProxyJumpLookup{
+		Endpoints: []xformutil.LegacyNodeEndpoint{
+			{OldNodeID: "n_longs", NewNodeID: "n_longs", OldHostID: "h_longs", HostAddr: "xop\u017f.example.com", Port: 22, User: "root"},
+			{OldNodeID: "n_doti", NewNodeID: "n_doti", OldHostID: "h_doti", HostAddr: "ap\u0130.example.com", Port: 22, User: "root"},
+		},
+	}
+	for _, hop := range []string{"root@xops.example.com:22", "root@api.example.com:22"} {
+		if m, iss := xformutil.RewriteProxyJumpChain(hop, uniLookup); m != hop || len(iss) != 0 {
+			t.Fatalf("Unicode lookalike endpoint falsely matched %q: got=%q issues=%+v", hop, m, iss)
+		}
+	}
 }
 
 func TestConfigHelpers(t *testing.T) {

@@ -224,3 +224,15 @@ func TestXAuthorityCorruptAndOversizedFailClosed(t *testing.T) {
 		t.Fatalf("oversized .Xauthority error = %v, want ErrLimitExceeded", err)
 	}
 }
+
+func TestScoreTCPXAuth_RejectsUnicodeCaseFoldHost(t *testing.T) {
+	loop4 := netip.MustParseAddr("127.0.0.1").As4()
+	dispLongS := Display{kind: DisplayKindTCP, host: "localho\u017ft", valid: true}
+	if score := scoreTCPXAuth(xauthFamilyInternet, loop4[:], dispLongS, "workstation"); score != 0 {
+		t.Fatalf("scoreTCPXAuth(localho\\u017ft) = %d, want 0", score)
+	}
+	dispHostLongS := Display{kind: DisplayKindTCP, host: "xop\u017f", valid: true}
+	if score := scoreTCPXAuth(xauthFamilyLocal, []byte("xops"), dispHostLongS, "xops"); score != 0 {
+		t.Fatalf("scoreTCPXAuth(xop\\u017f vs localHost=xops) = %d, want 0", score)
+	}
+}

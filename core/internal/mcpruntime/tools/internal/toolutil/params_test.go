@@ -10,6 +10,7 @@ import (
 	"github.com/wentf9/xops-cli/core/domain/inventory"
 	"github.com/wentf9/xops-cli/core/domain/netaddr"
 	"github.com/wentf9/xops-cli/core/domain/option"
+	"github.com/wentf9/xops-cli/core/domain/pathalg"
 	"github.com/wentf9/xops-cli/core/domain/plan"
 	"github.com/wentf9/xops-cli/core/domain/security"
 	"github.com/wentf9/xops-cli/core/internal/gate"
@@ -129,5 +130,16 @@ func TestBuildTunnelTTLExpireGateRequest_NeverFallsBackToHostApprover(t *testing
 	}
 	if hostTTY.PromptCount() != 0 {
 		t.Fatalf("MCP 后台 TTL 回收请求绝不得回落宿主 TTY Approver: promptCount=%d", hostTTY.PromptCount())
+	}
+}
+
+func TestEnforceMCPForwardPolicy_RejectsUnicodeLocalhostLookalike(t *testing.T) {
+	spec, err := ports.NewForwardSpec(ports.ForwardLocal, "localho\u017ft:8080", "10.0.0.1:80")
+	if err != nil {
+		t.Fatalf("NewForwardSpec: %v", err)
+	}
+	noneDir := algebraic.None[pathalg.LocalDir]()
+	if _, err := toolutil.EnforceMCPForwardPolicy(spec, false, noneDir, noneDir); !errors.Is(err, gate.ErrAuthorizationDenied) {
+		t.Fatalf("EnforceMCPForwardPolicy(localho\\u017ft:8080) = %v, want ErrAuthorizationDenied", err)
 	}
 }

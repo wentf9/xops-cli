@@ -4,6 +4,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/wentf9/xops-cli/core/domain/netaddr"
 	"github.com/wentf9/xops-cli/core/domain/option"
 	"github.com/wentf9/xops-cli/internal/i18n"
 )
@@ -51,12 +52,12 @@ func isUnconditionalHostStmt(stmt configStmt) bool {
 
 func isUnconditionalMatchAllStmt(stmt configStmt) bool {
 	return stmt.matchCanonical == matchCanonicalNone && !stmt.matchFinal &&
-		len(stmt.patterns) == 1 && strings.EqualFold(stmt.patterns[0], "all")
+		len(stmt.patterns) == 1 && netaddr.EqualFoldASCII(stmt.patterns[0], "all")
 }
 
 func appendHostAliases(stmt configStmt, seen map[string]bool, out *[]aliasCandidate) {
 	for _, pat := range stmt.patterns {
-		if pat == "" || strings.HasPrefix(pat, "!") || hasGlobMeta(pat) || strings.EqualFold(pat, "none") || seen[pat] {
+		if pat == "" || strings.HasPrefix(pat, "!") || hasGlobMeta(pat) || netaddr.EqualFoldASCII(pat, "none") || seen[pat] {
 			continue
 		}
 		orig, err := option.ParseOriginalHost(pat)
@@ -239,7 +240,7 @@ func parseMatchKeyword(rawTok string) (kw string, negated bool, inlineVal string
 		rawTok = rawTok[1:]
 	}
 	kw, inlineVal, hasEq = strings.Cut(rawTok, "=")
-	return strings.ToLower(kw), negated, inlineVal, hasEq
+	return netaddr.ToLowerASCII(kw), negated, inlineVal, hasEq
 }
 
 func (ec *evalContext) evalMatchCriteria(tokens []string) bool {
@@ -317,9 +318,9 @@ func (ec *evalContext) evalSingleCriterion(kw, arg string) criterionResult {
 	switch kw {
 	case "host":
 		// OpenSSH match_cfg_line 对 Match host/originalhost 大小写不敏感（与 user 不同），且需对称规范化裸 IPv6。
-		return criterionFromBool(matchHostPatternList(strings.ToLower(ec.currentEffectiveHost()), canonicalizeLowerHostPatterns(pats)))
+		return criterionFromBool(matchHostPatternList(netaddr.ToLowerASCII(ec.currentEffectiveHost()), canonicalizeLowerHostPatterns(pats)))
 	case "originalhost":
-		return criterionFromBool(matchHostPatternList(strings.ToLower(ec.target.String()), canonicalizeLowerHostPatterns(pats)))
+		return criterionFromBool(matchHostPatternList(netaddr.ToLowerASCII(ec.target.String()), canonicalizeLowerHostPatterns(pats)))
 	case "user":
 		u := ec.currentEffectiveUser()
 		if u == "" {
@@ -339,7 +340,7 @@ func (ec *evalContext) evalSingleCriterion(kw, arg string) criterionResult {
 func canonicalizeLowerHostPatterns(in []string) []string {
 	out := make([]string, len(in))
 	for i, s := range in {
-		out[i] = strings.ToLower(canonicalizeHostIPv6Pattern(s))
+		out[i] = netaddr.ToLowerASCII(canonicalizeHostIPv6Pattern(s))
 	}
 	return out
 }

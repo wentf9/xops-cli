@@ -143,7 +143,7 @@ func validateLocalTCPBindWithMode(raw string, mode option.GatewayPortsMode) (lis
 		if !clientSpecified {
 			return net.JoinHostPort("127.0.0.1", portStr), true, nil
 		}
-		return net.JoinHostPort(host, portStr), strings.EqualFold(host, "localhost"), nil
+		return net.JoinHostPort(host, portStr), netaddr.EqualFoldASCII(host, "localhost"), nil
 	default:
 		return "", false, domi18n.EF(ports.ErrInvalidArgument, domi18n.KeyCommonFieldInvalid,
 			domi18n.Str("field", "gateway_ports"), domi18n.Str("value", mode.String()))

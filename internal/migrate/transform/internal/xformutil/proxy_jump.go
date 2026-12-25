@@ -290,7 +290,7 @@ func endpointMatchesHop(ep LegacyNodeEndpoint, hopUser, hopHost string, hopPort 
 }
 
 func canonicalHostMatches(addrA, addrB string) bool {
-	if strings.EqualFold(addrA, addrB) {
+	if netaddr.EqualFoldASCII(addrA, addrB) {
 		return true
 	}
 	return normalizeCanonicalHostText(addrA) == normalizeCanonicalHostText(addrB)
@@ -299,7 +299,7 @@ func canonicalHostMatches(addrA, addrB string) bool {
 func normalizeCanonicalHostText(raw string) string {
 	ch, err := netaddr.ParseCanonicalHost(raw)
 	if err != nil {
-		return strings.ToLower(strings.TrimSpace(raw))
+		return netaddr.ToLowerASCII(strings.TrimSpace(raw))
 	}
 	return ch.String()
 }

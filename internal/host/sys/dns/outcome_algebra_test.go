@@ -302,3 +302,17 @@ func TestLookupSSHFPSystemFallback_NXDOMAINVsNOERROR_RealUDP(t *testing.T) {
 		t.Fatalf("主层 HardError + 系统 NOERROR 必须采纳系统应答，实际=%+v", mergedNO)
 	}
 }
+
+func TestDNSWire_RejectsUnicodeToLowerFoldingInLabels(t *testing.T) {
+	for _, badName := range []string{"g\u0130thub.com", "\u212a8s.example.com"} {
+		if _, err := encodeDNSName(badName); !errors.Is(err, ports.ErrInvalidArgument) {
+			t.Fatalf("encodeDNSName(%q) = %v, want ErrInvalidArgument", badName, err)
+		}
+	}
+	for _, wireLabel := range []string{"g\u0130thub", "\u212a8s"} {
+		raw := append([]byte{byte(len(wireLabel))}, []byte(wireLabel)...)
+		if _, _, err := readDNSLabel(raw, 0, raw[0]); !errors.Is(err, ports.ErrCorruptData) {
+			t.Fatalf("readDNSLabel(%q) = %v, want ErrCorruptData", wireLabel, err)
+		}
+	}
+}

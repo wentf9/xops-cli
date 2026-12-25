@@ -208,3 +208,33 @@ func TestReviewRegressionsParserGlobAliasAndStream(t *testing.T) {
 		}
 	}
 }
+
+func TestMatchHost_ASCIIOnlyCaseFolding(t *testing.T) {
+	cfg := "Host api.internal\n  HostName api.internal\nHost k8s.local\n  HostName k8s.local\nMatch host ap\u0130.internal,\u212a8s.local\n  Port 2299\n"
+	parsed, err := openssh.ParseConfigStream("unicode_match.conf", []byte(cfg), algebraic.None[ports.LocalIdentityInfo]())
+	if err != nil {
+		t.Fatalf("ParseConfigStream: %v", err)
+	}
+	for _, host := range []string{"api.internal", "k8s.local"} {
+		h := mustFindParsedHost(t, parsed.Hosts, host)
+		if port, ok := h.Layer().Port().Get(); ok && port == 2299 {
+			t.Fatalf("Match host Unicode lookalike falsely matched ASCII target %q (Port=%d)", host, port)
+		}
+	}
+
+	dir := t.TempDir()
+	writeTestFile(t, filepath.Join(dir, "extra.conf"), "Host included-host\n  HostName 192.0.2.55\n")
+	cfgFile := filepath.Join(dir, "config")
+	writeTestFile(t, cfgFile, "\u0130nclude extra.conf\ncanon\u0130calizehostname yes\nHost app\n  HostName 192.0.2.1\n")
+	fileRes := parseTestFile(t, cfgFile, true)
+	for _, h := range fileRes.Hosts {
+		if h.Alias() == "included-host" {
+			t.Fatal("Unicode \\u0130nclude must not trigger OpenSSH Include file expansion")
+		}
+	}
+	for _, d := range fileRes.Diagnostics {
+		if d.Code == "canonicalize_option_ignored" {
+			t.Fatalf("Unicode canon\\u0130calizehostname must not match CanonicalizeHostname directive: %+v", d)
+		}
+	}
+}

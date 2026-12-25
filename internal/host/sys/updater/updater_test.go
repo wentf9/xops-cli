@@ -1250,3 +1250,40 @@ func assertGitDescribeDevGuardAndOverrides(t *testing.T, ctx context.Context) {
 		}
 	})
 }
+
+func TestUpdater_RejectsUnicodeCaseFoldHostAndSchemeBypass(t *testing.T) {
+	allowed := buildAllowedRedirectHosts("https://xops.example.com", []string{"k8s.local"})
+	for _, badURL := range []string{
+		"https://g\u0130thub.com/owner/repo",
+		"https://ap\u0130.github.com/repos/owner/repo",
+		"https://objects.g\u0130thubusercontent.com/asset",
+		"https://\u212a8s.local/asset",
+	} {
+		if _, err := parseAllowedHTTPSURL(badURL, allowed); !errors.Is(err, ErrInvalidRelease) {
+			t.Fatalf("parseAllowedHTTPSURL(%q) = %v, want ErrInvalidRelease", badURL, err)
+		}
+		u, err := url.Parse(badURL)
+		if err != nil {
+			t.Fatalf("url.Parse(%q): %v", badURL, err)
+		}
+		req := &http.Request{URL: u, Header: make(http.Header)}
+		if err := validateRedirect(req, nil, allowed); !errors.Is(err, ErrInvalidRelease) {
+			t.Fatalf("validateRedirect(%q) = %v, want ErrInvalidRelease", badURL, err)
+		}
+	}
+	badSchemeReq := &http.Request{
+		URL:    &url.URL{Scheme: "http\u017f", Host: "github.com", Path: "/x"},
+		Header: make(http.Header),
+	}
+	if err := validateRedirect(badSchemeReq, nil, allowed); !errors.Is(err, ErrInvalidRelease) {
+		t.Fatalf("validateRedirect(http\\u017f) = %v, want ErrInvalidRelease", err)
+	}
+	originReq := &http.Request{URL: &url.URL{Scheme: "https", Host: "xops.example.com"}}
+	if !redirectLeftOriginHost("xop\u017f.example.com", []*http.Request{originReq}) {
+		t.Fatal("redirectLeftOriginHost must treat U+017F lookalike as cross-origin")
+	}
+	originKReq := &http.Request{URL: &url.URL{Scheme: "https", Host: "k8s.local"}}
+	if !redirectLeftOriginHost("\u212a8s.local", []*http.Request{originKReq}) {
+		t.Fatal("redirectLeftOriginHost must treat U+212A Kelvin lookalike as cross-origin")
+	}
+}

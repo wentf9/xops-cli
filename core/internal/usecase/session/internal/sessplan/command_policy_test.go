@@ -8,7 +8,9 @@ import (
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
 	"github.com/wentf9/xops-cli/core/domain/execution"
 	"github.com/wentf9/xops-cli/core/domain/pathalg"
+	"github.com/wentf9/xops-cli/core/domain/security"
 	"github.com/wentf9/xops-cli/core/internal/usecase/session/internal/sessplan"
+	"github.com/wentf9/xops-cli/core/ports"
 )
 
 func mustLaunchProfile(t *testing.T, d execution.LaunchDialect, interp execution.Interpreter, login execution.LoginMode) execution.LaunchProfile {
@@ -184,5 +186,23 @@ func TestResolveEffectiveCommand_ScriptIncompatibleOuterDialectFailClosed(t *tes
 	var invalidProf execution.LaunchProfile
 	if _, err := sessplan.ResolveEffectiveCommand(base, none, algebraic.Some(invalidProf), none); !errors.Is(err, sessplan.ErrInvalidRequest) {
 		t.Fatalf("无效零值 Node LaunchProfile 期望 ErrInvalidRequest，实际=%v", err)
+	}
+}
+
+func TestDefaultForwardRisk_UnicodeLocalhostLookalikeIsDangerous(t *testing.T) {
+	defOpts := ports.DefaultForwardBindOptions()
+	asciiSpec, err := ports.NewForwardSpec(ports.ForwardLocal, "LOCALHOST:8080", "10.0.0.1:80")
+	if err != nil {
+		t.Fatalf("NewForwardSpec(LOCALHOST): %v", err)
+	}
+	if got := sessplan.DefaultForwardRisk(asciiSpec, defOpts); got != security.RiskModerate {
+		t.Fatalf("DefaultForwardRisk(LOCALHOST:8080) = %v, want RiskModerate", got)
+	}
+	uniSpec, err := ports.NewForwardSpec(ports.ForwardLocal, "localho\u017ft:8080", "10.0.0.1:80")
+	if err != nil {
+		t.Fatalf("NewForwardSpec(localho\\u017ft): %v", err)
+	}
+	if got := sessplan.DefaultForwardRisk(uniSpec, defOpts); got != security.RiskDangerous {
+		t.Fatalf("DefaultForwardRisk(localho\\u017ft:8080) = %v, want RiskDangerous", got)
 	}
 }

@@ -81,7 +81,7 @@ func parseServerScheme(raw string) (TransportKind, string, error) {
 	if !hasScheme {
 		return TransportUDP, raw, nil
 	}
-	switch strings.ToLower(scheme) {
+	switch netaddr.ToLowerASCII(scheme) {
 	case "udp":
 		return TransportUDP, rest, nil
 	case "tcp":

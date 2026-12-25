@@ -195,3 +195,17 @@ func TestValidateRemoteTCPBind_NormalizesWildcard(t *testing.T) {
 		t.Fatalf("validateRemoteTCPBind(*:9090) = (%q, %v), want (\":9090\", nil)", got, err)
 	}
 }
+
+func TestValidateLocalTCPBind_RejectsUnicodeLocalhostFold(t *testing.T) {
+	if _, _, err := validateLocalTCPBindWithMode("localho\u017ft:8080", option.GatewayPortsNo); !errors.Is(err, ports.ErrPermissionDenied) {
+		t.Fatalf("GatewayPortsNo(localho\\u017ft:8080) = %v, want ErrPermissionDenied", err)
+	}
+	_, reqLoopASCII, err := validateLocalTCPBindWithMode("LOCALHOST:8080", option.GatewayPortsClientSpecified)
+	if err != nil || !reqLoopASCII {
+		t.Fatalf("GatewayPortsClientSpecified(LOCALHOST:8080) = (reqLoop=%v, err=%v), want (true, nil)", reqLoopASCII, err)
+	}
+	_, reqLoopUnicode, err := validateLocalTCPBindWithMode("localho\u017ft:8080", option.GatewayPortsClientSpecified)
+	if err != nil || reqLoopUnicode {
+		t.Fatalf("GatewayPortsClientSpecified(localho\\u017ft:8080) must not match ASCII localhost: reqLoop=%v err=%v", reqLoopUnicode, err)
+	}
+}

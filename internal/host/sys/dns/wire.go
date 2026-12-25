@@ -5,6 +5,7 @@ import (
 	"net/netip"
 	"strings"
 
+	"github.com/wentf9/xops-cli/core/domain/netaddr"
 	"github.com/wentf9/xops-cli/core/ports"
 	"github.com/wentf9/xops-cli/internal/i18n"
 )
@@ -80,7 +81,7 @@ func buildDNSQuery(txid uint16, qname string, qtype uint16, withEDNS0 bool) ([]b
 }
 
 func encodeDNSName(name string) ([]byte, error) {
-	trimmed := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(name)), ".")
+	trimmed := strings.TrimSuffix(netaddr.ToLowerASCII(strings.TrimSpace(name)), ".")
 	if trimmed == "" || len(trimmed) > 253 {
 		return nil, i18n.EF(ports.ErrInvalidArgument, i18n.KeyHostSSHFPInvalidDNSName)
 	}
@@ -156,7 +157,7 @@ func verifyDNSQuestion(raw []byte, off, qdCount, anCount int, rcode uint16, want
 	}
 	qtype := binary.BigEndian.Uint16(raw[next : next+2])
 	qclass := binary.BigEndian.Uint16(raw[next+2 : next+4])
-	want := strings.ToLower(strings.TrimSuffix(wantQName, "."))
+	want := netaddr.ToLowerASCII(strings.TrimSuffix(wantQName, "."))
 	if gotName != want || qtype != wantQType || qclass != dnsClassIN {
 		return 0, i18n.EF(ports.ErrCorruptData, i18n.KeyHostSSHFPDNSQuestionMismatch, i18n.BoundStr("name", gotName), i18n.Int("qtype", int(qtype)), i18n.Int("qclass", int(qclass)))
 	}
@@ -378,7 +379,7 @@ func readDNSLabel(raw []byte, cur int, length byte) (string, int, error) {
 	if cur+1+n > len(raw) {
 		return "", 0, i18n.EF(ports.ErrCorruptData, i18n.KeyHostSSHFPDNSWireMalformed)
 	}
-	label := strings.ToLower(string(raw[cur+1 : cur+1+n]))
+	label := netaddr.ToLowerASCII(string(raw[cur+1 : cur+1+n]))
 	if !isSafeDNSLabel(label) {
 		return "", 0, i18n.EF(ports.ErrCorruptData, i18n.KeyHostSSHFPDNSWireMalformed)
 	}
@@ -400,7 +401,7 @@ func isSafeDNSLabel(s string) bool {
 }
 
 func extractIPsFromAnswers(answers []parsedDNSRecord, qname string, qtype uint16) ([]netip.Addr, string, error) {
-	target := strings.ToLower(strings.TrimSuffix(qname, "."))
+	target := netaddr.ToLowerASCII(strings.TrimSuffix(qname, "."))
 	visited := make(map[string]bool, 4)
 	cur := target
 	var terminalCNAME string
@@ -432,7 +433,7 @@ func scanAnswersForName(answers []parsedDNSRecord, name string, qtype uint16) ([
 		if addr, ok := decodeAnswerIP(rec, qtype); ok {
 			out = append(out, addr)
 		} else if rec.rtype == dnsTypeCNAME && nextCNAME == "" && len(rec.rdata) > 0 {
-			nextCNAME = strings.ToLower(strings.TrimSuffix(string(rec.rdata), "."))
+			nextCNAME = netaddr.ToLowerASCII(strings.TrimSuffix(string(rec.rdata), "."))
 		}
 	}
 	return out, nextCNAME
@@ -449,17 +450,17 @@ func decodeAnswerIP(rec parsedDNSRecord, qtype uint16) (netip.Addr, bool) {
 }
 
 func extractFirstCNAME(answers []parsedDNSRecord, qname string) string {
-	target := strings.ToLower(strings.TrimSuffix(qname, "."))
+	target := netaddr.ToLowerASCII(strings.TrimSuffix(qname, "."))
 	for _, rec := range answers {
 		if rec.class == dnsClassIN && rec.rtype == dnsTypeCNAME && rec.name == target && len(rec.rdata) > 0 {
-			return strings.ToLower(strings.TrimSuffix(string(rec.rdata), "."))
+			return netaddr.ToLowerASCII(strings.TrimSuffix(string(rec.rdata), "."))
 		}
 	}
 	return ""
 }
 
 func extractSSHFPFromAnswers(answers []parsedDNSRecord, qname string, authenticated bool) ([]ports.SSHFPRecord, string) {
-	target := strings.ToLower(strings.TrimSuffix(qname, "."))
+	target := netaddr.ToLowerASCII(strings.TrimSuffix(qname, "."))
 	var out []ports.SSHFPRecord
 	var nextCNAME string
 	for _, rec := range answers {
@@ -467,7 +468,7 @@ func extractSSHFPFromAnswers(answers []parsedDNSRecord, qname string, authentica
 			continue
 		}
 		if rec.rtype == dnsTypeCNAME && nextCNAME == "" && len(rec.rdata) > 0 {
-			nextCNAME = strings.ToLower(strings.TrimSuffix(string(rec.rdata), "."))
+			nextCNAME = netaddr.ToLowerASCII(strings.TrimSuffix(string(rec.rdata), "."))
 			continue
 		}
 		if rec.rtype != dnsTypeSSHFP || len(rec.rdata) <= 2 {

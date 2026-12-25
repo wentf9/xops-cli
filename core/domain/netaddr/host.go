@@ -58,6 +58,9 @@ func CanonicalHostFromAddr(addr netip.Addr) (CanonicalHost, error) {
 	if !addr.IsValid() {
 		return CanonicalHost{}, domi18n.EF(ErrInvalidHost, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "ip"))
 	}
+	if addr.Is4In6() && addr.Zone() != "" {
+		return CanonicalHost{}, domi18n.WrapSentinel(ErrInvalidHost, domi18n.EF(ErrInvalidZone, domi18n.KeyCommonFieldInvalid, domi18n.Str("field", "zone"), domi18n.BoundStr("value", addr.Zone())))
+	}
 	if err := ValidateIPv6Zone(addr.Zone()); err != nil {
 		return CanonicalHost{}, domi18n.WrapSentinel(ErrInvalidHost, err)
 	}

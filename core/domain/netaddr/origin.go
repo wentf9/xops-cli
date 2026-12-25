@@ -68,22 +68,44 @@ func IsLoopbackAddr(addr netip.Addr) bool {
 	return addr.IsValid() && addr.Zone() == "" && addr.Unmap().IsLoopback()
 }
 
-func ValidateLoopbackBindHost(host string) error {
-	if host == "" || HasForbiddenTextChar(host) {
-		return domi18n.EF(ErrInvalidHost, domi18n.KeyCommonFieldInvalid, domi18n.Str("field", "bind_host"), domi18n.BoundStr("value", host))
+// EqualFoldASCII reports whether a and b are equal under strict ASCII case-folding ('A'..'Z' <-> 'a'..'z').
+// Unlike strings.EqualFold, non-ASCII code points (e.g. U+017F 'ſ', U+212A 'K') never fold to ASCII letters.
+func EqualFoldASCII(a, b string) bool {
+	if len(a) != len(b) {
+		return false
 	}
-	if strings.EqualFold(host, "localhost") {
-		return nil
-	}
-	raw, wantV6 := host, false
-	if strings.HasPrefix(raw, "[") || strings.HasSuffix(raw, "]") {
-		if len(raw) < 3 || raw[0] != '[' || raw[len(raw)-1] != ']' {
-			return domi18n.EF(ErrInvalidHost, domi18n.KeyCommonFieldInvalid, domi18n.Str("field", "bind_host"), domi18n.BoundStr("value", host))
+	for i := range len(a) {
+		if lowerASCIIByte(a[i]) != lowerASCIIByte(b[i]) {
+			return false
 		}
-		raw, wantV6 = raw[1:len(raw)-1], true
 	}
-	addr, err := netip.ParseAddr(raw)
-	if err != nil || (wantV6 && !addr.Is6()) || !IsLoopbackAddr(addr) {
+	return true
+}
+
+// ToLowerASCII lowercases only ASCII bytes 'A'..'Z', leaving all other bytes (including UTF-8 sequences) untouched.
+// Unlike strings.ToLower, non-ASCII code points (e.g. U+0130 'İ', U+212A 'K') never fold into ASCII letters.
+func ToLowerASCII(s string) string {
+	for i := range len(s) {
+		if s[i] >= 'A' && s[i] <= 'Z' {
+			buf := []byte(s)
+			for j := i; j < len(buf); j++ {
+				buf[j] = lowerASCIIByte(buf[j])
+			}
+			return string(buf)
+		}
+	}
+	return s
+}
+
+func lowerASCIIByte(b byte) byte {
+	if b >= 'A' && b <= 'Z' {
+		return b + ('a' - 'A')
+	}
+	return b
+}
+
+func ValidateLoopbackBindHost(host string) error {
+	if !IsLoopbackBindHost(host) {
 		return domi18n.EF(ErrInvalidHost, domi18n.KeyCommonFieldInvalid, domi18n.Str("field", "bind_host"), domi18n.BoundStr("value", host))
 	}
 	return nil
@@ -93,7 +115,7 @@ func IsLoopbackBindHost(host string) bool {
 	if host == "" || HasForbiddenTextChar(host) {
 		return false
 	}
-	if strings.EqualFold(host, "localhost") {
+	if EqualFoldASCII(host, "localhost") {
 		return true
 	}
 	raw, wantV6 := host, false
@@ -112,10 +134,10 @@ func invalidOriginErr(raw string) error {
 }
 
 func cutHTTPOriginScheme(raw string) (scheme, rest string, ok bool) {
-	if len(raw) >= 8 && strings.EqualFold(raw[:8], "https://") {
+	if len(raw) >= 8 && EqualFoldASCII(raw[:8], "https://") {
 		return "https", raw[8:], true
 	}
-	if len(raw) >= 7 && strings.EqualFold(raw[:7], "http://") {
+	if len(raw) >= 7 && EqualFoldASCII(raw[:7], "http://") {
 		return "http", raw[7:], true
 	}
 	return "", "", false
@@ -198,8 +220,12 @@ func validateListenPort(portPart, raw string) error {
 	return nil
 }
 
+// maxNoZoneIPLen is the maximum byte length of any valid no-zone IPv4 or IPv6 literal
+// ("0000:0000:0000:0000:0000:ffff:255.255.255.255" = 45 bytes), bounding parsePureIPv6 allocations to O(1).
+const maxNoZoneIPLen = 45
+
 func parsePureNoZoneIP(raw string) (netip.Addr, bool) {
-	if raw == "" || strings.ContainsRune(raw, '%') {
+	if raw == "" || len(raw) > maxNoZoneIPLen || strings.ContainsRune(raw, '%') {
 		return netip.Addr{}, false
 	}
 	if strings.ContainsRune(raw, ':') {

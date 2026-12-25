@@ -98,6 +98,10 @@ func TestCanonicalHostIPv4MappedAddrAndRejections(t *testing.T) {
 	if _, err := CanonicalHostFromAddr(badZoneAddr); !errors.Is(err, ErrInvalidHost) || !errors.Is(err, ErrInvalidZone) {
 		t.Fatalf("非法区段 Addr 错误 = %v, 期望同时匹配 ErrInvalidHost 与 ErrInvalidZone", err)
 	}
+	zoned4In6Addr := netip.MustParseAddr("::ffff:127.0.0.1%eth0")
+	if _, err := CanonicalHostFromAddr(zoned4In6Addr); !errors.Is(err, ErrInvalidHost) || !errors.Is(err, ErrInvalidZone) {
+		t.Fatalf("带区段 4-in-6 Addr 错误 = %v, 期望同时匹配 ErrInvalidHost 与 ErrInvalidZone", err)
+	}
 
 	badHosts := []string{
 		"", " ", " example.com", "example.com ", "exam ple.com",
@@ -110,6 +114,7 @@ func TestCanonicalHostIPv4MappedAddrAndRejections(t *testing.T) {
 		"fe80::1%-oProxyCommand=x", "fe80::1%eth0;id", "fe80::1%eth0$x",
 		"fe80::1%eth0\u200b", "fe80::1%eth0\u202e", "fe80::1%eth0\ufeff",
 		"fe80::1%.eth0", "fe80::1%eth0.",
+		"::ffff:127.0.0.1%eth0", "[::ffff:127.0.0.1%eth0]", "::ffff:192.0.2.1%lo0",
 		".example.com", "example.com.", "a..b.com", "-bad.com", "bad-.com",
 		"a.-b.com", "a.b-.com", "under_score.com",
 		"999.999.999.999", "127.1", "192.168.1.256", "0177.0.0.1", "2130706433", "12345", "host.123",

@@ -62,6 +62,7 @@ func TestParseServerSpec_AllTransportsAndSecurityGuards(t *testing.T) {
 		"udp://10.0.0.53/path", "tcp://10.0.0.53#example.com",
 		"tls://1.1.1.1#", "tls://1.1.1.1#1.1.1.1", "tls://1.1.1.1#*.example.com",
 		"10.0.0.53\n", "[::1", "[10.0.0.1]:53", "ftp://1.1.1.1",
+		"http\u017f://1.1.1.1/dns-query", "tl\u017f://1.1.1.1:853",
 	}
 	for _, raw := range invalid {
 		if _, err := domdns.ParseServerSpec(raw); !errors.Is(err, domdns.ErrInvalidServer) {
