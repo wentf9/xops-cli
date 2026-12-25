@@ -31,8 +31,8 @@ func CheckGuardrailRenamePolicy(
 	pol := guard.Baseline.Policy()
 	overrides, base := pol.NodeOverrides(), pol.ApprovalThreshold()
 	profile := guard.Baseline.Profile()
-	strictAgent := profile == gate.PolicyProfileStrictAgent || !profile.IsValid()
-	enforcesApproval := profile.EnforcesGuardrailThresholds() || !profile.IsValid()
+	strictAgent := guard.IsStrictAgentOrMCP()
+	enforcesApproval := strictAgent || profile.EnforcesGuardrailThresholds()
 	baselineRank := guard.Baseline.BaselineRank()
 	authRisk := guard.Baseline.Risk()
 	out := make(map[inventory.NodeID][]domi18n.Message)
@@ -102,7 +102,7 @@ func CheckAffectedNodeIDsGuard(ids []inventory.NodeID, guard GuardInput) error {
 	for i, id := range ids {
 		raw[i] = id.String()
 	}
-	return guard.Baseline.CheckEffectNodes(raw...)
+	return checkAffectedRawNodeIDsGuard(raw, guard)
 }
 
 func CheckAffectedNodesMutationGuard(affected []inventory.Node, guard GuardInput) error {
@@ -113,7 +113,149 @@ func CheckAffectedNodesMutationGuard(affected []inventory.Node, guard GuardInput
 	for i, n := range affected {
 		raw[i] = n.ID().String()
 	}
-	return guard.Baseline.CheckEffectNodes(raw...)
+	return checkAffectedRawNodeIDsGuard(raw, guard)
+}
+
+func checkAffectedRawNodeIDsGuard(raw []string, guard GuardInput) error {
+	if err := guard.Baseline.CheckEffectNodes(raw...); err != nil {
+		return err
+	}
+	if guard.MCPSandbox && !guard.Baseline.Profile().EnforcesGuardrailThresholds() {
+		return checkMCPSandboxBatchThreshold(raw, guard.Baseline)
+	}
+	return nil
+}
+
+func checkMCPSandboxBatchThreshold(raw []string, b gate.AuthorizedBaseline) error {
+	unique := dedupSortedStrings(raw)
+	if len(unique) == 0 {
+		return nil
+	}
+	pol := b.Policy()
+	batchRank := decisionStrictnessRank(pol.NodeOverrides().EvaluateBatch(pol.ApprovalThreshold(), b.Risk(), unique...))
+	if batchRank >= 3 {
+		return domi18n.WrapSentinel(gate.ErrAuthorizationDenied, domi18n.EF(gate.ErrScopeEscalated, domi18n.KeyGateReasonNodeOverrideDeny))
+	}
+	if batchRank > b.BaselineRank() {
+		return domi18n.EF(gate.ErrScopeEscalated, domi18n.KeyGateReasonNodeOverrideAppr)
+	}
+	return nil
+}
+
+func buildReverseProxyJumpAdj(g inventory.Graph) map[inventory.NodeID][]inventory.NodeID {
+	nodes := g.Nodes()
+	nameToID := make(map[string]inventory.NodeID, len(nodes)*2)
+	for _, n := range nodes {
+		nameToID[n.ID().String()] = n.ID()
+		for _, a := range n.Aliases() {
+			nameToID[a.String()] = n.ID()
+		}
+	}
+	rev := make(map[inventory.NodeID][]inventory.NodeID)
+	for _, n := range nodes {
+		for _, hop := range invresolve.ProxyJumpHopHosts(g.EffectiveNodeProxy(n)) {
+			if tgt, ok := nameToID[hop]; ok {
+				rev[tgt] = append(rev[tgt], n.ID())
+			}
+		}
+	}
+	return rev
+}
+
+func expandDownstreamProxyJumpNodeIDs(g inventory.Graph, seed []inventory.NodeID) []inventory.NodeID {
+	if len(seed) == 0 {
+		return nil
+	}
+	visited := make(map[inventory.NodeID]bool, len(seed))
+	queue := make([]inventory.NodeID, 0, len(seed))
+	for _, id := range seed {
+		if id.IsValid() && !visited[id] {
+			visited[id] = true
+			queue = append(queue, id)
+		}
+	}
+	if len(queue) == 0 {
+		return nil
+	}
+	rev := buildReverseProxyJumpAdj(g)
+	for len(queue) > 0 {
+		cur := queue[0]
+		queue = queue[1:]
+		for _, downstream := range rev[cur] {
+			if !visited[downstream] {
+				visited[downstream] = true
+				queue = append(queue, downstream)
+			}
+		}
+	}
+	out := make([]inventory.NodeID, 0, len(visited))
+	for id := range visited {
+		out = append(out, id)
+	}
+	return sortDedupNodeIDs(out)
+}
+
+func expandDownstreamProxyJumpNodes(g inventory.Graph, seed []inventory.Node) []inventory.NodeID {
+	if len(seed) == 0 {
+		return nil
+	}
+	ids := make([]inventory.NodeID, len(seed))
+	for i, n := range seed {
+		ids[i] = n.ID()
+	}
+	return expandDownstreamProxyJumpNodeIDs(g, ids)
+}
+
+func strictlyDownstreamProxyJumpNodeIDs(g inventory.Graph, seed ...inventory.NodeID) []inventory.NodeID {
+	if len(seed) == 0 {
+		return nil
+	}
+	seedSet := make(map[inventory.NodeID]bool, len(seed))
+	queue := make([]inventory.NodeID, 0, len(seed))
+	for _, id := range seed {
+		if id.IsValid() && !seedSet[id] {
+			seedSet[id] = true
+			queue = append(queue, id)
+		}
+	}
+	if len(queue) == 0 {
+		return nil
+	}
+	rev := buildReverseProxyJumpAdj(g)
+	visited := make(map[inventory.NodeID]bool)
+	for len(queue) > 0 {
+		cur := queue[0]
+		queue = queue[1:]
+		for _, downstream := range rev[cur] {
+			if !visited[downstream] {
+				visited[downstream] = true
+				queue = append(queue, downstream)
+			}
+		}
+	}
+	var out []inventory.NodeID
+	for id := range visited {
+		if !seedSet[id] {
+			out = append(out, id)
+		}
+	}
+	return sortDedupNodeIDs(out)
+}
+
+func collectAliasCascadeAffectedNodeIDs(g inventory.Graph, nodeIDs []inventory.NodeID, profIDs []inventory.ProfileID) []inventory.NodeID {
+	seed := slices.Clone(nodeIDs)
+	if len(profIDs) > 0 {
+		profSet := make(map[inventory.ProfileID]bool, len(profIDs))
+		for _, pid := range profIDs {
+			profSet[pid] = true
+		}
+		for _, n := range g.Nodes() {
+			if slices.ContainsFunc(n.Profiles(), func(pid inventory.ProfileID) bool { return profSet[pid] }) {
+				seed = append(seed, n.ID())
+			}
+		}
+	}
+	return expandDownstreamProxyJumpNodeIDs(g, seed)
 }
 
 func CheckImportAffectedNodeGuards(g inventory.Graph, planRes inventory.ImportPlanResult, guard GuardInput) error {
@@ -146,7 +288,7 @@ func CheckIdentityMutationGuards(g inventory.Graph, identID inventory.IdentityID
 	if err := CheckIdentityAdHocProfileGuard(g, identID, guard); err != nil {
 		return err
 	}
-	return CheckAffectedNodesMutationGuard(nodesReferencingIdentity(g, identID), guard)
+	return CheckAffectedNodeIDsGuard(expandDownstreamProxyJumpNodes(g, nodesReferencingIdentity(g, identID)), guard)
 }
 
 func checkImportUpdatedIdentityAdHocGuards(g inventory.Graph, entries []inventory.ImportEntry, guard GuardInput) error {

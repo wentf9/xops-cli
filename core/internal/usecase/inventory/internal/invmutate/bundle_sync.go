@@ -138,14 +138,49 @@ func applyBundleInPlaceCAS(
 		}
 		return hosts, idents, g.Profiles(), nodes, refs, nil, warnings, aErr
 	}
+	if mutates, mErr := bundleMutatesExistingSelf(g, prevNode, nextNode, req.Host, req.Identity); mErr != nil {
+		return nil, nil, nil, nil, nil, nil, nil, mErr
+	} else if mutates {
+		if downstream := strictlyDownstreamProxyJumpNodeIDs(g, prevNode.ID()); len(downstream) > 0 {
+			if err := CheckAffectedNodeIDsGuard(downstream, guard); err != nil {
+				return nil, nil, nil, nil, nil, nil, nil, err
+			}
+		}
+	}
 	nodes := g.Nodes()
 	replaceNodeByID(nodes, nextNode)
-	nodes, profiles, err := cascadeRemovedAliasesOnBundleRename(g, nodes, g.Profiles(), prevNode, nextNode, req.CascadeReferences, guard)
+	nodes, profiles, _, _, err := cascadeRemovedAliasesOnBundleRename(g, nodes, g.Profiles(), prevNode, nextNode, req.CascadeReferences, guard)
 	if err != nil {
 		return nil, nil, nil, nil, nil, nil, nil, err
 	}
 	hosts, idents, oldRefs := mergeBundleEntitiesAndPruneOrphans(g, prevNode, req.Host, req.Identity, nodes, profiles, req.PruneOrphanedEntities)
 	return hosts, idents, profiles, nodes, oldRefs, nil, warnings, nil
+}
+
+func bundleMutatesExistingSelf(
+	g inventory.Graph,
+	prevNode, nextNode inventory.Node,
+	nextHost inventory.Host,
+	nextIdentOpt algebraic.Option[inventory.Identity],
+) (bool, error) {
+	if !prevNode.Equal(nextNode) {
+		return true, nil
+	}
+	if idx := slices.IndexFunc(g.Hosts(), func(h inventory.Host) bool { return h.ID().Equal(nextHost.ID()) }); idx >= 0 {
+		same, err := sameCanonicalPayload(g.Hosts()[idx], nextHost)
+		if err != nil || !same {
+			return !same, err
+		}
+	}
+	if nextIdent, has := nextIdentOpt.Get(); has {
+		if idx := slices.IndexFunc(g.Identities(), func(i inventory.Identity) bool { return i.ID().Equal(nextIdent.ID()) }); idx >= 0 {
+			same, err := sameCanonicalPayload(g.Identities()[idx], nextIdent)
+			if err != nil || !same {
+				return !same, err
+			}
+		}
+	}
+	return false, nil
 }
 
 func resolveBundleRenameTarget(
@@ -159,6 +194,10 @@ func resolveBundleRenameTarget(
 		}
 		if !from.Equal(req.Node.ID()) {
 			return from, true, req.Node, nil, nil
+		}
+		if _, found := findNode(g.Nodes(), from); !found {
+			return algebraic.Zero[inventory.NodeID](), false, algebraic.Zero[inventory.Node](), nil,
+				domi18n.WrapSentinelDetail(invresolve.ErrAssetNotFound, nil, "node "+from.String())
 		}
 	}
 	prevNode, found := findNode(g.Nodes(), req.Node.ID())
@@ -265,9 +304,15 @@ func applyBundleRenameCAS(
 		return nil, nil, nil, nil, nil, nil, nil, err
 	}
 	replaceNodeByID(renamedNodes, finalNode)
-	renamedNodes, renamedProfiles, err = cascadeRemovedAliasesOnBundleRename(g, renamedNodes, renamedProfiles, prevNode, finalNode, req.CascadeReferences, guard)
+	var aliasJumpNodes []inventory.NodeID
+	var aliasJumpProfiles []inventory.ProfileID
+	renamedNodes, renamedProfiles, aliasJumpNodes, aliasJumpProfiles, err = cascadeRemovedAliasesOnBundleRename(g, renamedNodes, renamedProfiles, prevNode, finalNode, req.CascadeReferences, guard)
 	if err != nil {
 		return nil, nil, nil, nil, nil, nil, nil, err
+	}
+	if len(records) == 1 && (len(aliasJumpNodes) > 0 || len(aliasJumpProfiles) > 0) {
+		records[0].RewrittenJumpNodes = sortDedupNodeIDs(append(records[0].RewrittenJumpNodes, aliasJumpNodes...))
+		records[0].RewrittenJumpProfiles = sortDedupProfileIDs(append(records[0].RewrittenJumpProfiles, aliasJumpProfiles...))
 	}
 	hosts, idents, oldRefs := mergeBundleEntitiesAndPruneOrphans(g, prevNode, req.Host, req.Identity, renamedNodes, renamedProfiles, req.PruneOrphanedEntities)
 	return hosts, idents, renamedProfiles, renamedNodes, oldRefs, records, nil, nil
@@ -289,31 +334,39 @@ func cascadeRemovedAliasesOnBundleRename(
 	prevNode, finalNode inventory.Node,
 	cascadeRefs bool,
 	guard GuardInput,
-) ([]inventory.Node, []inventory.Profile, error) {
+) ([]inventory.Node, []inventory.Profile, []inventory.NodeID, []inventory.ProfileID, error) {
 	removed := excludeAliasMatchingID(DiffRemovedAliases(prevNode.Aliases(), finalNode.Aliases()), finalNode.ID())
 	if len(removed) == 0 {
-		return nodes, profiles, nil
+		return nodes, profiles, nil, nil, nil
 	}
 	removedSet := make(map[string]bool, len(removed))
 	for _, a := range removed {
 		removedSet[a.String()] = true
 	}
 	if err := CheckExternalNodeReferences(finalNode.ID(), removedSet, guard.GlobalProxy); err != nil {
-		return nil, nil, err
+		return nil, nil, nil, nil, err
 	}
 	aliasRefs := g.FindAliasReferences(prevNode.ID(), removed)
 	if len(aliasRefs) == 0 {
-		return nodes, profiles, nil
+		return nodes, profiles, nil, nil, nil
 	}
 	if !cascadeRefs {
-		return nil, nil, invresolve.NewAssetReferencedError("node", prevNode.ID().String(), aliasRefs)
+		return nil, nil, nil, nil, invresolve.NewAssetReferencedError("node", prevNode.ID().String(), aliasRefs)
 	}
-	nextNodes, err := rewriteAliasHopsToCanonical(nodes, removedSet, finalNode.ID())
+	nextNodes, aliasNodeIDs, err := rewriteAliasHopsToCanonical(nodes, removedSet, finalNode.ID())
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, nil, err
 	}
-	nextProfiles, err := rewriteProfileAliasHopsToCanonical(profiles, removedSet, finalNode.ID(), guard)
-	return nextNodes, nextProfiles, err
+	nextProfiles, aliasProfIDs, err := rewriteProfileAliasHopsToCanonical(profiles, removedSet, finalNode.ID(), guard)
+	if err != nil {
+		return nil, nil, nil, nil, err
+	}
+	if affected := collectAliasCascadeAffectedNodeIDs(g, aliasNodeIDs, aliasProfIDs); len(affected) > 0 {
+		if err := CheckAffectedNodeIDsGuard(affected, guard); err != nil {
+			return nil, nil, nil, nil, err
+		}
+	}
+	return nextNodes, nextProfiles, aliasNodeIDs, aliasProfIDs, nil
 }
 
 func mergeBundleEntitiesAndPruneOrphans(
@@ -430,7 +483,7 @@ func checkBundleSharedAffectedNodes(
 	if err != nil {
 		return err
 	}
-	if err := CheckAffectedNodesMutationGuard(affected, guard); err != nil {
+	if err := CheckAffectedNodeIDsGuard(expandDownstreamProxyJumpNodes(g, affected), guard); err != nil {
 		return err
 	}
 	if sharedPolicy == invresolve.SharedRefPolicyReject {

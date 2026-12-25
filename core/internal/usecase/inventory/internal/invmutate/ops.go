@@ -82,7 +82,7 @@ func ApplyProfileMutation(g inventory.Graph, req ProfileMutationRequest, mode Pr
 	}
 	var oldRefs []secret.Ref
 	if idx >= 0 {
-		if err := CheckAffectedNodesMutationGuard(nodesReferencingProfile(g.Nodes(), pid), guard); err != nil {
+		if err := CheckAffectedNodeIDsGuard(expandDownstreamProxyJumpNodes(g, nodesReferencingProfile(g.Nodes(), pid)), guard); err != nil {
 			return MutationOutcome{}, err
 		}
 		oldRefs = inventory.ProfilePrivSecretRefs(profiles[idx])
@@ -122,7 +122,7 @@ func ApplySetDefaultIdentity(g inventory.Graph, nextDef algebraic.Option[invento
 		}
 	}
 	if !algebraic.EqualOption(g.DefaultIdentity(), nextDef) {
-		if err := CheckAffectedNodesMutationGuard(nodesUsingDefaultIdentity(g), guard); err != nil {
+		if err := CheckAffectedNodeIDsGuard(expandDownstreamProxyJumpNodes(g, nodesUsingDefaultIdentity(g)), guard); err != nil {
 			return MutationOutcome{}, err
 		}
 	}

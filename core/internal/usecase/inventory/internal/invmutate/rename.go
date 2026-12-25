@@ -37,8 +37,38 @@ func ApplyBatchNodeRename(
 	if err != nil {
 		return nil, nil, nil, err
 	}
+	if affected := collectBatchRenameCascadeAndDownstreamIDs(g, spec.Pairs, jumpHits, parentHits, profJumpHits); len(affected) > 0 {
+		if err := CheckAffectedNodeIDsGuard(affected, spec.Guard); err != nil {
+			return nil, nil, nil, err
+		}
+	}
 	records := buildBatchRenameRecords(spec.Pairs, spec.KeepOldIDAsAlias, jumpHits, profJumpHits, parentHits, driftMap)
 	return nextNodes, nextProfiles, records, nil
+}
+
+func collectBatchRenameCascadeAndDownstreamIDs(
+	g inventory.Graph,
+	pairs []RenamePair,
+	jumpHits, parentHits map[inventory.NodeID][]inventory.NodeID,
+	profJumpHits map[inventory.NodeID][]inventory.ProfileID,
+) []inventory.NodeID {
+	oldIDs := make([]inventory.NodeID, len(pairs))
+	for i, p := range pairs {
+		oldIDs[i] = p.OldID
+	}
+	var seed []inventory.NodeID
+	for _, ids := range jumpHits {
+		seed = append(seed, ids...)
+	}
+	for _, ids := range parentHits {
+		seed = append(seed, ids...)
+	}
+	var profIDs []inventory.ProfileID
+	for _, pids := range profJumpHits {
+		profIDs = append(profIDs, pids...)
+	}
+	seed = append(seed, strictlyDownstreamProxyJumpNodeIDs(g, oldIDs...)...)
+	return collectAliasCascadeAffectedNodeIDs(g, seed, profIDs)
 }
 
 func buildRenameStringMaps(pairMap map[inventory.NodeID]inventory.NodeID) (map[string]inventory.NodeID, map[string]inventory.NodeID) {
@@ -331,6 +361,13 @@ func ApplyUpdateNodeWithAliasCascade(
 	if err != nil {
 		return nil, nil, algebraic.Zero[inventory.Node](), err
 	}
+	if !prev.Equal(updated) {
+		if downstream := strictlyDownstreamProxyJumpNodeIDs(g, prev.ID()); len(downstream) > 0 {
+			if err := CheckAffectedNodeIDsGuard(downstream, guard); err != nil {
+				return nil, nil, algebraic.Zero[inventory.Node](), err
+			}
+		}
+	}
 	removed := DiffRemovedAliases(prev.Aliases(), updated.Aliases())
 	if len(removed) == 0 {
 		return nodes, g.Profiles(), prev, nil
@@ -349,16 +386,25 @@ func ApplyUpdateNodeWithAliasCascade(
 	if !cascadeRemovedAliasRefs {
 		return nil, nil, algebraic.Zero[inventory.Node](), invresolve.NewAssetReferencedError("node", updated.ID().String(), aliasRefs)
 	}
-	rewrittenNodes, err := rewriteAliasHopsToCanonical(nodes, removedSet, updated.ID())
+	rewrittenNodes, aliasNodeIDs, err := rewriteAliasHopsToCanonical(nodes, removedSet, updated.ID())
 	if err != nil {
 		return nil, nil, algebraic.Zero[inventory.Node](), err
 	}
-	rewrittenProfiles, err := rewriteProfileAliasHopsToCanonical(g.Profiles(), removedSet, updated.ID(), guard)
-	return rewrittenNodes, rewrittenProfiles, prev, err
+	rewrittenProfiles, aliasProfIDs, err := rewriteProfileAliasHopsToCanonical(g.Profiles(), removedSet, updated.ID(), guard)
+	if err != nil {
+		return nil, nil, algebraic.Zero[inventory.Node](), err
+	}
+	if affected := collectAliasCascadeAffectedNodeIDs(g, aliasNodeIDs, aliasProfIDs); len(affected) > 0 {
+		if err := CheckAffectedNodeIDsGuard(affected, guard); err != nil {
+			return nil, nil, algebraic.Zero[inventory.Node](), err
+		}
+	}
+	return rewrittenNodes, rewrittenProfiles, prev, nil
 }
 
-func rewriteAliasHopsToCanonical(nodes []inventory.Node, removedSet map[string]bool, targetID inventory.NodeID) ([]inventory.Node, error) {
+func rewriteAliasHopsToCanonical(nodes []inventory.Node, removedSet map[string]bool, targetID inventory.NodeID) ([]inventory.Node, []inventory.NodeID, error) {
 	out := make([]inventory.Node, 0, len(nodes))
+	var rewrittenIDs []inventory.NodeID
 	for _, n := range nodes {
 		proxy, changed, err := option.RewriteProxyJumpHops(n.Proxy(), func(host string) (string, bool) {
 			if removedSet[host] {
@@ -367,7 +413,7 @@ func rewriteAliasHopsToCanonical(nodes []inventory.Node, removedSet map[string]b
 			return "", false
 		})
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		if !changed {
 			out = append(out, n)
@@ -375,11 +421,12 @@ func rewriteAliasHopsToCanonical(nodes []inventory.Node, removedSet map[string]b
 		}
 		rebuilt, err := rebuildNodeWith(n, n.ID(), n.HostRef(), n.IdentityRef(), n.Aliases(), proxy, n.Origin())
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		out = append(out, rebuilt)
+		rewrittenIDs = append(rewrittenIDs, n.ID())
 	}
-	return out, nil
+	return out, rewrittenIDs, nil
 }
 
 func rebuildNodeWith(

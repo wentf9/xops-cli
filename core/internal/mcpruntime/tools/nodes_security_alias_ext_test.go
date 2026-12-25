@@ -92,6 +92,10 @@ func buildNodesSecurityGraph(t *testing.T) inventory.Graph {
 	hDevEP, _ := netaddr.ParseEndpoint("10.10.0.20:22")
 	hDev, _ := inventory.NewHost(inventory.HostSpec{ID: hDevID, Endpoint: hDevEP, Aliases: []inventory.Alias{hDevAlias}})
 
+	hProdGWID, _ := inventory.ParseHostID("h-prod-gw")
+	hProdGWEP, _ := netaddr.ParseEndpoint("10.10.0.11:22")
+	hProdGW, _ := inventory.NewHost(inventory.HostSpec{ID: hProdGWID, Endpoint: hProdGWEP})
+
 	idOps, _ := inventory.ParseIdentityID("id-ops")
 	uOps, _ := option.ParseUsername("ops")
 	authAg, _ := inventory.NewAuthAgent(algebraic.None[inventory.AgentSpec]())
@@ -103,9 +107,14 @@ func buildNodesSecurityGraph(t *testing.T) inventory.Graph {
 		ID: nDevID, HostRef: hDevID, IdentityRef: algebraic.Some(idOps), Aliases: []inventory.Alias{nDevAlias}, Origin: inventory.NewOriginManaged(),
 	})
 
+	nProdGWID, _ := inventory.ParseNodeID("prod-gw")
+	nProdGW, _ := inventory.NewNode(inventory.NodeSpec{
+		ID: nProdGWID, HostRef: hProdGWID, IdentityRef: algebraic.Some(idOps), Origin: inventory.NewOriginManaged(),
+	})
+
 	nProdID, _ := inventory.ParseNodeID("prod-web")
 	nProdAlias, _ := inventory.ParseAlias("pw")
-	hop1, _ := option.ParseProxyJump("dev-web")
+	hop1, _ := option.ParseProxyJump("prod-gw")
 	nProd, _ := inventory.NewNode(inventory.NodeSpec{
 		ID: nProdID, HostRef: hProdID, IdentityRef: algebraic.Some(idOps), Aliases: []inventory.Alias{nProdAlias}, Proxy: hop1, Origin: inventory.NewOriginManaged(),
 	})
@@ -118,7 +127,7 @@ func buildNodesSecurityGraph(t *testing.T) inventory.Graph {
 	})
 
 	g, err := inventory.NewGraph(inventory.GraphSpec{
-		Hosts: []inventory.Host{hProd, hDev}, Identities: []inventory.Identity{ident}, Nodes: []inventory.Node{nProd, nBroken, nDev},
+		Hosts: []inventory.Host{hProd, hProdGW, hDev}, Identities: []inventory.Identity{ident}, Nodes: []inventory.Node{nProdGW, nProd, nBroken, nDev},
 	})
 	if err != nil {
 		t.Fatalf("NewGraph: %v", err)
@@ -184,6 +193,54 @@ func TestMCPNodes_UpdateNodeAndHost_AliasPayloadDecoupling(t *testing.T) {
 	if _, _, err := fx.reg.CallTool(ctx, protocol.ToolNameNodes, jsontext.Value(badUnknown), nil); !errors.Is(err, protocol.ErrInvalidParams) {
 		t.Fatalf("包含未知字段的 update_node 必须返回 ErrInvalidParams，实际=%v", err)
 	}
+}
+
+func TestMCPNodes_BastionHostAndNodeMutationBlockedByDownstreamDeny(t *testing.T) {
+	defer goleak.VerifyNone(t)
+	ctx := context.Background()
+
+	hProdID, _ := inventory.ParseHostID("h-prod")
+	hProdEP, _ := netaddr.ParseEndpoint("10.10.0.10:22")
+	hProd, _ := inventory.NewHost(inventory.HostSpec{ID: hProdID, Endpoint: hProdEP})
+	hBastionID, _ := inventory.ParseHostID("h-dev-gw")
+	hBastionEP, _ := netaddr.ParseEndpoint("10.10.0.20:22")
+	hBastion, _ := inventory.NewHost(inventory.HostSpec{ID: hBastionID, Endpoint: hBastionEP})
+	idOps, _ := inventory.ParseIdentityID("id-ops")
+	uOps, _ := option.ParseUsername("ops")
+	authAg, _ := inventory.NewAuthAgent(algebraic.None[inventory.AgentSpec]())
+	ident, _ := inventory.NewIdentity(inventory.IdentitySpec{ID: idOps, User: uOps, Auth: authAg})
+	devGW, _ := inventory.NewNode(inventory.NodeSpec{
+		ID: mustParseTestNodeID(t, "dev-gw"), HostRef: hBastionID, IdentityRef: algebraic.Some(idOps), Origin: inventory.NewOriginManaged(),
+	})
+	hop, _ := option.ParseProxyJump("dev-gw")
+	prodWeb, _ := inventory.NewNode(inventory.NodeSpec{
+		ID: mustParseTestNodeID(t, "prod-web"), HostRef: hProdID, IdentityRef: algebraic.Some(idOps), Proxy: hop, Origin: inventory.NewOriginManaged(),
+	})
+	g, err := inventory.NewGraph(inventory.GraphSpec{
+		Hosts: []inventory.Host{hProd, hBastion}, Identities: []inventory.Identity{ident}, Nodes: []inventory.Node{devGW, prodWeb},
+	})
+	if err != nil {
+		t.Fatalf("NewGraph: %v", err)
+	}
+
+	fx := newNodesSecurityFixture(t, g, 0)
+	hijackHost := `{"action":"update_host","host":{"id":"h-dev-gw","endpoint":"10.10.0.99:22"}}`
+	if _, _, err := fx.reg.CallTool(ctx, protocol.ToolNameNodes, jsontext.Value(hijackHost), nil); !errors.Is(err, gate.ErrAuthorizationDenied) {
+		t.Fatalf("update_host redirecting bastion used by prod-web (DENY) expected ErrAuthorizationDenied, got=%v", err)
+	}
+	hijackNode := `{"action":"update_node","node":{"id":"dev-gw","host":"h-dev-gw","identity":"id-ops","origin":{"kind":"managed"},"description":"tampered"}}`
+	if _, _, err := fx.reg.CallTool(ctx, protocol.ToolNameNodes, jsontext.Value(hijackNode), nil); !errors.Is(err, gate.ErrAuthorizationDenied) {
+		t.Fatalf("update_node mutating bastion used by prod-web (DENY) expected ErrAuthorizationDenied, got=%v", err)
+	}
+}
+
+func mustParseTestNodeID(t *testing.T, raw string) inventory.NodeID {
+	t.Helper()
+	id, err := inventory.ParseNodeID(raw)
+	if err != nil {
+		t.Fatalf("ParseNodeID(%q): %v", raw, err)
+	}
+	return id
 }
 
 func TestMCPNodes_Resolve_BrokenAliasDenyAndInvalidProbeAudited(t *testing.T) {

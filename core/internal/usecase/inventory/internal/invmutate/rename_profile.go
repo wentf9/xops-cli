@@ -71,11 +71,12 @@ func rewriteProfileAliasHopsToCanonical(
 	removedSet map[string]bool,
 	targetID inventory.NodeID,
 	guard GuardInput,
-) ([]inventory.Profile, error) {
+) ([]inventory.Profile, []inventory.ProfileID, error) {
 	if len(profiles) == 0 {
-		return profiles, nil
+		return profiles, nil, nil
 	}
 	out := make([]inventory.Profile, 0, len(profiles))
+	var rewrittenIDs []inventory.ProfileID
 	for _, p := range profiles {
 		proxy, changed, err := option.RewriteProxyJumpHops(p.Proxy(), func(host string) (string, bool) {
 			if removedSet[host] {
@@ -84,23 +85,24 @@ func rewriteProfileAliasHopsToCanonical(
 			return "", false
 		})
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		if !changed {
 			out = append(out, p)
 			continue
 		}
 		if guard.IsStrictAgentOrMCP() && len(guard.AdHocRules.ReferencesProfile(p.ID())) > 0 {
-			return nil, domi18n.EF(gate.ErrAuthorizationDenied,
+			return nil, nil, domi18n.EF(gate.ErrAuthorizationDenied,
 				domi18n.KeyUCInvAdHocRuleProfileProtected, domi18n.BoundStr("profile", p.ID().String()))
 		}
 		rebuilt, err := rebuildProfileWithProxy(p, proxy)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		out = append(out, rebuilt)
+		rewrittenIDs = append(rewrittenIDs, p.ID())
 	}
-	return out, nil
+	return out, rewrittenIDs, nil
 }
 
 func rebuildProfileWithProxy(orig inventory.Profile, proxy option.ProxyRoute) (inventory.Profile, error) {

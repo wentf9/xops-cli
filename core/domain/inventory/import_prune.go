@@ -211,11 +211,10 @@ func pruneUnmatchedEntities[T any, K comparable](
 	}
 }
 
-func executePhaseOneNodePrune[N any, K comparable](
-	allNodes []N, infos []pruneNodeInfo[K], live map[K]N,
+func commitPhaseOneNodePrune[N any, K comparable](
+	allNodes []N, pruned map[K]bool, blocked map[K]string, live map[K]N,
 	keyOf func(N) K, strOf func(K) string, emit func(ImportEntry),
-) map[K]bool {
-	pruned, blocked := resolvePruneNodesFixedPoint(infos)
+) {
 	for _, n := range allNodes {
 		k := keyOf(n)
 		if pruned[k] {
@@ -225,7 +224,6 @@ func executePhaseOneNodePrune[N any, K comparable](
 			emit(ImportEntry{AssetKind: "node", AssetID: strOf(k), Action: ImportActionConflict, Reason: reason})
 		}
 	}
-	return pruned
 }
 
 func collectCommittedAddKeys[T any, K comparable](pending []pendingSyncOp[T, K]) map[K]bool {

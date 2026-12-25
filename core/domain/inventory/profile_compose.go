@@ -89,9 +89,8 @@ func (g Graph) EffectiveNodeProxy(n Node) option.ProxyRoute {
 	return option.FoldProxyRoutes(layers...)
 }
 
-func (g Graph) EffectiveNodeProfileOptions(n Node) option.OptionLayer {
-	profs, ok := g.resolveNodeProfiles(n)
-	if !ok || len(profs) == 0 {
+func foldProfileOptions(profs []Profile) option.OptionLayer {
+	if len(profs) == 0 {
 		return option.UnsetOptionLayer()
 	}
 	layers := make([]option.OptionLayer, len(profs))
@@ -101,11 +100,20 @@ func (g Graph) EffectiveNodeProfileOptions(n Node) option.OptionLayer {
 	return option.FoldOptionLayers(layers...)
 }
 
-func (g Graph) EffectiveNodeOptions(n Node) option.OptionLayer {
-	if !g.valid || !n.IsValid() {
+func (g Graph) EffectiveNodeProfileOptions(n Node) option.OptionLayer {
+	profs, ok := g.resolveNodeProfiles(n)
+	if !ok {
 		return option.UnsetOptionLayer()
 	}
-	return n.Options().Compose(g.EffectiveNodeProfileOptions(n))
+	return foldProfileOptions(profs)
+}
+
+func (g Graph) EffectiveNodeOptions(n Node) option.OptionLayer {
+	profs, ok := g.resolveNodeProfiles(n)
+	if !ok {
+		return option.UnsetOptionLayer()
+	}
+	return n.Options().Compose(foldProfileOptions(profs))
 }
 
 func (g Graph) EffectiveNodeExecution(n Node) algebraic.Option[execution.LaunchProfile] {

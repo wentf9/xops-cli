@@ -246,22 +246,32 @@ func updateSyncedEntity[T any, K comparable](
 	}
 }
 
-func resolveFinalAliases[T any, K comparable](
+func resolveFinalAliasesExcluding[T any, K comparable](
 	live map[K]T,
+	excluded map[K]bool,
 	pending []pendingSyncOp[T, K],
 	updated map[K]bool,
 	strOf func(K) string,
 	aliasesOf func(T) []string,
 	idPrefix, aliasPrefix string,
-) {
+) bool {
 	if len(pending) == 0 {
-		return
+		return false
 	}
-	for aliasResolvePass(live, pending, updated, strOf, aliasesOf, idPrefix, aliasPrefix) {
+	rolledAny := false
+	for aliasResolvePass(live, excluded, pending, updated, strOf, aliasesOf, idPrefix, aliasPrefix) {
+		rolledAny = true
 	}
+	return rolledAny
 }
 
-func seedAnchoredAliases[T any, K comparable](live map[K]T, pending []pendingSyncOp[T, K], strOf func(K) string, aliasesOf func(T) []string) (map[string]bool, map[string]string) {
+func seedAnchoredAliases[T any, K comparable](
+	live map[K]T,
+	excluded map[K]bool,
+	pending []pendingSyncOp[T, K],
+	strOf func(K) string,
+	aliasesOf func(T) []string,
+) (map[string]bool, map[string]string) {
 	active := make(map[K]bool, len(pending))
 	for i := range pending {
 		if !pending[i].rolled {
@@ -270,7 +280,7 @@ func seedAnchoredAliases[T any, K comparable](live map[K]T, pending []pendingSyn
 	}
 	idSet, aliasOwner := make(map[string]bool, len(live)), make(map[string]string, len(live))
 	for k, item := range live {
-		if !active[k] {
+		if !active[k] && !excluded[k] {
 			registerEntityAliases(strOf(k), aliasesOf(item), idSet, aliasOwner)
 		}
 	}
@@ -278,10 +288,10 @@ func seedAnchoredAliases[T any, K comparable](live map[K]T, pending []pendingSyn
 }
 
 func aliasResolvePass[T any, K comparable](
-	live map[K]T, pending []pendingSyncOp[T, K], updated map[K]bool,
+	live map[K]T, excluded map[K]bool, pending []pendingSyncOp[T, K], updated map[K]bool,
 	strOf func(K) string, aliasesOf func(T) []string, idPrefix, aliasPrefix string,
 ) bool {
-	idSet, aliasOwner := seedAnchoredAliases(live, pending, strOf, aliasesOf)
+	idSet, aliasOwner := seedAnchoredAliases(live, excluded, pending, strOf, aliasesOf)
 	for _, wantAdd := range [2]bool{false, true} {
 		for i := range pending {
 			op := &pending[i]

@@ -22,7 +22,7 @@ func ApplyHostUpdateWithDerivedSync(
 	if err != nil {
 		return nil, nil, nil, nil, nil, err
 	}
-	if err := CheckAffectedNodesMutationGuard(nodesReferencingHost(g.Nodes(), nextHost.ID()), guard); err != nil {
+	if err := CheckAffectedNodeIDsGuard(expandDownstreamProxyJumpNodes(g, nodesReferencingHost(g.Nodes(), nextHost.ID())), guard); err != nil {
 		return nil, nil, nil, nil, nil, err
 	}
 	if prevHost.Endpoint().Equal(nextHost.Endpoint()) {

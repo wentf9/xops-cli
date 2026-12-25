@@ -122,9 +122,9 @@ func computeAddOnlyImportPlan(existing Graph, bundle ImportBundle, opts ImportPl
 		func(n Node) string {
 			return nodeRefConflictReason(n, func(h HostID) bool { return availH[h] }, func(i IdentityID) bool { return availI[i] }, existing)
 		}, Node.Equal, emit)
-	finalizeImportReport(existing, bundle, opts, mergedNodes, maxDepth, &report)
 	hosts := appendAddedSorted(existing.hosts, bundle.hosts, func(h Host) bool { return addedH[h.id.String()] }, func(a, b Host) int { return a.id.Compare(b.id) })
 	idents := appendAddedSorted(existing.identities, bundle.identities, func(i Identity) bool { return addedI[i.id.String()] }, func(a, b Identity) int { return a.id.Compare(b.id) })
+	finalizeImportReport(existing, bundle, opts, hosts, idents, mergedNodes, maxDepth, &report)
 	slices.SortFunc(mergedNodes, func(a, b Node) int { return a.id.Compare(b.id) })
 	aff := collectMatchingKeys(bundle.nodes, Node.ID, func(n Node) bool { return addedN[n.id.String()] }, NodeID.Compare)
 	return ImportPlanResult{Report: report, Hosts: hosts, Identities: idents, Nodes: mergedNodes, AffectedNodeIDs: aff}
@@ -217,30 +217,49 @@ func computeSyncImportPlan(existing Graph, bundle ImportBundle, opts ImportPlanO
 	fHosts := mapValuesSorted(st.hosts, func(a, b Host) int { return a.id.Compare(b.id) })
 	fIdents := mapValuesSorted(st.idents, func(a, b Identity) int { return a.id.Compare(b.id) })
 	fNodes := mapValuesSorted(st.nodes, func(a, b Node) int { return a.id.Compare(b.id) })
-	finalizeImportReport(st.existing, bundle, st.opts, fNodes, maxDepth, &st.report)
+	finalizeImportReport(st.existing, bundle, st.opts, fHosts, fIdents, fNodes, maxDepth, &st.report)
 	aff := st.collectAffectedNodeIDs(prunedN)
 	return ImportPlanResult{Report: st.report, Hosts: fHosts, Identities: fIdents, Nodes: fNodes, AffectedNodeIDs: aff}
 }
 
 func (s *syncPlanState) finalizePruneAndAliases() map[NodeID]bool {
-	var prunedN map[NodeID]bool
-	if s.opts.SyncMode == ImportSyncPrune {
-		prunedN = s.prunePhaseOneNodes()
+	var (
+		allNodes []Node
+		prunedN  map[NodeID]bool
+		blockedN map[NodeID]string
+	)
+	for {
+		var prunedH map[HostID]bool
+		if s.opts.SyncMode == ImportSyncPrune {
+			allNodes, prunedN, blockedN = s.speculativePruneNodes()
+		}
+		if resolveFinalAliasesExcluding(s.nodes, prunedN, s.nPend, s.updN, NodeID.String, func(n Node) []string { return aliasStrings(n.aliases) }, "node_id", "alias") {
+			continue
+		}
+		if s.opts.SyncMode == ImportSyncPrune {
+			prunedH = s.speculativePruneHosts(prunedN)
+		}
+		hostRolled := resolveFinalAliasesExcluding(s.hosts, prunedH, s.hPend, s.updH, HostID.String, func(h Host) []string { return aliasStrings(h.aliases) }, "host_id", "host_alias")
+		nodeHostRolled := rollbackPendingIfMissingHost(s.nodes, s.nPend, s.updN, Node.HostRef, func(h HostID) bool {
+			_, ok := s.hosts[h]
+			return ok && !prunedH[h]
+		})
+		if hostRolled || nodeHostRolled {
+			continue
+		}
+		break
 	}
-	resolveFinalAliases(s.nodes, s.nPend, s.updN, NodeID.String, func(n Node) []string { return aliasStrings(n.aliases) }, "node_id", "alias")
 	if s.opts.SyncMode == ImportSyncPrune {
+		commitPhaseOneNodePrune(allNodes, prunedN, blockedN, s.nodes, Node.ID, NodeID.String, s.emit)
 		s.prunePhaseTwoAssets()
 	}
-	resolveFinalAliases(s.hosts, s.hPend, s.updH, HostID.String, func(h Host) []string { return aliasStrings(h.aliases) }, "host_id", "host_alias")
 	emitPendingSyncOps("host", s.hPend, HostID.String, s.emit)
-	if rollbackPendingIfMissingHost(s.nodes, s.nPend, s.updN, Node.HostRef, func(h HostID) bool { _, ok := s.hosts[h]; return ok }) {
-		resolveFinalAliases(s.nodes, s.nPend, s.updN, NodeID.String, func(n Node) []string { return aliasStrings(n.aliases) }, "node_id", "alias")
-	}
 	emitPendingSyncOps("node", s.nPend, NodeID.String, s.emit)
 	return prunedN
 }
 
-func finalizeImportReport(existing Graph, bundle ImportBundle, opts ImportPlanOptions, nodes []Node, maxDepth int, report *ImportReport) {
+func finalizeImportReport(existing Graph, bundle ImportBundle, opts ImportPlanOptions, hosts []Host, idents []Identity, nodes []Node, maxDepth int, report *ImportReport) {
+	checkFinalImportAssetRefs(existing, hosts, idents, nodes, report)
 	if _, err := ValidateProxyDAG(nodes, existing.profiles, maxDepth); err != nil {
 		appendImportEntry(report, ImportEntry{AssetKind: "graph", AssetID: "proxy_dag", Action: ImportActionConflict, Reason: err.Error()})
 	}
@@ -255,7 +274,33 @@ func finalizeImportReport(existing Graph, bundle ImportBundle, opts ImportPlanOp
 	checkImportSecretStores(existing.knownStores, bundle, report)
 }
 
-func (s *syncPlanState) prunePhaseOneNodes() map[NodeID]bool {
+func checkFinalImportAssetRefs(existing Graph, hosts []Host, idents []Identity, nodes []Node, report *ImportReport) {
+	hostSet := make(map[HostID]bool, len(hosts))
+	for _, h := range hosts {
+		hostSet[h.id] = true
+	}
+	identSet := make(map[IdentityID]bool, len(idents))
+	for _, id := range idents {
+		identSet[id.id] = true
+	}
+	hasHost := func(h HostID) bool { return hostSet[h] }
+	hasIdent := func(i IdentityID) bool { return identSet[i] }
+	for _, n := range nodes {
+		if reason := nodeRefConflictReason(n, hasHost, hasIdent, existing); reason != "" {
+			appendImportEntry(report, ImportEntry{AssetKind: "graph", AssetID: "asset_refs", Action: ImportActionConflict, Reason: n.id.String() + ":" + reason})
+		}
+	}
+	for _, p := range existing.profiles {
+		if iid, ok := p.IdentityRef().Get(); ok && !identSet[iid] {
+			appendImportEntry(report, ImportEntry{AssetKind: "graph", AssetID: "asset_refs", Action: ImportActionConflict, Reason: "profile:" + p.ID().String() + ":missing_identity:" + iid.String()})
+		}
+	}
+	if defID, ok := existing.defaultIdentity.Get(); ok && !identSet[defID] {
+		appendImportEntry(report, ImportEntry{AssetKind: "graph", AssetID: "asset_refs", Action: ImportActionConflict, Reason: "default_identity:missing_identity:" + defID.String()})
+	}
+}
+
+func (s *syncPlanState) speculativePruneNodes() ([]Node, map[NodeID]bool, map[NodeID]string) {
 	gHops, pHops := routeHopSet(s.opts.GlobalProxy), collectProfileJumpHopSet(s.existing.profiles)
 	allNodes := mapValuesSorted(s.nodes, func(a, b Node) int { return a.id.Compare(b.id) })
 	infos := make([]pruneNodeInfo[NodeID], len(allNodes))
@@ -273,7 +318,24 @@ func (s *syncPlanState) prunePhaseOneNodes() map[NodeID]bool {
 			intrinsicReason: intrinsicReason,
 		}
 	}
-	return executePhaseOneNodePrune(allNodes, infos, s.nodes, Node.ID, NodeID.String, s.emit)
+	pruned, blocked := resolvePruneNodesFixedPoint(infos)
+	return allNodes, pruned, blocked
+}
+
+func (s *syncPlanState) speculativePruneHosts(prunedN map[NodeID]bool) map[HostID]bool {
+	usedH := make(map[HostID]bool, len(s.nodes))
+	for id, n := range s.nodes {
+		if !prunedN[id] {
+			usedH[n.hostRef] = true
+		}
+	}
+	prunedH := make(map[HostID]bool)
+	for _, h := range s.existing.hosts {
+		if s.hIdx.inScopeMap()[h.id] && !s.hIdx.matchedMap()[h.id] && !usedH[h.id] {
+			prunedH[h.id] = true
+		}
+	}
+	return prunedH
 }
 
 func (s *syncPlanState) prunePhaseTwoAssets() {
@@ -305,6 +367,7 @@ func (s *syncPlanState) collectAffectedNodeIDs(prunedN map[NodeID]bool) []NodeID
 			aff[n.id] = true
 		}
 	}
+	s.expandAffectedDownstreamProxyJumps(aff)
 	if len(aff) == 0 {
 		return nil
 	}
@@ -314,6 +377,54 @@ func (s *syncPlanState) collectAffectedNodeIDs(prunedN map[NodeID]bool) []NodeID
 	}
 	slices.SortFunc(out, NodeID.Compare)
 	return out
+}
+
+func (s *syncPlanState) expandAffectedDownstreamProxyJumps(aff map[NodeID]bool) {
+	if len(aff) == 0 {
+		return
+	}
+	existingNameToID := make(map[string]NodeID, len(s.existing.nodes)*2)
+	for _, n := range s.existing.nodes {
+		existingNameToID[n.id.String()] = n.id
+		for _, a := range n.aliases {
+			existingNameToID[a.String()] = n.id
+		}
+	}
+	finalNameToID := make(map[string]NodeID, len(s.nodes)*2)
+	for _, n := range s.nodes {
+		finalNameToID[n.id.String()] = n.id
+		for _, a := range n.aliases {
+			finalNameToID[a.String()] = n.id
+		}
+	}
+	rev := make(map[NodeID][]NodeID)
+	addEdges := func(n Node, nameToID map[string]NodeID) {
+		for _, hop := range routeHopHosts(s.existing.EffectiveNodeProxy(n)) {
+			if tgt, ok := nameToID[hop]; ok {
+				rev[tgt] = append(rev[tgt], n.id)
+			}
+		}
+	}
+	for _, n := range s.existing.nodes {
+		addEdges(n, existingNameToID)
+	}
+	for _, n := range s.nodes {
+		addEdges(n, finalNameToID)
+	}
+	queue := make([]NodeID, 0, len(aff))
+	for id := range aff {
+		queue = append(queue, id)
+	}
+	for len(queue) > 0 {
+		cur := queue[0]
+		queue = queue[1:]
+		for _, downstream := range rev[cur] {
+			if !aff[downstream] {
+				aff[downstream] = true
+				queue = append(queue, downstream)
+			}
+		}
+	}
 }
 
 func preferSyncSource(inc, prev algebraic.Option[SyncSource]) algebraic.Option[SyncSource] {

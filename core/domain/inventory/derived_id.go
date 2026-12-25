@@ -18,11 +18,16 @@ func FormatBoundedDerivedID(prefix, body string) string {
 	tag := "-" + hexTag
 	keep := maxIDLen - len(prefix) - len(tag)
 	if keep <= 0 {
-		out := prefix + hexTag
-		if len(out) > maxIDLen {
-			return out[:maxIDLen]
+		pKeep := min(len(prefix), maxIDLen-len(tag))
+		if pKeep < len(prefix) {
+			for pKeep > 0 && !utf8.RuneStart(prefix[pKeep]) {
+				pKeep--
+			}
 		}
-		return out
+		if pTrunc := strings.TrimRight(prefix[:pKeep], ".-_"); pTrunc != "" {
+			return pTrunc + tag
+		}
+		return hexTag
 	}
 	if keep > len(body) {
 		keep = len(body)
