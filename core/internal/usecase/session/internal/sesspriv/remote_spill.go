@@ -147,12 +147,13 @@ type RemoteFSOpener interface {
 	OpenRemoteFS(ctx context.Context) (ports.RemoteFSPort, error)
 }
 
-func resolveRemoteSpillDir(ctx context.Context, rfs ports.RemoteFSPort) (pathalg.RemotePath, error) {
+func resolveRemoteSpillDir(ctx context.Context, rfs ports.RemoteFSPort) (remotecanon.RemoteNamespace, pathalg.RemotePath, error) {
 	ns, err := remotecanon.ProbeNamespace(ctx, rfs, sessplan.ErrInvalidRequest)
 	if err != nil {
-		return algebraic.Zero[pathalg.RemotePath](), err
+		return algebraic.Zero[remotecanon.RemoteNamespace](), algebraic.Zero[pathalg.RemotePath](), err
 	}
-	return joinSpillDir(ns.CWD())
+	dir, err := joinSpillDir(ns.CWD())
+	return ns, dir, err
 }
 
 func PerformPostExecRemoteSpill(
@@ -226,11 +227,11 @@ func writeRemoteSpillFile(
 	artifactID string,
 	data []byte,
 ) (pathalg.RemotePath, error) {
-	spillDir, err := resolveRemoteSpillDir(ctx, rfs)
+	ns, spillDir, err := resolveRemoteSpillDir(ctx, rfs)
 	if err != nil {
 		return algebraic.Zero[pathalg.RemotePath](), err
 	}
-	if strictVerify && !slices.Contains(binding.CanonicalPaths(), spillDir.String()) {
+	if strictVerify && !remotecanon.MatchesAuthorizedBinding(ns, spillDir, binding) {
 		return algebraic.Zero[pathalg.RemotePath](), domi18n.EF(gate.ErrScopeEscalated, domi18n.KeyUCSessSpillHomeDrift)
 	}
 	cacheDir := spillDir.Dir()

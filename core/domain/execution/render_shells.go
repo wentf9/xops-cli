@@ -55,7 +55,7 @@ func (p CommandPlan) renderFishInterpreter() (string, error) {
 
 func buildFishPrefix(wdOpt algebraic.Option[pathalg.RemotePath], env []envEntry) (string, error) {
 	if wd, ok := wdOpt.Get(); ok {
-		if _, err := QuoteFish(wd.String()); err != nil {
+		if _, err := QuoteFish(safeDashWorkDir(wd.String())); err != nil {
 			return "", err
 		}
 	}
@@ -71,7 +71,7 @@ func buildFishPrefixTrusted(wdOpt algebraic.Option[pathalg.RemotePath], env []en
 	var b strings.Builder
 	if wd, ok := wdOpt.Get(); ok {
 		b.WriteString("cd -- ")
-		b.WriteString(quoteFishTrusted(wd.String()))
+		b.WriteString(quoteFishTrusted(safeDashWorkDir(wd.String())))
 		b.WriteString("; or exit $status; ")
 	}
 	for _, kv := range env {
@@ -184,6 +184,9 @@ func (p CommandPlan) cshStdinPayload() string {
 func (p CommandPlan) validateCshScriptStdin() error {
 	if len(p.argv) > 0 {
 		return fmt.Errorf("%w: incompatible launch profile (dialect=%s, interpreter=%s)", ErrUnsupportedExecutionCombination, p.profile.Dialect().String(), p.profile.Interpreter().String())
+	}
+	if strings.ContainsRune(p.command, '\r') {
+		return fmt.Errorf("%w: csh_script contains forbidden control or unquotable characters", ErrInvalidShellQuote)
 	}
 	_, err := buildCshPrefix(p.workDir, p.env)
 	return err

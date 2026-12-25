@@ -2,6 +2,7 @@ package security
 
 import (
 	"strings"
+	"unicode"
 	"unicode/utf8"
 )
 
@@ -16,6 +17,9 @@ type TerminalStripOptions struct {
 
 // Strips 7-bit ESC, 8-bit C1, CSI/OSC/DCS/SOS/PM/APC, and Cf/Bidi chars for display/diagnostics (orthogonal to forensic escaping in SanitizePromptText).
 func StripTerminalEscapes(s string, opts TerminalStripOptions) string {
+	if opts.MaxBytes < 0 {
+		return ""
+	}
 	if s == "" || (opts.MaxBytes == 0 && !needsTerminalStrip(s, opts)) {
 		return s
 	}
@@ -146,7 +150,7 @@ func isDroppedRune(r rune, mode TerminalStripOptions) bool {
 }
 
 func isCollapsibleSpace(r rune) bool {
-	return r == '\r' || r == '\n' || r == '\t' || r == ' '
+	return unicode.IsSpace(r)
 }
 
 func skipTerminalInvalidOrEscape(s string, i int, r rune, sz int) (int, bool) {
@@ -179,14 +183,20 @@ func skip7BitEscapeSeq(s string) int {
 }
 
 func skipSimpleOrNFEsc(s string, start int) int {
-	i := start
-	for i < len(s) && s[i] >= 0x20 && s[i] <= 0x2f {
-		i++
+	for i := start; i < len(s); i++ {
+		b := s[i]
+		if b >= 0x30 && b <= 0x7e {
+			return i + 1
+		}
+		if b == 0x18 || b == 0x1a {
+			return i + 1
+		}
+		if b == 0x1b || b >= 0x80 {
+			return i
+		}
+		// 0x20..0x2f intermediates, embedded C0 (excluding CAN/SUB/ESC), and DEL stay in escape state per VT500.
 	}
-	if i < len(s) && s[i] >= 0x30 && s[i] <= 0x7e {
-		return i + 1
-	}
-	return i
+	return len(s)
 }
 
 func skip8BitC1Seq(s string, r rune, sz int) int {
@@ -204,12 +214,17 @@ func skip8BitC1Seq(s string, r rune, sz int) int {
 
 func skipCSIBody(s string, start int) int {
 	for i := start; i < len(s); i++ {
-		if s[i] >= 0x40 && s[i] <= 0x7e {
+		b := s[i]
+		if b >= 0x40 && b <= 0x7e {
 			return i + 1
 		}
-		if s[i] < 0x20 || s[i] > 0x3f {
+		if b == 0x18 || b == 0x1a {
+			return i + 1
+		}
+		if b == 0x1b || b >= 0x80 {
 			return i
 		}
+		// 0x20..0x3f params/intermediates, embedded C0 (excluding CAN/SUB/ESC), and DEL stay in CSI per VT500/ECMA-48.
 	}
 	return len(s)
 }

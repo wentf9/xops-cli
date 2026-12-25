@@ -188,7 +188,7 @@ func TestWindowsDriveRootWorkDirRendering(t *testing.T) {
 	pwshProf, _ := NewLaunchProfile(LaunchProfileSpec{Dialect: algebraic.Some(DialectPowerShell), Interpreter: InterpreterPwsh, Login: LoginModeInherit})
 
 	assertBoundRenderContains(t, rootIntent, cmdSrvProf, []string{"(cd /d C:/ || exit 1) && dir"})
-	assertBoundRenderContains(t, rootIntent, cmdExeProf, []string{`cmd.exe /d /s /c "(cd /d C:/ || exit 1) && dir"`})
+	assertBoundRenderContains(t, rootIntent, cmdExeProf, []string{`cmd.exe /d /s /c ^"^(cd /d C:/ ^|^| exit 1^) ^&^& dir^"`})
 	assertBoundRenderContains(t, rootIntent, psSrvProf, []string{"Set-Location -LiteralPath 'C:/' -ErrorAction Stop", "dir"})
 
 	psScript, err := NewCommandPlan(CommandPlanSpec{
@@ -255,13 +255,13 @@ func TestCmdBodyOperatorPrecedenceGrouping(t *testing.T) {
 			name: "interpreter_cmd_wrapper_work_dir_only",
 			prof: cmdExeProf,
 			spec: CommandIntentSpec{Kind: PlanKindCommand, Command: "dir", WorkDir: algebraic.Some(wdRoot)},
-			want: `cmd.exe /d /s /c "(cd /d C:/ || exit 1) && dir"`,
+			want: `cmd.exe /d /s /c ^"^(cd /d C:/ ^|^| exit 1^) ^&^& dir^"`,
 		},
 		{
 			name: "interpreter_cmd_wrapper_work_dir_and_env",
 			prof: cmdExeProf,
 			spec: CommandIntentSpec{Kind: PlanKindCommand, Command: "dir", WorkDir: algebraic.Some(wdRoot), Env: map[string]string{"K": "V"}},
-			want: `cmd.exe /d /s /c "(cd /d C:/ || exit 1) && (set "K=V" || exit 1) && dir"`,
+			want: `cmd.exe /d /s /c ^"^(cd /d C:/ ^|^| exit 1^) ^&^& ^(set ^"K=V^" ^|^| exit 1^) ^&^& dir^"`,
 		},
 	}
 	for _, tc := range cases {

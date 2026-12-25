@@ -350,7 +350,7 @@ func assertCmdRenderingAndQuoting(t *testing.T, wd pathalg.RemotePath) {
 		WorkDir: algebraic.Some(wd), Env: map[string]string{"APP": "hello world"},
 	})
 	out, err := pCmd.RenderCommand()
-	want := `cmd.exe /d /s /c "(cd /d /tmp || exit 1) && (set "APP=hello world" || exit 1) && echo "a=b" "hello world""`
+	want := `cmd.exe /d /s /c ^"^(cd /d /tmp ^|^| exit 1^) ^&^& ^(set ^"APP=hello world^" ^|^| exit 1^) ^&^& echo ^"a=b^" ^"hello world^"^"`
 	if err != nil || out != want {
 		t.Fatalf("cmd 渲染异常: got=%q want=%q err=%v", out, want, err)
 	}

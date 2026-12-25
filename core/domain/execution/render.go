@@ -165,7 +165,7 @@ func (p CommandPlan) renderPOSIXInterpreter() (string, error) {
 
 func buildPOSIXPrefix(wdOpt algebraic.Option[pathalg.RemotePath], env []envEntry) (string, error) {
 	if wd, ok := wdOpt.Get(); ok {
-		if _, err := QuotePOSIX(wd.String()); err != nil {
+		if _, err := QuotePOSIX(safeDashWorkDir(wd.String())); err != nil {
 			return "", err
 		}
 	}
@@ -177,11 +177,19 @@ func buildPOSIXPrefix(wdOpt algebraic.Option[pathalg.RemotePath], env []envEntry
 	return buildPOSIXPrefixTrusted(wdOpt, env), nil
 }
 
+// Map bare "-" to "./-" because POSIX and Fish `cd -- '-'` still target $OLDPWD / dirh.
+func safeDashWorkDir(wdPath string) string {
+	if wdPath == "-" {
+		return "./-"
+	}
+	return wdPath
+}
+
 func buildPOSIXPrefixTrusted(wdOpt algebraic.Option[pathalg.RemotePath], env []envEntry) string {
 	var b strings.Builder
 	if wd, ok := wdOpt.Get(); ok {
 		b.WriteString("cd -- ")
-		b.WriteString(quotePOSIXTrusted(wd.String()))
+		b.WriteString(quotePOSIXTrusted(safeDashWorkDir(wd.String())))
 		b.WriteString(" || exit $?; ")
 	}
 	for _, kv := range env {
@@ -194,12 +202,19 @@ func buildPOSIXPrefixTrusted(wdOpt algebraic.Option[pathalg.RemotePath], env []e
 	return b.String()
 }
 
-// Append '/' to bare Windows drive roots ("C:" -> "C:/") so cd /d and Set-Location target the drive root, not the drive's current dir.
+// Strip Win32-OpenSSH leading '/' ("/C:/..." -> "C:/...") and append '/' to bare drive roots ("C:" -> "C:/")
+// so cd /d and Set-Location target the drive root rather than failing or using the drive's current dir.
 func renderWindowsWorkDir(wd pathalg.RemotePath) string {
-	if wd.IsWindowsDriveRoot() && wd.IsWindowsDrive() {
-		return wd.String() + "/"
+	s := wd.String()
+	if wd.IsAbs() {
+		if winAbs, ok := wd.AsSFTPWindowsAbs(); ok {
+			s = strings.TrimPrefix(winAbs.String(), "/")
+		}
 	}
-	return wd.String()
+	if wd.IsWindowsDriveRoot() {
+		return s + "/"
+	}
+	return s
 }
 
 func buildPowerShellPrologue(wdOpt algebraic.Option[pathalg.RemotePath], env []envEntry) ([]string, error) {
@@ -250,7 +265,13 @@ func (p CommandPlan) renderPowerShellBody() (string, error) {
 		body = "& " + quoted
 	}
 	lines = append(lines, body)
-	return strings.Join(lines, "; "), nil
+	rendered := strings.Join(lines, "; ")
+	if p.profile.Interpreter() == InterpreterServer {
+		if size := utf16CodeUnitLen(rendered); size > maxWindowsCommandLineChars {
+			return "", fmt.Errorf("%w: powershell_command size %d exceeds limit %d", ErrInvalidCommandPlan, size, maxWindowsCommandLineChars)
+		}
+	}
+	return rendered, nil
 }
 
 func (p CommandPlan) renderPowerShellInterpreter() (string, error) {
@@ -274,8 +295,12 @@ func (p CommandPlan) renderPowerShellInterpreter() (string, error) {
 		return "", err
 	}
 	cmd := exe + " -NoProfile -NonInteractive -EncodedCommand " + encoded
-	if len(cmd) > maxWindowsCommandLineChars {
-		return "", fmt.Errorf("%w: powershell_command size %d exceeds limit %d", ErrInvalidCommandPlan, len(cmd), maxWindowsCommandLineChars)
+	limit := maxWindowsCommandLineChars
+	if p.profile.Dialect() == DialectCmd {
+		limit = maxCmdCommandLineChars
+	}
+	if size := utf16CodeUnitLen(cmd); size > limit {
+		return "", fmt.Errorf("%w: powershell_command size %d exceeds limit %d", ErrInvalidCommandPlan, size, limit)
 	}
 	return cmd, nil
 }
@@ -298,7 +323,12 @@ func (p CommandPlan) renderCmdBody() (string, error) {
 		if err := validateCmdText(kv.value, "cmd_env_value"); err != nil {
 			return "", err
 		}
-		parts = append(parts, fmt.Sprintf(`(set "%s=%s" || exit 1)`, kv.key, kv.value))
+		if kv.value == "" {
+			// In cmd.exe, `set "K="` returns ERRORLEVEL=1 when K was previously unset; define first then clear.
+			parts = append(parts, fmt.Sprintf(`(set "%s=1" && set "%s=" || exit 1)`, kv.key, kv.key))
+		} else {
+			parts = append(parts, fmt.Sprintf(`(set "%s=%s" || exit 1)`, kv.key, kv.value))
+		}
 	}
 	body := p.command
 	if len(p.argv) > 0 {
@@ -312,15 +342,40 @@ func (p CommandPlan) renderCmdBody() (string, error) {
 	if strings.ContainsAny(rendered, "\r\n") {
 		return "", fmt.Errorf("%w: cmd_command contains forbidden control or unquotable characters", ErrInvalidShellQuote)
 	}
+	if size := utf16CodeUnitLen(rendered); size > maxCmdCommandLineChars {
+		return "", fmt.Errorf("%w: cmd_command size %d exceeds limit %d", ErrInvalidCommandPlan, size, maxCmdCommandLineChars)
+	}
 	return rendered, nil
 }
 
 func (p CommandPlan) renderCmdInterpreter() (string, error) {
+	if p.profile.Dialect() != DialectCmd {
+		return "", fmt.Errorf("%w: incompatible launch profile (dialect=%s, interpreter=%s)", ErrUnsupportedExecutionCombination, p.profile.Dialect().String(), InterpreterCmd.String())
+	}
 	body, err := p.renderCmdBody()
 	if err != nil {
 		return "", err
 	}
-	return `cmd.exe /d /s /c "` + body + `"`, nil
+	// Caret-escape outer cmd.exe metacharacters (including wrapper quotes) so outer quote parity stays OFF
+	// and inner `cmd.exe /d /s /c` receives `"<body>"` intact as a single command invocation.
+	cmd := `cmd.exe /d /s /c ^"` + escapeCmdOuter(body) + `^"`
+	if size := utf16CodeUnitLen(cmd); size > maxCmdCommandLineChars {
+		return "", fmt.Errorf("%w: cmd_command size %d exceeds limit %d", ErrInvalidCommandPlan, size, maxCmdCommandLineChars)
+	}
+	return cmd, nil
+}
+
+func escapeCmdOuter(s string) string {
+	var b strings.Builder
+	b.Grow(len(s) + 16)
+	for i := range len(s) {
+		switch s[i] {
+		case '^', '"', '&', '|', '<', '>', '(', ')':
+			b.WriteByte('^')
+		}
+		b.WriteByte(s[i])
+	}
+	return b.String()
 }
 
 func joinQuoted(args []string, quote func(string) (string, error)) (string, error) {

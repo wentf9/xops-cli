@@ -21,6 +21,7 @@ const (
 
 	maxCommandBytes            = 1 << 20
 	maxWindowsCommandLineChars = 32767 // Windows CreateProcessW UTF-16 command line limit
+	maxCmdCommandLineChars     = 8191  // Windows cmd.exe command-line buffer limit
 	maxArgvCount               = 1024
 	maxArgBytes                = 64 << 10
 	maxEnvCount                = 256
@@ -93,6 +94,18 @@ func isForbiddenCommandRune(r rune) bool {
 
 func hasForbiddenCommandText(s string) bool {
 	return !utf8.ValidString(s) || strings.IndexByte(s, 0) >= 0 || strings.ContainsFunc(s, isForbiddenCommandRune)
+}
+
+func utf16CodeUnitLen(s string) int {
+	n := 0
+	for _, r := range s {
+		if r >= 0x10000 {
+			n += 2
+		} else {
+			n++
+		}
+	}
+	return n
 }
 
 func isValidEnvKey(k string) bool { return security.IsValidEnvVarNameMax(k, maxEnvKeyLen) }

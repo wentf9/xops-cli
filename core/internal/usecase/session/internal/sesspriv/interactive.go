@@ -81,6 +81,9 @@ func resolveActiveInteractivePrivilege(in InteractivePrivilegeInput, pol invento
 	if err != nil {
 		return ResolvedInteractivePrivilege{}, err
 	}
+	if err := validatePolicyPrivilegePreApproval(methodSpec, in.TargetUser, in.Timeout, pol.NonInteractive(), pol.PromptPattern()); err != nil {
+		return ResolvedInteractivePrivilege{}, err
+	}
 	return ResolvedInteractivePrivilege{
 		Active:         true,
 		MethodSpec:     methodSpec,

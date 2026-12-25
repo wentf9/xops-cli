@@ -144,8 +144,19 @@ func resolveExplicitPrivilege(in PrivilegePlanInput) (ResolvedPrivilegePlan, err
 	if in.CommandIntent.IsSome() {
 		return ResolvedPrivilegePlan{}, domi18n.EF(sessplan.ErrInvalidRequest, domi18n.KeyCommonMutuallyExclusive, domi18n.Str("first", "Privilege"), domi18n.Str("second", "CommandIntent"))
 	}
-	if pol, hasPol := in.Policy.Get(); hasPol && !pol.IsValid() {
-		return ResolvedPrivilegePlan{}, domi18n.EF(sessplan.ErrInvalidRequest, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "PrivilegePolicy"))
+	if in.TargetUser.IsSome() {
+		return ResolvedPrivilegePlan{}, domi18n.EF(sessplan.ErrInvalidRequest, domi18n.KeyCommonMutuallyExclusive, domi18n.Str("first", "Privilege"), domi18n.Str("second", "TargetUser"))
+	}
+	if in.Timeout.IsSome() {
+		return ResolvedPrivilegePlan{}, domi18n.EF(sessplan.ErrInvalidRequest, domi18n.KeyCommonMutuallyExclusive, domi18n.Str("first", "Privilege"), domi18n.Str("second", "Timeout"))
+	}
+	if pol, hasPol := in.Policy.Get(); hasPol {
+		if !pol.IsValid() {
+			return ResolvedPrivilegePlan{}, domi18n.EF(sessplan.ErrInvalidRequest, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "PrivilegePolicy"))
+		}
+		if pol.Method() == inventory.PrivilegePolicyNone {
+			return ResolvedPrivilegePlan{}, domi18n.EF(sessplan.ErrInvalidRequest, domi18n.KeyCommonStateForbidden, domi18n.Str("action", "exec_privileged"), domi18n.Str("state", "privilege_none"))
+		}
 	}
 	target, err := sessplan.ResolveEffectiveCommandWithWorkDir(
 		in.Privilege.Command(), algebraic.None[execution.CommandIntent](), in.WorkDir,
@@ -176,6 +187,9 @@ func resolvePolicyPrivilege(in PrivilegePlanInput, pol inventory.PrivilegePolicy
 	if err != nil {
 		return ResolvedPrivilegePlan{}, err
 	}
+	if err := validatePolicyPrivilegePreApproval(methodSpec, in.TargetUser, in.Timeout, pol.NonInteractive(), pol.PromptPattern()); err != nil {
+		return ResolvedPrivilegePlan{}, err
+	}
 	if !methodSpec.IsAuto() {
 		if boundPlan, ok := target.Plan(); ok {
 			if _, err := ports.NewPrivilegeRequest(ports.PrivilegeRequestSpec{
@@ -191,6 +205,33 @@ func resolvePolicyPrivilege(in PrivilegePlanInput, pol inventory.PrivilegePolicy
 		TargetUser: in.TargetUser, Timeout: in.Timeout,
 		PromptPattern: pol.PromptPattern(), NonInteractive: pol.NonInteractive(),
 	}, nil
+}
+
+// Validate method/prompt_pattern/target_user/timeout against ports rules before approval even for auto or unbound CommandIntent.
+func validatePolicyPrivilegePreApproval(
+	methodSpec PrivilegeMethodSpec,
+	targetUser algebraic.Option[option.Username],
+	timeout algebraic.Option[algebraic.Duration],
+	nonInteractive bool,
+	promptPattern algebraic.Option[string],
+) error {
+	if methodSpec.IsAuto() {
+		if promptPattern.IsSome() {
+			return domi18n.EF(sessplan.ErrInvalidRequest, domi18n.KeyCommonMutuallyExclusive, domi18n.Str("first", "auto"), domi18n.Str("second", "prompt_pattern"))
+		}
+		return nil
+	}
+	if _, err := ports.NewPrivilegeStreamRequest(ports.PrivilegeStreamRequestSpec{
+		Method:         methodSpec.Method(),
+		Mode:           ports.PrivilegeStreamModeInteractiveShell,
+		TargetUser:     targetUser,
+		NonInteractive: nonInteractive,
+		Timeout:        timeout,
+		PromptPattern:  promptPattern,
+	}); err != nil {
+		return domi18n.WrapSentinel(sessplan.ErrInvalidRequest, err)
+	}
+	return nil
 }
 
 func resolvePolicyCommandOrIntent(in PrivilegePlanInput) (cmdbind.Target, error) {
