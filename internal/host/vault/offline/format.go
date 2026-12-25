@@ -56,6 +56,11 @@ func (m parsedVaultMeta) wrapFingerprint() [32]byte {
 	h := sha256.New()
 	_, _ = h.Write([]byte("xops.vault.offline.v2.wrap_fp:"))
 	writeHashLenPrefixed(h, []byte(m.kdf))
+	var kdfParamsBuf [9]byte
+	binary.BigEndian.PutUint32(kdfParamsBuf[0:4], m.params.TimeCost())
+	binary.BigEndian.PutUint32(kdfParamsBuf[4:8], m.params.MemoryKiB())
+	kdfParamsBuf[8] = m.params.Threads()
+	writeHashLenPrefixed(h, kdfParamsBuf[:])
 	writeHashLenPrefixed(h, m.salt)
 	writeHashLenPrefixed(h, m.wrapNonce)
 	writeHashLenPrefixed(h, m.wrappedDEK)
@@ -74,6 +79,12 @@ func (m parsedVaultMeta) sessionCacheDEKKeyID(epoch uint64) string {
 	var epochBuf [8]byte
 	binary.BigEndian.PutUint64(epochBuf[:], epoch)
 	writeHashLenPrefixed(h, epochBuf[:])
+	var storeCountBuf [8]byte
+	binary.BigEndian.PutUint64(storeCountBuf[:], uint64(len(m.stores)))
+	writeHashLenPrefixed(h, storeCountBuf[:])
+	for _, s := range m.stores {
+		writeHashLenPrefixed(h, []byte(s))
+	}
 	return "fp-" + hex.EncodeToString(h.Sum(nil))
 }
 
@@ -90,6 +101,8 @@ func (m parsedVaultMeta) matchesMetaIdentity(other parsedVaultMeta) bool {
 	return m.generation == other.generation &&
 		m.dekKeyID == other.dekKeyID &&
 		m.activeItemsDir() == other.activeItemsDir() &&
+		m.params == other.params &&
+		slices.Equal(m.stores, other.stores) &&
 		m.wrapFingerprint() == other.wrapFingerprint()
 }
 

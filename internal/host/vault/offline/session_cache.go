@@ -197,7 +197,7 @@ func (v *Vault) autoUnlockFromSessionCache(ctx context.Context) (cipher.AEAD, va
 		}
 		return nil, vaultSession{}, err
 	}
-	if !ok || len(dek) != vaultDEKBytes {
+	if !ok || len(dek) != vaultDEKBytes || !slices.Equal(cachedStores, meta.stores) {
 		return nil, vaultSession{}, ports.ErrVaultLocked
 	}
 	dataAEAD, err := chacha20poly1305.NewX(dek)
@@ -216,9 +216,6 @@ func (v *Vault) autoUnlockFromSessionCache(ctx context.Context) (cipher.AEAD, va
 		v.aead, v.generation, v.dekKeyID, v.itemsDir, v.metaFingerprint, v.explicitlyLocked = dataAEAD, sess.gen, sess.dekKeyID, sess.itemsDir, sess.metaFingerprint, false
 		sess.lockGen = v.lockGen
 		v.storeNames = slices.Clone(meta.stores)
-		if len(cachedStores) > 0 {
-			v.storeNames = slices.Clone(cachedStores)
-		}
 		v.touchActivityLocked()
 		return nil
 	}); err != nil {

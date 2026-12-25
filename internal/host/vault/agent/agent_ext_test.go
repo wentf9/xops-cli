@@ -1619,16 +1619,18 @@ func TestAgent_MinEpochBarrierRetentionTTLAndEviction(t *testing.T) {
 	if err := cli.EvictAtEpoch(ctx, overflowID, 2); err == nil {
 		t.Fatal("257th fresh EvictAtEpoch succeeded, want fail-closed error")
 	}
-	// An active epoch=0 entry holds no reserved barrier slot; EvictAll must fail closed
-	// when bumping its barrier to epoch=1 cannot fit inside the 256 fresh barriers.
+	// Every active entry (including epoch=0) must reserve a minEpochs barrier slot so
+	// subsequent Evict/EvictAll cannot partially wipe entries without installing barriers;
+	// storing an epoch=0 vault when 256 fresh barriers exist must fail closed.
 	zeroEpID := testVaultID("barrier-zero-epoch")
-	if err := cli.Store(ctx, offline.SessionKey{VaultID: zeroEpID, DEKKeyID: "z", Epoch: 0}, testDEK(0x33), []string{"s"}, time.Hour); err != nil {
-		t.Fatalf("Store(zeroEp): %v", err)
+	if err := cli.Store(ctx, offline.SessionKey{VaultID: zeroEpID, DEKKeyID: "z", Epoch: 0}, testDEK(0x33), []string{"s"}, time.Hour); err == nil {
+		t.Fatal("Store(zeroEp, epoch=0) with 256 fresh barriers succeeded, want fail-closed error")
 	}
-	if err := cli.EvictAll(ctx); err == nil {
-		t.Fatal("EvictAll with full fresh minEpochs for epoch=0 entry succeeded, want fail-closed error")
+	// EvictAll updates keepID's reserved slot in-place and succeeds cleanly.
+	if err := cli.EvictAll(ctx); err != nil {
+		t.Fatalf("EvictAll with reserved active entry failed: %v", err)
 	}
-	// Restore keepID so subsequent checks match.
+	// Restore keepID at epoch=2 (subsuming EvictAll's epoch=1 transient barrier immediately).
 	if err := cli.Store(ctx, offline.SessionKey{VaultID: keepID, DEKKeyID: "k", Epoch: 2}, testDEK(0x11), []string{"s"}, time.Hour); err != nil {
 		t.Fatalf("Store(keep epoch=2): %v", err)
 	}
