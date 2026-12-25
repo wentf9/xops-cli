@@ -157,37 +157,23 @@ func decisionApprovalRiskIncreased(lexical, canonical GuardrailDecision) bool {
 }
 
 func diffScopedPaths(lexical, canonical []ScopedPath) (addedProtected []string, recursiveExpanded bool) {
-	unmatchedCanRec := 0
 	for _, cp := range canonical {
-		isAddedProt, samePathFlip, unmatchedRec := classifyCanonicalScopedPath(lexical, cp)
+		isAddedProt, recExpanded := classifyCanonicalScopedPath(lexical, cp)
 		if isAddedProt {
 			addedProtected = append(addedProtected, cp.path)
 		}
-		recursiveExpanded = recursiveExpanded || samePathFlip
-		if unmatchedRec {
-			unmatchedCanRec++
-		}
+		recursiveExpanded = recursiveExpanded || recExpanded
 	}
-	return addedProtected, recursiveExpanded || unmatchedCanRec > countDisappearedRecursivePaths(lexical, canonical)
+	return addedProtected, recursiveExpanded
 }
 
-func classifyCanonicalScopedPath(lexical []ScopedPath, cp ScopedPath) (addedProtected, samePathFlip, unmatchedRec bool) {
+func classifyCanonicalScopedPath(lexical []ScopedPath, cp ScopedPath) (addedProtected, recExpanded bool) {
 	lp, matched := findScopedPath(lexical, cp.path)
 	isProt := len(cp.protectedZones) > 0
 	if !matched {
-		return isProt, false, cp.recursive
+		return isProt, cp.recursive
 	}
-	return isProt && !isSubsetSortedStrings(cp.protectedZones, lp.protectedZones), cp.recursive && !lp.recursive, false
-}
-
-func countDisappearedRecursivePaths(lexical, canonical []ScopedPath) int {
-	count := 0
-	for _, lp := range lexical {
-		if _, exists := findScopedPath(canonical, lp.path); lp.recursive && !exists {
-			count++
-		}
-	}
-	return count
+	return isProt && !isSubsetSortedStrings(cp.protectedZones, lp.protectedZones), cp.recursive && !lp.recursive
 }
 
 func findScopedPath(sorted []ScopedPath, target string) (ScopedPath, bool) {

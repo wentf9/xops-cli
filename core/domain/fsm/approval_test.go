@@ -238,6 +238,69 @@ func TestApprovalIdentityDriftAndBenignRound2Pinning(t *testing.T) {
 		stInv, _, _, err := TransitionApproval(stPinned, inDeny)
 		assertApprovalPhase(t, stInv, err, ApprovalPhaseTokenInvalidated)
 	})
+
+	t.Run("one_to_one_recursive_path_swap_forces_challenge_and_invalidates_reprobe", func(t *testing.T) {
+		mkRecBind := func(path string) security.OperationBinding {
+			b, bErr := security.NewOperationBinding(security.OperationBindingSpec{
+				Capability:     security.CapabilityKindOf[security.CapFileMut](),
+				Tool:           "sftp",
+				Action:         "remove_tree",
+				NodeID:         "prod-1",
+				RecursivePaths: []string{path},
+			})
+			if bErr != nil {
+				t.Fatalf("NewOperationBinding(%q): %v", path, bErr)
+			}
+			return b
+		}
+		mkRecSnap := func(path string) security.ScopeSnapshot {
+			sp, sErr := security.NewScopedPath(path, true)
+			if sErr != nil {
+				t.Fatalf("NewScopedPath(%q): %v", path, sErr)
+			}
+			sn, sErr := security.NewScopeSnapshot(security.ScopeSnapshotSpec{
+				Capability: security.CapabilityKindOf[security.CapFileMut](),
+				TargetNode: "prod-1",
+				Verdict:    security.VerdictAllow,
+				Risk:       security.RiskSafe,
+				Decision:   security.NewDecisionAllow("ok"),
+				Paths:      []security.ScopedPath{sp},
+			})
+			if sErr != nil {
+				t.Fatalf("NewScopeSnapshot(%q): %v", path, sErr)
+			}
+			return sn
+		}
+		lexRecBind, canRecBind := mkRecBind("/tmp/a"), mkRecBind("/var/b")
+		lexRecSnap, canRecSnap := mkRecSnap("/tmp/a"), mkRecSnap("/var/b")
+		recCtx, err := NewApprovalContext(ApprovalContextSpec{OperationID: opID, LexicalBinding: lexRecBind, LexicalSnapshot: lexRecSnap})
+		if err != nil {
+			t.Fatalf("NewApprovalContext: %v", err)
+		}
+
+		// Round-1: 1-to-1 recursive redirect must escalate and force challenge.
+		st1, _ := NewApprovalState(recCtx)
+		st1, _, _, err = TransitionApproval(st1, ApprovalInputEvaluateLexical(true))
+		assertApprovalPhase(t, st1, err, ApprovalPhaseCanonicalizing)
+		inCan, _ := ApprovalInputCanonicalized(canRecSnap, canRecBind)
+		st1, _, _, err = TransitionApproval(st1, inCan)
+		assertApprovalPhase(t, st1, err, ApprovalPhaseEvaluatingEscalation)
+		st1, _, _, err = TransitionApproval(st1, ApprovalInputEvaluateEscalation())
+		assertApprovalPhase(t, st1, err, ApprovalPhaseChallengePending)
+		if !st1.Escalated() || !slices.Contains(st1.EscalationReasons(), security.EscalationRecursiveExpanded) {
+			t.Fatalf("1-to-1 recursive swap must include EscalationRecursiveExpanded: escalated=%v reasons=%v", st1.Escalated(), st1.EscalationReasons())
+		}
+
+		// Round-2 reprobe on un-enveloped approved state: 1-to-1 recursive redirect must invalidate.
+		st2, _ := NewApprovalState(recCtx)
+		st2, _, _, err = TransitionApproval(st2, ApprovalInputEvaluateLexical(false))
+		assertApprovalPhase(t, st2, err, ApprovalPhaseApproved)
+		st2Inv, _, _, err := TransitionApproval(st2, inCan)
+		assertApprovalPhase(t, st2Inv, err, ApprovalPhaseTokenInvalidated)
+		if !slices.Contains(st2Inv.EscalationReasons(), security.EscalationRecursiveExpanded) {
+			t.Fatalf("Round-2 1-to-1 recursive swap must record EscalationRecursiveExpanded: reasons=%v", st2Inv.EscalationReasons())
+		}
+	})
 }
 
 func makeIssuedApproval(t *testing.T, opID security.OperationID, path string, now time.Time) (ApprovalState, security.OperationBinding, security.Digest, security.GuardrailDecision) {

@@ -346,9 +346,48 @@ func TestEscalationRecursiveMultiPathRegression(t *testing.T) {
 			wantReason:    EscalationRecursiveExpanded,
 		},
 		{
-			name:          "良性一对一递归软链规范化(/var/run/d->/run/d)不误报升级",
+			name:          "一对一递归根替换(/var/run/d->/run/d)未落入词法递归集必须判定升级",
 			lexical:       snap(mustScopedPath(t, "/var/run/d", true)),
 			canonical:     snap(mustScopedPath(t, "/run/d", true)),
+			wantEscalated: true,
+			wantReason:    EscalationRecursiveExpanded,
+		},
+		{
+			name:          "Lean4反例:一对一递归重定向(/tmp/a->/var/b)不得被基数启发式绕过",
+			lexical:       snap(mustScopedPath(t, "/tmp/a", true)),
+			canonical:     snap(mustScopedPath(t, "/var/b", true)),
+			wantEscalated: true,
+			wantReason:    EscalationRecursiveExpanded,
+		},
+		{
+			name:          "多递归根中单个递归路径被一对一替换为新根必须判定升级",
+			lexical:       snap(mustScopedPath(t, "/tmp/a", true), mustScopedPath(t, "/tmp/b", true)),
+			canonical:     snap(mustScopedPath(t, "/tmp/a", true), mustScopedPath(t, "/var/c", true)),
+			wantEscalated: true,
+			wantReason:    EscalationRecursiveExpanded,
+		},
+		{
+			name:          "递归根收缩为词法递归集子集不误报升级",
+			lexical:       snap(mustScopedPath(t, "/tmp/a", true), mustScopedPath(t, "/tmp/b", true)),
+			canonical:     snap(mustScopedPath(t, "/tmp/a", true)),
+			wantEscalated: false,
+		},
+		{
+			name:          "同路径递归降级为非递归不误报升级",
+			lexical:       snap(mustScopedPath(t, "/tmp/a", true)),
+			canonical:     snap(mustScopedPath(t, "/tmp/a", false)),
+			wantEscalated: false,
+		},
+		{
+			name:          "同路径递归原样保持不误报升级",
+			lexical:       snap(mustScopedPath(t, "/tmp/a", true)),
+			canonical:     snap(mustScopedPath(t, "/tmp/a", true)),
+			wantEscalated: false,
+		},
+		{
+			name:          "词法重复路径经NewScopeSnapshot合并保留递归位(锚定Lean4唯一路径前提)",
+			lexical:       snap(mustScopedPath(t, "/tmp/a", false), mustScopedPath(t, "/tmp/a", true)),
+			canonical:     snap(mustScopedPath(t, "/tmp/a", true)),
 			wantEscalated: false,
 		},
 	}
@@ -362,6 +401,60 @@ func TestEscalationRecursiveMultiPathRegression(t *testing.T) {
 				t.Fatalf("期望包含原因 %v，实际=%v", tc.wantReason, res.Reasons())
 			}
 		})
+	}
+}
+
+func TestEscalationRecursiveSetMonotonicityExhaustive(t *testing.T) {
+	// Exhaustively verify diffScopedPaths recursive flag against the Lean 4 reference
+	// predicate postFixRecExpanded over all 3^4 x 3^4 (6561) combinations of 4 paths
+	// (each path: 0=absent, 1=non-recursive, 2=recursive).
+	ep22, _ := netaddr.ParseEndpoint("192.0.2.10:22")
+	universe := []string{"/tmp/a", "/tmp/b", "/var/c", "/srv/d"}
+	buildPaths := func(code int) []ScopedPath {
+		var out []ScopedPath
+		for _, p := range universe {
+			switch code % 3 {
+			case 1:
+				out = append(out, mustScopedPath(t, p, false))
+			case 2:
+				out = append(out, mustScopedPath(t, p, true))
+			}
+			code /= 3
+		}
+		return out
+	}
+	refRecExpanded := func(lex, can []ScopedPath) bool {
+		return slices.ContainsFunc(can, func(cp ScopedPath) bool {
+			if !cp.IsRecursive() {
+				return false
+			}
+			return !slices.ContainsFunc(lex, func(lp ScopedPath) bool {
+				return lp.Path() == cp.Path() && lp.IsRecursive()
+			})
+		})
+	}
+	mkSnap := func(paths []ScopedPath) ScopeSnapshot {
+		return mustSnapshot(t, ScopeSnapshotSpec{
+			Capability: CapabilityFileMut, TargetNode: "web-01", Endpoint: algebraic.Some(ep22),
+			Verdict: VerdictAllow, Risk: RiskModerate, Decision: NewDecisionAllow("allow"), Paths: paths,
+		})
+	}
+
+	const states = 81 // 3^4
+	snaps := make([]ScopeSnapshot, states)
+	for i := range states {
+		snaps[i] = mkSnap(buildPaths(i))
+	}
+	for i := range states {
+		lexPaths := snaps[i].Paths()
+		for j := range states {
+			canPaths := snaps[j].Paths()
+			res := InspectScopeEscalation(snaps[i], snaps[j])
+			wantRec := refRecExpanded(lexPaths, canPaths)
+			if gotRec := res.HasReason(EscalationRecursiveExpanded); gotRec != wantRec {
+				t.Fatalf("monotone mismatch for (%d -> %d): got=%v want=%v (lex=%v can=%v)", i, j, gotRec, wantRec, lexPaths, canPaths)
+			}
+		}
 	}
 }
 

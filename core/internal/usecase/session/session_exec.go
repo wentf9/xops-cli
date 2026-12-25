@@ -78,7 +78,8 @@ func (s *Service) executeSession(ctx context.Context, spec sessionRunSpec) (exec
 	}
 	gateReq, timeoutOpt, err := sesspriv.BuildSessionGateReq(sesspriv.SessionGateInput{
 		Pool: s.cfg.Pool, Plan: spec.plan, TargetHop: targetHop, NodeID: nodeID, Action: spec.action, Summary: spec.summary,
-		Command: spec.command, Subsystem: spec.subsystem, ForwardAgent: faRes, ForwardX11: fx11Res, StrictPaths: s.enforceStrictPaths(), SpillEnabled: spec.spillPlan.Enabled,
+		Command: spec.command, Subsystem: spec.subsystem, ForwardAgent: faRes, ForwardX11: fx11Res, StrictPaths: s.enforceStrictPaths(),
+		SpillEnabled: spec.spillPlan.Enabled, SpillArtifactID: spec.spillPlan.ArtifactID,
 		Risk: spec.risk, Approver: spec.approver, OperationStream: spec.operationStream,
 	})
 	if err != nil {

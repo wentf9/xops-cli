@@ -88,7 +88,7 @@ func (s *Service) ExecPrivilegedWithSpill(ctx context.Context, req PrivilegeExec
 	if err != nil {
 		return ExecSpillResult{Outcome: sessplan.NotStartedOutcome(execution.StartPhaseValidate, "invalid_spill_spec", err)}, err
 	}
-	gateReq, err := sesspriv.BuildPrivilegedGateReq(s.cfg.Gate.Policy(), s.cfg.Pool, s.enforceStrictPaths(), true, req, resolved, targetHop, nodeID)
+	gateReq, err := sesspriv.BuildPrivilegedGateReq(s.cfg.Gate.Policy(), s.cfg.Pool, s.enforceStrictPaths(), spillPlan, req, resolved, targetHop, nodeID)
 	if err != nil {
 		code := "invalid_binding"
 		if errors.Is(err, ErrEscalationScopeChanged) {

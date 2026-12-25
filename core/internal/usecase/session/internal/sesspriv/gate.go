@@ -33,29 +33,33 @@ type EscalationEval struct {
 }
 
 type PrivilegeGateInput struct {
-	Policy         gate.GuardrailPolicy
-	Pool           *pool.Pool
-	Plan           plan.SealedConnectionPlan
-	Resolved       ResolvedPrivilegePlan
-	PasswordRef    algebraic.Option[secret.Ref]
-	PromptMode     ports.PrivilegePromptMode
-	ForwardAgent   algebraic.Option[inventory.AgentSpec]
-	ForwardX11     sessplan.ForwardX11Resolution
-	TargetHop      plan.HopSpec
-	NodeID         string
-	Paths          []string
-	RecursivePaths []string
-	LexicalScope   algebraic.Option[security.ScopeSnapshot]
-	Risk           algebraic.Option[security.RiskLevel]
-	StrictPaths    bool
-	SpillEnabled   bool
-	Canonicalize   gate.CanonicalizeFunc
-	Approver       ports.ApprovalPort
-	Stream         *events.OperationStream
-	ExtraParams    map[string]string
+	Policy          gate.GuardrailPolicy
+	Pool            *pool.Pool
+	Plan            plan.SealedConnectionPlan
+	Resolved        ResolvedPrivilegePlan
+	PasswordRef     algebraic.Option[secret.Ref]
+	PromptMode      ports.PrivilegePromptMode
+	ForwardAgent    algebraic.Option[inventory.AgentSpec]
+	ForwardX11      sessplan.ForwardX11Resolution
+	TargetHop       plan.HopSpec
+	NodeID          string
+	Paths           []string
+	RecursivePaths  []string
+	LexicalScope    algebraic.Option[security.ScopeSnapshot]
+	Risk            algebraic.Option[security.RiskLevel]
+	StrictPaths     bool
+	SpillEnabled    bool
+	SpillArtifactID string
+	Canonicalize    gate.CanonicalizeFunc
+	Approver        ports.ApprovalPort
+	Stream          *events.OperationStream
+	ExtraParams     map[string]string
 }
 
 func BuildPrivilegeGateRequest(in PrivilegeGateInput) (gate.GateRequest[security.CapExecute], error) {
+	if err := validateSpillArtifactID(in.SpillEnabled, in.SpillArtifactID); err != nil {
+		return algebraic.Zero[gate.GateRequest[security.CapExecute]](), err
+	}
 	cmdDig, err := in.Resolved.CommandDigest()
 	if err != nil {
 		return algebraic.Zero[gate.GateRequest[security.CapExecute]](), err
@@ -81,7 +85,7 @@ func BuildPrivilegeGateRequest(in PrivilegeGateInput) (gate.GateRequest[security
 	}
 	canonIn := SessionCanonicalizeInput{
 		Pool: in.Pool, Plan: in.Plan, Inner: in.Canonicalize,
-		WorkDir: wdOpt, StrictPaths: in.StrictPaths, Spill: in.SpillEnabled,
+		WorkDir: wdOpt, StrictPaths: in.StrictPaths, Spill: in.SpillEnabled, SpillArtifactID: in.SpillArtifactID,
 	}
 	if NeedsSessionCanonicalizer(canonIn) {
 		preReq, preErr := sessplan.BuildGateReq[security.CapExecute](gateIn)
@@ -125,13 +129,8 @@ func buildSessionLexicalPaths(basePaths, baseRec []string, wdOpt algebraic.Optio
 	if wd, ok := wdOpt.Get(); ok && wd.IsValid() && !slices.Contains(paths, wd.String()) {
 		paths = append(paths, wd.String())
 	}
-	if spill {
-		if !slices.Contains(paths, RemoteSpillLexicalPlaceholder) {
-			paths = append(paths, RemoteSpillLexicalPlaceholder)
-		}
-		if !slices.Contains(recPaths, RemoteSpillLexicalPlaceholder) {
-			recPaths = append(recPaths, RemoteSpillLexicalPlaceholder)
-		}
+	if spill && !slices.Contains(paths, RemoteSpillLexicalPlaceholder) {
+		paths = append(paths, RemoteSpillLexicalPlaceholder)
 	}
 	return paths, recPaths
 }
@@ -252,6 +251,7 @@ type SessionGateInput struct {
 	ForwardX11      sessplan.ForwardX11Resolution
 	StrictPaths     bool
 	SpillEnabled    bool
+	SpillArtifactID string
 	Risk            algebraic.Option[security.RiskLevel]
 	Approver        ports.ApprovalPort
 	OperationStream *events.OperationStream
@@ -260,6 +260,9 @@ type SessionGateInput struct {
 func BuildSessionGateReq(in SessionGateInput) (gate.GateRequest[security.CapExecute], algebraic.Option[algebraic.Duration], error) {
 	var cmdDigOpt algebraic.Option[security.Digest]
 	var timeoutOpt algebraic.Option[algebraic.Duration]
+	if err := validateSpillArtifactID(in.SpillEnabled, in.SpillArtifactID); err != nil {
+		return algebraic.Zero[gate.GateRequest[security.CapExecute]](), timeoutOpt, err
+	}
 	var wdOpt algebraic.Option[pathalg.RemotePath]
 	var cmdTexts []string
 	var auditCmd string
@@ -291,7 +294,7 @@ func BuildSessionGateReq(in SessionGateInput) (gate.GateRequest[security.CapExec
 	}
 	canonIn := SessionCanonicalizeInput{
 		Pool: in.Pool, Plan: in.Plan, BaseBinding: req.Binding(),
-		WorkDir: wdOpt, StrictPaths: in.StrictPaths, Spill: in.SpillEnabled,
+		WorkDir: wdOpt, StrictPaths: in.StrictPaths, Spill: in.SpillEnabled, SpillArtifactID: in.SpillArtifactID,
 	}
 	if !NeedsSessionCanonicalizer(canonIn) {
 		return req, timeoutOpt, nil
@@ -320,7 +323,8 @@ func buildSessionGateParams(in SessionGateInput) map[string]string {
 func BuildPrivilegedGateReq(
 	pol gate.GuardrailPolicy,
 	p *pool.Pool,
-	strictPaths, spillEnabled bool,
+	strictPaths bool,
+	spillPlan ResolvedSpillPlan,
 	req sessapi.PrivilegeExecRequest,
 	resolved ResolvedPrivilegePlan,
 	targetHop plan.HopSpec,
@@ -333,7 +337,7 @@ func BuildPrivilegedGateReq(
 		TargetHop: targetHop, NodeID: nodeID,
 		Paths: req.Paths, RecursivePaths: req.RecursivePaths,
 		LexicalScope: req.LexicalScope, Risk: req.Risk,
-		StrictPaths: strictPaths, SpillEnabled: spillEnabled,
+		StrictPaths: strictPaths, SpillEnabled: spillPlan.Enabled, SpillArtifactID: spillPlan.ArtifactID,
 		Canonicalize: req.Canonicalize, Approver: req.Approver, Stream: req.OperationStream,
 	})
 }

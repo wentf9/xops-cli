@@ -7,6 +7,7 @@ import (
 	"io"
 	"io/fs"
 	"net"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -834,6 +835,23 @@ func TestSession_RemoteSpill_TwoStepApprovalAndRootEscalation(t *testing.T) {
 	if prRoot.Envelope().Risk() != security.RiskDangerous {
 		t.Fatalf("expected Risk=RiskDangerous, got %s", prRoot.Envelope().Risk())
 	}
+
+	// File-level protected rule matching the deterministic spill log file must still force RiskDangerous approval.
+	rigSpillFileProt, cleanupSpillFileProt := newP2SessRig(t, p2SessRigOpts{
+		profile:   gate.PolicyProfileStrictAgent,
+		thresh:    security.RiskDangerous,
+		protected: []string{"/home/alice/.cache/xops-mcp/*.log"},
+		dialer:    &spillTestDialer{rfs: rfs, homeDir: aliceHome, stdout: bigPayload},
+	})
+	defer cleanupSpillFileProt()
+	denyFileAppr := newSessApprover(ports.ApprovalDecisionDenied)
+	_, err = rigSpillFileProt.svc.ExecWithSpill(ctx, ucsess.ExecRequest{
+		Plan: connPlan, NodeID: "node-spill-1", Command: cmd, Approver: denyFileAppr,
+	}, spillSpec)
+	prFile := assertSessPromptRequest(t, err, denyFileAppr, "ExecWithSpill(protected spill log file)")
+	if prFile.Envelope().Risk() != security.RiskDangerous || !prFile.Escalated() {
+		t.Fatalf("expected Escalated+RiskDangerous for protected spill log file, got risk=%s escalated=%v", prFile.Envelope().Risk(), prFile.Escalated())
+	}
 }
 
 func TestSession_RemoteSpill_SymlinkAndSizeCapNonFatal(t *testing.T) {
@@ -887,6 +905,159 @@ func TestSession_RemoteSpill_SymlinkAndSizeCapNonFatal(t *testing.T) {
 	}
 	if !errors.Is(resSym.Spill.SpillError, ports.ErrSymlinkRejected) {
 		t.Fatalf("expected SpillError wrapping ErrSymlinkRejected, got %v", resSym.Spill.SpillError)
+	}
+}
+
+func TestSession_ExecPrivilegedWithSpill_InnerCanonicalizerRecursiveSwapAndLexicalScope(t *testing.T) {
+	defer goleak.VerifyNone(t)
+	ctx := context.Background()
+	clk := sim.NewSimClock(sim.DefaultBaseTime())
+	rfs := sim.NewSimRemoteFS(clk)
+	aliceHome := mustP2RemotePath(t, "/home/alice")
+	if err := rfs.MkdirAll(ctx, aliceHome, 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	bigPayload := bytes.Repeat([]byte("S"), 128)
+	connPlan := mustTestPlan(t, "")
+	targetHop, _ := connPlan.Target()
+	cmd := mustArgvPlan(t, mustProfile(t, execution.DialectPOSIX, execution.InterpreterSH), "echo", "priv-spill")
+	cmdDig, err := cmd.Digest()
+	if err != nil {
+		t.Fatalf("cmd.Digest: %v", err)
+	}
+	privPol := mustSudoPolicy(t, true)
+	spillSpec := ucsess.RemoteSpillSpec{Enabled: true, MaxInlineBytes: 16, ArtifactID: "art99"}
+
+	lexNeedApp, err := security.NewDecisionNeedApproval(security.RiskDangerous, "pre-approved lexical scope")
+	if err != nil {
+		t.Fatalf("NewDecisionNeedApproval: %v", err)
+	}
+	spRecA, _ := security.NewScopedPath("/tmp/a", true)
+	spSpillPlaceholder, _ := security.NewScopedPath("~/.cache/xops-mcp", false)
+	lexSnap, err := security.NewScopeSnapshot(security.ScopeSnapshotSpec{
+		Capability: security.CapabilityExecute,
+		TargetNode: "node-spill-1",
+		Endpoint:   algebraic.Some(targetHop.Endpoint()),
+		Verdict:    security.VerdictAllow,
+		Risk:       security.RiskDangerous,
+		Decision:   lexNeedApp,
+		Paths:      []security.ScopedPath{spRecA, spSpillPlaceholder},
+	})
+	if err != nil {
+		t.Fatalf("NewScopeSnapshot: %v", err)
+	}
+
+	mkInnerBinding := func(canPaths, recPaths []string) security.OperationBinding {
+		boundSpec, bErr := plan.BindPlanTarget(connPlan, "node-spill-1", security.OperationBindingSpec{
+			Capability:     security.CapabilityExecute,
+			Tool:           "ssh",
+			Action:         "exec_privileged",
+			CanonicalPaths: canPaths,
+			RecursivePaths: recPaths,
+			CommandDigest:  algebraic.Some(cmdDig),
+			Parameters: map[string]string{
+				"user":                   targetHop.Username().String(),
+				"privilege_method":       "sudo",
+				"target_user":            "root",
+				"non_interactive":        "true",
+				"scope_escalated":        "false",
+				"privilege_password_ref": "none",
+				"privilege_prompt_mode":  "auto",
+				"prompt_pattern":         "default",
+				"privilege_timeout":      "default",
+				"spill_mode":             "remote_cache",
+			},
+		})
+		if bErr != nil {
+			t.Fatalf("BindPlanTarget: %v", bErr)
+		}
+		b, bErr := security.NewOperationBinding(boundSpec)
+		if bErr != nil {
+			t.Fatalf("NewOperationBinding: %v", bErr)
+		}
+		return b
+	}
+
+	// (1) Inner canonicalizer 1-for-1 recursive swap (/tmp/a -> /var/b) must force escalation challenge even under DirectOperator.
+	rigSwap, cleanupSwap := newP2SessRig(t, p2SessRigOpts{
+		profile:   gate.PolicyProfileDirectOperator,
+		dialer:    &spillTestDialer{rfs: rfs, homeDir: aliceHome, stdout: []byte("small")},
+		escalator: &interactiveSpyEscalator{inner: sim.NewSimPrivilegeEscalator(), outPayload: bigPayload},
+	})
+	defer cleanupSwap()
+	denySwap := newSessApprover(ports.ApprovalDecisionDenied)
+	_, err = rigSwap.svc.ExecPrivilegedWithSpill(ctx, ucsess.PrivilegeExecRequest{
+		Plan: connPlan, NodeID: "node-spill-1", Policy: algebraic.Some(privPol), Command: algebraic.Some(cmd),
+		RecursivePaths: []string{"/tmp/a"}, LexicalScope: algebraic.Some(lexSnap),
+		Canonicalize: func(context.Context) (gate.CanonicalizeResult, error) {
+			b := mkInnerBinding([]string{"~/.cache/xops-mcp"}, []string{"/var/b"})
+			return gate.CanonicalizeResult{Binding: b, Paths: []string{"~/.cache/xops-mcp"}, RecursivePaths: []string{"/var/b"}}, nil
+		},
+		Approver: denySwap,
+	}, spillSpec)
+	prSwap := assertSessPromptRequest(t, err, denySwap, "ExecPrivilegedWithSpill(1-to-1 recursive swap)")
+	if !prSwap.Escalated() {
+		t.Fatalf("expected Escalated=true on 1-to-1 recursive swap with spill")
+	}
+	if !slices.Equal(prSwap.Envelope().Binding().RecursivePaths(), []string{"/var/b"}) {
+		t.Fatalf("expected RecursivePaths=[/var/b] without spill pollution, got=%v", prSwap.Envelope().Binding().RecursivePaths())
+	}
+
+	// (2) Benign inner canonicalizer preserving /tmp/a (rec) and emitting placeholder must succeed without spurious escalation,
+	//     binding exact spillDir + exec-art99.log in CanonicalPaths and keeping RecursivePaths unpolluted.
+	rigOK, cleanupOK := newP2SessRig(t, p2SessRigOpts{
+		profile:   gate.PolicyProfileStrictAgent,
+		thresh:    security.RiskDangerous,
+		dialer:    &spillTestDialer{rfs: rfs, homeDir: aliceHome, stdout: bigPayload},
+		escalator: &interactiveSpyEscalator{inner: sim.NewSimPrivilegeEscalator(), outPayload: bigPayload},
+	})
+	defer cleanupOK()
+	apprOK := newSessApprover(ports.ApprovalDecisionApproved)
+	resOK, err := rigOK.svc.ExecPrivilegedWithSpill(ctx, ucsess.PrivilegeExecRequest{
+		Plan: connPlan, NodeID: "node-spill-1", Policy: algebraic.Some(privPol), Command: algebraic.Some(cmd),
+		RecursivePaths: []string{"/tmp/a"}, LexicalScope: algebraic.Some(lexSnap),
+		Canonicalize: func(context.Context) (gate.CanonicalizeResult, error) {
+			b := mkInnerBinding([]string{"~/.cache/xops-mcp"}, []string{"/tmp/a"})
+			return gate.CanonicalizeResult{Binding: b, Paths: []string{"~/.cache/xops-mcp"}, RecursivePaths: []string{"/tmp/a"}}, nil
+		},
+		Approver: apprOK,
+	}, spillSpec)
+	if err != nil {
+		t.Fatalf("benign ExecPrivilegedWithSpill failed: %v", err)
+	}
+	if !resOK.Spill.Spilled || resOK.Spill.SpillError != nil {
+		t.Fatalf("expected spill succeeded, got %+v", resOK.Spill)
+	}
+	lastBind := apprOK.LastRequest().Envelope().Binding()
+	if apprOK.LastRequest().Escalated() {
+		t.Fatalf("benign preserved recursive root + remote spill must not report Escalated=true")
+	}
+	if !slices.Equal(lastBind.RecursivePaths(), []string{"/tmp/a"}) {
+		t.Fatalf("RecursivePaths polluted: got=%v", lastBind.RecursivePaths())
+	}
+	if !slices.Contains(lastBind.CanonicalPaths(), "/home/alice/.cache/xops-mcp") ||
+		!slices.Contains(lastBind.CanonicalPaths(), "/home/alice/.cache/xops-mcp/exec-art99.log") ||
+		slices.Contains(lastBind.CanonicalPaths(), "~/.cache/xops-mcp") {
+		t.Fatalf("unexpected CanonicalPaths for remote spill: %v", lastBind.CanonicalPaths())
+	}
+
+	// (3) File-level protected rule matching exec-art99.log must escalate on ExecPrivilegedWithSpill too.
+	rigFileProt, cleanupFileProt := newP2SessRig(t, p2SessRigOpts{
+		profile:   gate.PolicyProfileStrictAgent,
+		thresh:    security.RiskDangerous,
+		protected: []string{"/home/alice/.cache/xops-mcp/*.log"},
+		dialer:    &spillTestDialer{rfs: rfs, homeDir: aliceHome, stdout: []byte("small")},
+		escalator: &interactiveSpyEscalator{inner: sim.NewSimPrivilegeEscalator(), outPayload: bigPayload},
+	})
+	defer cleanupFileProt()
+	denyProt := newSessApprover(ports.ApprovalDecisionDenied)
+	_, err = rigFileProt.svc.ExecPrivilegedWithSpill(ctx, ucsess.PrivilegeExecRequest{
+		Plan: connPlan, NodeID: "node-spill-1", Policy: algebraic.Some(privPol), Command: algebraic.Some(cmd),
+		Approver: denyProt,
+	}, spillSpec)
+	prProt := assertSessPromptRequest(t, err, denyProt, "ExecPrivilegedWithSpill(protected spill log file)")
+	if !prProt.Escalated() || prProt.Envelope().Risk() != security.RiskDangerous {
+		t.Fatalf("expected Escalated+RiskDangerous for protected spill log file in ExecPrivilegedWithSpill, got risk=%s escalated=%v", prProt.Envelope().Risk(), prProt.Escalated())
 	}
 }
 

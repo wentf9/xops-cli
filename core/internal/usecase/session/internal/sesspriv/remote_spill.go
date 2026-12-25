@@ -92,6 +92,13 @@ func isSafeArtifactID(id string) bool {
 	return true
 }
 
+func validateSpillArtifactID(enabled bool, id string) error {
+	if enabled && !isSafeArtifactID(id) {
+		return domi18n.EF(sessplan.ErrInvalidRequest, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "ArtifactID"))
+	}
+	return nil
+}
+
 type SpillCaptureBuffer struct {
 	mu       sync.Mutex
 	buf      bytes.Buffer
@@ -231,19 +238,15 @@ func writeRemoteSpillFile(
 	if err != nil {
 		return algebraic.Zero[pathalg.RemotePath](), err
 	}
-	if strictVerify && !remotecanon.MatchesAuthorizedBinding(ns, spillDir, binding) {
+	filePath, err := joinSpillFile(spillDir, artifactID)
+	if err != nil {
+		return algebraic.Zero[pathalg.RemotePath](), err
+	}
+	if strictVerify && (!remotecanon.MatchesAuthorizedBinding(ns, spillDir, binding) || !remotecanon.MatchesAuthorizedBinding(ns, filePath, binding)) {
 		return algebraic.Zero[pathalg.RemotePath](), domi18n.EF(gate.ErrScopeEscalated, domi18n.KeyUCSessSpillHomeDrift)
 	}
 	cacheDir := spillDir.Dir()
 	if err := verifyAndCreateSpillDirs(ctx, rfs, cacheDir, spillDir); err != nil {
-		return algebraic.Zero[pathalg.RemotePath](), err
-	}
-	fileName, err := pathalg.ParseRemoteName("exec-" + artifactID + ".log")
-	if err != nil {
-		return algebraic.Zero[pathalg.RemotePath](), err
-	}
-	filePath, err := spillDir.Join(fileName)
-	if err != nil {
 		return algebraic.Zero[pathalg.RemotePath](), err
 	}
 	writeSpec, err := ports.NewRemoteWriteSpec(ports.RemoteWriteSpecInput{Perm: 0o600, AtomicRename: true})

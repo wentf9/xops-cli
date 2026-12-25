@@ -352,31 +352,31 @@ theorem strip_valid_and_bounded (cs : List Char) (collapse : Bool) (maxBytes : I
     have h := postFixStripFuel_sound collapse maxBytes.toNat cs.length cs [] true 0 rfl (fun _ => Nat.zero_le _) (fun _ hc => absurd hc List.not_mem_nil)
     exact ⟨fun hn => absurd hn hneg, fun hpos => h.1 (by omega), h.2⟩
 
-/-! ### 5. Scope Escalation Boundary Witness (`security/escalation.go`) -/
-structure RecPath where
-  path : String
-  isRec : Bool
-deriving DecidableEq, Repr
-def currentRecExpanded (lex can : List RecPath) : Bool :=
-  let sameFlip := can.any fun cp => cp.isRec && lex.any fun lp => lp.path == cp.path && !lp.isRec
-  let unmatchedCanRec := (can.filter fun cp => cp.isRec && !lex.any fun lp => lp.path == cp.path).length
-  let disappearedLexRec := (lex.filter fun lp => lp.isRec && !can.any fun cp => cp.path == lp.path).length
-  sameFlip || unmatchedCanRec > disappearedLexRec
-def strictRecExpanded (lex can : List RecPath) : Bool :=
-  can.any fun cp => cp.isRec && !lex.any fun lp => lp.path == cp.path && lp.isRec
+/-! ### 5. Scope Escalation Recursive Set-Inclusion Monotonicity (`security/escalation.go`) -/
+structure RecPath where mk :: (path : String) (isRec : Bool) deriving DecidableEq, Repr
+def preFixRecExpanded (lex can : List RecPath) : Bool :=
+  (can.any fun cp => cp.isRec && lex.any fun lp => lp.path == cp.path && !lp.isRec) ||
+  (can.filter fun cp => cp.isRec && !lex.any fun lp => lp.path == cp.path).length >
+    (lex.filter fun lp => lp.isRec && !can.any fun cp => cp.path == lp.path).length
+/-- Models `diffScopedPaths` / `classifyCanonicalScopedPath` (`findScopedPath` lookup + 2-branch check). -/
+def postFixRecExpanded (lex can : List RecPath) : Bool :=
+  can.any fun cp => match lex.find? (·.path == cp.path) with | none => cp.isRec | some lp => cp.isRec && !lp.isRec
 theorem escalation_rec_cardinality_bypass :
-    currentRecExpanded [⟨"/tmp/a", true⟩] [⟨"/var/b", true⟩] = false ∧
-    strictRecExpanded  [⟨"/tmp/a", true⟩] [⟨"/var/b", true⟩] = true := by decide
-theorem escalation_set_monotonicity (lex can : List RecPath) (h : strictRecExpanded lex can = false) :
-    ∀ cp ∈ can, cp.isRec = true → ∃ lp ∈ lex, lp.path = cp.path ∧ lp.isRec = true := by
-  intro cp hmem hrec; unfold strictRecExpanded at h; rw [List.any_eq_false] at h
-  have hcp := h cp hmem
-  have htrue : (lex.any fun lp => lp.path == cp.path && lp.isRec) = true := by
-    cases hb : lex.any fun lp => lp.path == cp.path && lp.isRec
-    · simp [hrec, hb] at hcp
-    · rfl
-  have ⟨lp, hlp, hm⟩ := List.any_eq_true.mp htrue
-  simp only [Bool.and_eq_true, beq_iff_eq] at hm; exact ⟨lp, hlp, hm.1, hm.2⟩
+    preFixRecExpanded [⟨"/tmp/a", true⟩] [⟨"/var/b", true⟩] = false ∧ postFixRecExpanded [⟨"/tmp/a", true⟩] [⟨"/var/b", true⟩] = true := by decide
+private theorem unique_path_eq {lex : List RecPath} (h : lex.Pairwise (·.path ≠ ·.path)) {x y : RecPath} (hx : x ∈ lex) (hy : y ∈ lex) (hp : x.path = y.path) : x = y := by
+  induction h with | nil => nomatch hx | cons hne _ ih => rcases List.mem_cons.mp hx with rfl | hx' <;> rcases List.mem_cons.mp hy with rfl | hy' <;> first | rfl | exact absurd hp (hne _ hy') | exact absurd hp.symm (hne _ hx') | exact ih hx' hy'
+/-- Sound unconditionally (no bypass); exact under `ScopeSnapshot`'s unique-path invariant (`scope.go`). -/
+theorem escalation_set_monotonicity (lex can : List RecPath) :
+    (postFixRecExpanded lex can = false → ∀ cp ∈ can, cp.isRec = true → ∃ lp ∈ lex, lp.path = cp.path ∧ lp.isRec = true) ∧
+    (lex.Pairwise (·.path ≠ ·.path) → (∀ cp ∈ can, cp.isRec = true → ∃ lp ∈ lex, lp.path = cp.path ∧ lp.isRec = true) → postFixRecExpanded lex can = false) := by
+  refine ⟨fun h cp hm hr => ?_, fun hu h => List.any_eq_false.mpr fun cp hm => ?_⟩
+  · have hc := (List.any_eq_false.mp h) cp hm; cases hf : lex.find? (·.path == cp.path) with
+    | none => simp [hf, hr] at hc | some lp => simp [hf, hr] at hc; exact ⟨lp, List.mem_of_find?_eq_some hf, by simpa using List.find?_some hf, hc⟩
+  · cases hr : cp.isRec
+    · cases lex.find? (·.path == cp.path) <;> simp
+    · obtain ⟨lp, hlp, hpe, hlr⟩ := h cp hm hr; cases hf : lex.find? (·.path == cp.path) with
+      | none => exact absurd (beq_iff_eq.mpr hpe) (by simpa using List.find?_eq_none.mp hf lp hlp)
+      | some lp' => rw [unique_path_eq hu (List.mem_of_find?_eq_some hf) hlp ((by simpa using List.find?_some hf : lp'.path = cp.path).trans hpe.symm)]; simp [hlr]
 
 end XOps.ExecSecurity
 
