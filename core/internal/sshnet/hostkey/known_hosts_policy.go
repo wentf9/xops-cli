@@ -72,8 +72,12 @@ func (db *KnownHostsDB) RecordHostKeyWithHash(
 	if err := db.checkCall(ctx, endpoint.IsValid() && key.IsValid()); err != nil {
 		return err
 	}
-	if isHostCertificateAlgorithm(key.Algorithm()) {
+	wireType, wireOK := wireBlobKeyType(key.WireBlob())
+	if IsHostCertificateAlgorithm(key.Algorithm()) || (wireOK && IsHostCertificateAlgorithm(wireType)) {
 		return domi18n.EF(ports.ErrInvalidArgument, domi18n.KeyHostKeyCertTOFU, domi18n.BoundStr("key", key.Algorithm()))
+	}
+	if !wireOK || wireType != key.Algorithm() {
+		return domi18n.EF(ports.ErrInvalidArgument, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "public_key"))
 	}
 	targets, err := db.resolveTargets(endpoint, knownHosts)
 	if err != nil || len(targets) == 0 {
@@ -107,7 +111,7 @@ func (db *KnownHostsDB) applySSHFPPolicy(
 	verifyDNS option.VerifyHostKeyDNSMode,
 	spec *ports.HostTrustCheckSpec,
 ) error {
-	if spec.Status != ports.HostTrustUnknown || isHostCertificateAlgorithm(req.Presented().Algorithm()) || db.dnsResolver == nil {
+	if spec.Status != ports.HostTrustUnknown || IsHostCertificateAlgorithm(req.Presented().Algorithm()) || db.dnsResolver == nil {
 		return nil
 	}
 	if verifyDNS != option.VerifyHostKeyDNSYes && verifyDNS != option.VerifyHostKeyDNSAsk {

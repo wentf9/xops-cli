@@ -6,6 +6,7 @@ import (
 	"crypto/sha1"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -61,11 +62,15 @@ func newTestDB(t *testing.T, mutate func(*hostkey.Config)) (*hostkey.KnownHostsD
 
 func makeRealBlobKey(t *testing.T, algo string, payload []byte, comment string) ports.PublicKeyInfo {
 	t.Helper()
-	fp := inventory.KeyFingerprintFromSHA256(sha256.Sum256(payload))
+	wire := make([]byte, 4+len(algo)+len(payload))
+	binary.BigEndian.PutUint32(wire[:4], uint32(len(algo)))
+	copy(wire[4:], algo)
+	copy(wire[4+len(algo):], payload)
+	fp := inventory.KeyFingerprintFromSHA256(sha256.Sum256(wire))
 	pk, err := ports.NewPublicKeyInfo(ports.PublicKeyInfoSpec{
 		Algorithm:   algo,
 		Fingerprint: fp,
-		WireBlob:    payload,
+		WireBlob:    wire,
 		Comment:     comment,
 	})
 	if err != nil {

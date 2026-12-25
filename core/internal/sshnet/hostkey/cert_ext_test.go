@@ -68,6 +68,37 @@ func signTestCert(t *testing.T, ca ssh.Signer, hostPub ssh.PublicKey, certType u
 	return cert
 }
 
+// signEmptyPrincipalTestCert builds a cryptographically valid CA-signed host certificate
+// with empty ValidPrincipals (which x/crypto/ssh's SignCert refuses to emit, but OpenSSH
+// ssh-keygen or an external CA can produce).
+func signEmptyPrincipalTestCert(t *testing.T, ca ssh.Signer, hostPub ssh.PublicKey, after, before uint64) *ssh.Certificate {
+	t.Helper()
+	nonce := make([]byte, 32)
+	if _, err := rand.Read(nonce); err != nil {
+		t.Fatalf("rand.Read: %v", err)
+	}
+	cert := &ssh.Certificate{
+		Nonce:        nonce,
+		Key:          hostPub,
+		CertType:     ssh.HostCert,
+		KeyId:        "host-cert-empty-principals",
+		ValidAfter:   after,
+		ValidBefore:  before,
+		SignatureKey: ca.PublicKey(),
+	}
+	unsignedWire := cert.Marshal()
+	toSign := unsignedWire[:len(unsignedWire)-4]
+	sig, err := ca.Sign(rand.Reader, toSign)
+	if err != nil {
+		t.Fatalf("ca.Sign(empty-principals cert): %v", err)
+	}
+	cert.Signature = sig
+	if err := ca.PublicKey().Verify(toSign, cert.Signature); err != nil {
+		t.Fatalf("empty-principals cert signature self-check failed: %v", err)
+	}
+	return cert
+}
+
 func verifyKey(t *testing.T, db *hostkey.KnownHostsDB, ep string, key ports.PublicKeyInfo) ports.HostTrustCheck {
 	t.Helper()
 	req, err := ports.NewHostTrustRequest(ports.HostTrustRequestSpec{
@@ -114,9 +145,11 @@ func TestKnownHostsDB_HostCertificatesAndRevokedTriCheck(t *testing.T) {
 	if chk := verifyKey(t, db, "db.ca.example.test", pubInfoFromSSHKey(t, multiPrincipalCert)); !chk.IsTrusted() {
 		t.Fatalf("多 principal @cert-authority 主机证书应受信任，实际 %s (%s)", chk.Status(), chk.Reason())
 	}
-	emptyPrincipalCert := *validCert
-	emptyPrincipalCert.ValidPrincipals = nil
-	assertCertNotTrusted(t, db, "db.ca.example.test", &emptyPrincipalCert, ports.HostTrustMismatch)
+	emptyPrincipalCert := signEmptyPrincipalTestCert(t, ca, hostKey.PublicKey(), after, before)
+	assertCertNotTrusted(t, db, "db.ca.example.test", emptyPrincipalCert, ports.HostTrustMismatch)
+	tamperedCert := *validCert
+	tamperedCert.ValidPrincipals = []string{"db.ca.example.test"}
+	assertCertNotTrusted(t, db, "db.ca.example.test", &tamperedCert, ports.HostTrustMismatch)
 	algos, err := db.PreferredAlgorithms(context.Background(), tck.MustEndpoint(t, "app.ca.example.test", 22), option.UnsetKnownHostsList())
 	if err != nil || !slices.Contains(algos, ssh.CertAlgoED25519v01) {
 		t.Fatalf("PreferredAlgorithms 应包含主机证书算法，实际 %v err=%v", algos, err)

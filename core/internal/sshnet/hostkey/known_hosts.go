@@ -87,7 +87,11 @@ func (db *KnownHostsDB) recordInRoot(ctx context.Context, root ports.RootHandle,
 		if rErr != nil {
 			return rErr
 		}
-		if hasActiveMatchingEntry(parseKnownHostsSnapshot(existing), endpoint, key) {
+		entries := parseKnownHostsSnapshot(existing)
+		if isBlobRevoked(key.WireBlob(), collectRevokedBlobs(entries, endpoint)) {
+			return domi18n.WrapSentinelDetail(ports.ErrHostKeyRevoked, nil, endpoint.String()+" ("+key.Fingerprint().String()+")")
+		}
+		if hasActiveMatchingEntry(entries, endpoint, key) {
 			return nil
 		}
 		hostField, fErr := formatHostField(endpoint, hashHost, db.hashEntropy())
@@ -188,7 +192,7 @@ func (db *KnownHostsDB) resolveTargets(ep netaddr.Endpoint, list option.KnownHos
 
 func (db *KnownHostsDB) resolveOneTarget(ep netaddr.Endpoint, entry option.PathEntry) (knownHostsTarget, bool, error) {
 	raw := strings.TrimSpace(entry.String())
-	if raw == "" || raw == "/dev/null" || strings.EqualFold(raw, "NUL") {
+	if raw == "" || raw == "/dev/null" || equalFoldASCII(raw, "NUL") {
 		return knownHostsTarget{}, true, nil
 	}
 	expanded, err := db.expandKnownHostsPath(ep, entry, raw)
@@ -311,36 +315,40 @@ func (db *KnownHostsDB) nowFunc() func() time.Time {
 }
 
 func (db *KnownHostsDB) evaluateHostTrust(req ports.HostTrustRequest, entries []parsedEntry) ports.HostTrustCheckSpec {
-	if isHostCertificateAlgorithm(req.Presented().Algorithm()) {
-		return evaluateHostCertTrust(req.Endpoint(), req.Presented(), entries, db.nowFunc())
+	presented := req.Presented()
+	wireType, wireOK := wireBlobKeyType(presented.WireBlob())
+	if IsHostCertificateAlgorithm(presented.Algorithm()) || (wireOK && IsHostCertificateAlgorithm(wireType)) {
+		return evaluateHostCertTrust(req.Endpoint(), presented, entries, db.nowFunc())
 	}
 	ep := req.Endpoint()
-	presented := req.Presented()
 	spec := ports.HostTrustCheckSpec{
 		Endpoint:  ep,
 		Presented: presented,
 		Status:    ports.HostTrustUnknown,
 		Reason:    "unknown host key",
 	}
+	revokedBlobs := collectRevokedBlobs(entries, ep)
+	if isBlobRevoked(presented.WireBlob(), revokedBlobs) {
+		spec.Status = ports.HostTrustRevoked
+		spec.Reason = "host key is explicitly marked @revoked"
+		return spec
+	}
 	var trusted bool
 	for _, e := range entries {
-		if !e.matchesEndpoint(ep) {
-			continue
-		}
-		if e.marker == markerRevoked && keyBlobEqual(e.wireBlob, presented.WireBlob()) {
-			spec.Status = ports.HostTrustRevoked
-			spec.Reason = "host key is explicitly marked @revoked"
-			return spec
-		}
-		if e.marker != markerRegular {
+		if e.marker != markerRegular || !e.matchesEndpoint(ep) || isBlobRevoked(e.wireBlob, revokedBlobs) {
 			continue
 		}
 		if !slices.ContainsFunc(spec.ExpectedFingerprints, e.fingerprint.Equal) {
 			spec.ExpectedFingerprints = append(spec.ExpectedFingerprints, e.fingerprint)
 		}
-		if keyBlobEqual(e.wireBlob, presented.WireBlob()) {
+		if e.algorithm == presented.Algorithm() && keyBlobEqual(e.wireBlob, presented.WireBlob()) {
 			trusted = true
 		}
+	}
+	if wireOK && wireType != presented.Algorithm() {
+		spec.Status = ports.HostTrustMismatch
+		spec.Reason = "presented host key algorithm does not match wire key type"
+		return spec
 	}
 	if trusted {
 		spec.Status = ports.HostTrustTrusted
@@ -353,8 +361,10 @@ func (db *KnownHostsDB) evaluateHostTrust(req ports.HostTrustRequest, entries []
 }
 
 func hasActiveMatchingEntry(entries []parsedEntry, ep netaddr.Endpoint, key ports.PublicKeyInfo) bool {
+	revokedBlobs := collectRevokedBlobs(entries, ep)
 	for _, e := range entries {
-		if e.marker == markerRegular && e.matchesEndpoint(ep) && keyBlobEqual(e.wireBlob, key.WireBlob()) {
+		if e.marker == markerRegular && e.matchesEndpoint(ep) && !isBlobRevoked(e.wireBlob, revokedBlobs) &&
+			e.algorithm == key.Algorithm() && keyBlobEqual(e.wireBlob, key.WireBlob()) {
 			return true
 		}
 	}

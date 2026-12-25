@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/base64"
+	"encoding/binary"
 	"io"
 	"strings"
 
@@ -71,6 +72,10 @@ func parseKnownHostsLine(rawLine string) (parsedEntry, error) {
 	}
 	blob, err := base64.StdEncoding.DecodeString(keyB64)
 	if err != nil || len(blob) == 0 {
+		return parsedEntry{}, domi18n.E(domi18n.KeyHostKeyLineMalformed, domi18n.Msg("reason", domi18n.NewMessage(domi18n.KeyHostKeyReasonBadKeyBase64)))
+	}
+	blobType, ok := wireBlobKeyType(blob)
+	if !ok || blobType != algo || (marker != markerRevoked && IsHostCertificateAlgorithm(algo)) {
 		return parsedEntry{}, domi18n.E(domi18n.KeyHostKeyLineMalformed, domi18n.Msg("reason", domi18n.NewMessage(domi18n.KeyHostKeyReasonBadKeyBase64)))
 	}
 	entry := parsedEntry{
@@ -176,33 +181,107 @@ func computeHostHMACSHA1(salt []byte, candidate string) []byte {
 	return mac.Sum(nil)
 }
 
+type patternMatchVerdict uint8
+
+const (
+	patternMatchNone patternMatchVerdict = iota
+	patternMatchPositive
+	patternMatchNegated
+)
+
+// matchPatternHostList evaluates the comma-separated pattern list per candidate using OpenSSH 3-valued semantics:
+// if the primary candidate matches (+1) or is explicitly negated (-1), that verdict is authoritative;
+// only when the primary yields no match (0) do we fall back to the port-22 bracketed alias "[host]:22".
 func matchPatternHostList(field string, candidates []string) bool {
+	for _, cand := range candidates {
+		switch evalPatternListSingle(field, cand) {
+		case patternMatchPositive:
+			return true
+		case patternMatchNegated:
+			return false
+		}
+	}
+	return false
+}
+
+func evalPatternListSingle(field, candidate string) patternMatchVerdict {
+	lowCand := toLowerASCII(candidate)
 	matchedPositive := false
 	for pat := range strings.SplitSeq(field, ",") {
 		if pat == "" {
 			continue
 		}
 		if neg, isNeg := strings.CutPrefix(pat, "!"); isNeg {
-			if matchAnyCandidate(neg, candidates) {
-				return false
+			if matchWildcard(toLowerASCII(neg), lowCand) {
+				return patternMatchNegated
 			}
 			continue
 		}
-		if matchAnyCandidate(pat, candidates) {
+		if matchWildcard(toLowerASCII(pat), lowCand) {
 			matchedPositive = true
 		}
 	}
-	return matchedPositive
+	if matchedPositive {
+		return patternMatchPositive
+	}
+	return patternMatchNone
 }
 
-func matchAnyCandidate(pattern string, candidates []string) bool {
-	lowPat := strings.ToLower(pattern)
-	for _, cand := range candidates {
-		if matchWildcard(lowPat, strings.ToLower(cand)) {
-			return true
+func toLowerASCII(s string) string {
+	hasUpper := false
+	for i := range len(s) {
+		if s[i] >= 'A' && s[i] <= 'Z' {
+			hasUpper = true
+			break
 		}
 	}
-	return false
+	if !hasUpper {
+		return s
+	}
+	buf := make([]byte, len(s))
+	for i := range len(s) {
+		b := s[i]
+		if b >= 'A' && b <= 'Z' {
+			b += 'a' - 'A'
+		}
+		buf[i] = b
+	}
+	return string(buf)
+}
+
+func equalFoldASCII(a, b string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range len(a) {
+		ca, cb := a[i], b[i]
+		if ca >= 'A' && ca <= 'Z' {
+			ca += 'a' - 'A'
+		}
+		if cb >= 'A' && cb <= 'Z' {
+			cb += 'a' - 'A'
+		}
+		if ca != cb {
+			return false
+		}
+	}
+	return true
+}
+
+func wireBlobKeyType(blob []byte) (string, bool) {
+	if len(blob) < 6 {
+		return "", false
+	}
+	n := binary.BigEndian.Uint32(blob[:4])
+	if n == 0 || uint64(4)+uint64(n) >= uint64(len(blob)) {
+		return "", false
+	}
+	for _, b := range blob[4 : 4+n] {
+		if b <= 0x20 || b >= 0x7f {
+			return "", false
+		}
+	}
+	return string(blob[4 : 4+n]), true
 }
 
 func matchWildcard(pattern, text string) bool {
@@ -210,13 +289,13 @@ func matchWildcard(pattern, text string) bool {
 	starIdx, matchIdx := -1, 0
 	for ti < len(text) {
 		switch {
-		case pi < len(pattern) && (pattern[pi] == '?' || pattern[pi] == text[ti]):
-			pi++
-			ti++
 		case pi < len(pattern) && pattern[pi] == '*':
 			starIdx = pi
 			matchIdx = ti
 			pi++
+		case pi < len(pattern) && (pattern[pi] == '?' || pattern[pi] == text[ti]):
+			pi++
+			ti++
 		case starIdx >= 0:
 			pi = starIdx + 1
 			matchIdx++

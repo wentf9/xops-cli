@@ -87,11 +87,21 @@ func (t *HostTrust) RevokeKey(fp inventory.KeyFingerprint) {
 	}
 }
 
+func (t *HostTrust) activeKnownLocked(epKey string) []ports.PublicKeyInfo {
+	var active []ports.PublicKeyInfo
+	for _, k := range t.trusted[epKey] {
+		if !t.revoked[k.Fingerprint()] {
+			active = append(active, k)
+		}
+	}
+	return active
+}
+
 func (t *HostTrust) PreferredAlgorithms(ctx context.Context, ep netaddr.Endpoint, _ option.KnownHostsList) ([]string, error) {
 	if err := t.check(ctx, "trust.algos", ep.IsValid()); err != nil {
 		return nil, err
 	}
-	return withLockRet(&t.simBase, nil, func() []string { return simstate.PreferredAlgosFromKeys(t.trusted[ep.String()]) }), nil
+	return withLockRet(&t.simBase, nil, func() []string { return simstate.PreferredAlgosFromKeys(t.activeKnownLocked(ep.String())) }), nil
 }
 
 func (t *HostTrust) VerifyHostKey(ctx context.Context, req ports.HostTrustRequest) (out ports.HostTrustCheck, err error) {
@@ -100,17 +110,22 @@ func (t *HostTrust) VerifyHostKey(ctx context.Context, req ports.HostTrustReques
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	return simstate.BuildHostTrustCheck(req, t.trusted[req.Endpoint().String()], t.revoked[req.Presented().Fingerprint()])
+	return simstate.BuildHostTrustCheck(req, t.activeKnownLocked(req.Endpoint().String()), t.revoked[req.Presented().Fingerprint()])
 }
 
 func (t *HostTrust) RecordHostKey(ctx context.Context, ep netaddr.Endpoint, key ports.PublicKeyInfo, _ option.KnownHostsList) error {
 	if err := t.check(ctx, "trust.record", ep.IsValid(), key.IsValid()); err != nil {
 		return err
 	}
+	var revErr error
 	t.withLock(func() {
+		if t.revoked[key.Fingerprint()] {
+			revErr = ports.ErrHostKeyRevoked
+			return
+		}
 		if k := ep.String(); !slices.ContainsFunc(t.trusted[k], func(ex ports.PublicKeyInfo) bool { return ex.Fingerprint().Equal(key.Fingerprint()) }) {
 			t.trusted[k] = append(t.trusted[k], key)
 		}
 	})
-	return nil
+	return revErr
 }

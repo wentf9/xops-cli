@@ -11,7 +11,7 @@ import (
 	"github.com/wentf9/xops-cli/core/ports"
 )
 
-func isHostCertificateAlgorithm(algo string) bool {
+func IsHostCertificateAlgorithm(algo string) bool {
 	return strings.HasSuffix(algo, "-cert-v01@openssh.com")
 }
 
@@ -39,16 +39,27 @@ func evaluateHostCertTrust(
 		Status:    ports.HostTrustUnknown,
 		Reason:    "untrusted SSH host certificate",
 	}
+	revokedBlobs := collectRevokedBlobs(entries, ep)
+	if isBlobRevoked(presented.WireBlob(), revokedBlobs) {
+		spec.Status = ports.HostTrustRevoked
+		spec.Reason = "host certificate, host key, or CA key is explicitly marked @revoked"
+		return spec
+	}
 	cert, err := parseHostCertificate(presented.WireBlob())
 	if err != nil {
 		spec.Status = ports.HostTrustMismatch
 		spec.Reason = "invalid SSH host certificate"
 		return spec
 	}
-	caBlobs, revoked := collectCertAuthoritiesAndCheckRevoked(ep, presented.WireBlob(), cert, entries, &spec)
-	if revoked {
+	if isBlobRevoked(cert.Key.Marshal(), revokedBlobs) || isBlobRevoked(cert.SignatureKey.Marshal(), revokedBlobs) {
 		spec.Status = ports.HostTrustRevoked
 		spec.Reason = "host certificate, host key, or CA key is explicitly marked @revoked"
+		return spec
+	}
+	caBlobs := collectActiveCertAuthoritiesAndExpected(ep, entries, revokedBlobs, &spec)
+	if cert.Type() != presented.Algorithm() {
+		spec.Status = ports.HostTrustMismatch
+		spec.Reason = "SSH host certificate type does not match presented algorithm"
 		return spec
 	}
 	if cert.CertType != ssh.HostCert {
@@ -61,7 +72,17 @@ func evaluateHostCertTrust(
 		spec.Reason = "SSH host certificate contains unsupported critical options"
 		return spec
 	}
+	if len(cert.ValidPrincipals) == 0 {
+		spec.Status = ports.HostTrustMismatch
+		spec.Reason = "SSH host certificate has no valid principals"
+		return spec
+	}
 	if len(caBlobs) == 0 {
+		if len(spec.ExpectedFingerprints) > 0 {
+			spec.Status = ports.HostTrustMismatch
+			spec.Reason = "presented host certificate does not match pinned known_hosts key"
+			return spec
+		}
 		spec.Status = ports.HostTrustUnknown
 		spec.Reason = "no matching @cert-authority for SSH host certificate"
 		return spec
@@ -75,31 +96,24 @@ func parseHostCertificate(wireBlob []byte) (*ssh.Certificate, error) {
 		return nil, err
 	}
 	cert, ok := pub.(*ssh.Certificate)
-	if !ok || cert == nil || cert.Key == nil || cert.SignatureKey == nil {
+	if !ok || cert == nil || cert.Key == nil || cert.SignatureKey == nil || cert.Signature == nil {
 		return nil, ports.ErrInvalidArgument
 	}
 	return cert, nil
 }
 
-func collectCertAuthoritiesAndCheckRevoked(
+func collectActiveCertAuthoritiesAndExpected(
 	ep netaddr.Endpoint,
-	certWire []byte,
-	cert *ssh.Certificate,
 	entries []parsedEntry,
+	revokedBlobs [][]byte,
 	spec *ports.HostTrustCheckSpec,
-) ([][]byte, bool) {
-	hostKeyWire := cert.Key.Marshal()
-	caKeyWire := cert.SignatureKey.Marshal()
+) [][]byte {
 	var caBlobs [][]byte
 	for _, e := range entries {
-		if !e.matchesEndpoint(ep) {
+		if !e.matchesEndpoint(ep) || isBlobRevoked(e.wireBlob, revokedBlobs) {
 			continue
 		}
 		switch e.marker {
-		case markerRevoked:
-			if keyBlobEqual(e.wireBlob, certWire) || keyBlobEqual(e.wireBlob, hostKeyWire) || keyBlobEqual(e.wireBlob, caKeyWire) {
-				return nil, true
-			}
 		case markerCertAuthority:
 			caBlobs = append(caBlobs, e.wireBlob)
 		case markerRegular:
@@ -108,7 +122,7 @@ func collectCertAuthoritiesAndCheckRevoked(
 			}
 		}
 	}
-	return caBlobs, false
+	return caBlobs
 }
 
 func verifyHostCertAgainstAuthorities(

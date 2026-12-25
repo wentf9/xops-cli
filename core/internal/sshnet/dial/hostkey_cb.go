@@ -1,12 +1,12 @@
 package dial
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"net"
 	"slices"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -144,7 +144,7 @@ func (d *Dialer) verifyInitialHostKey(
 	}
 	emitDiag(ctx, d.diagSink, 1, "sshnet.dial.hostkey", ep.String(),
 		fmt.Sprintf("host key %s (%s) status=%s mode=%s", pubInfo.Algorithm(), pubInfo.Fingerprint(), chk.Status(), mode))
-	if chk.Status() == ports.HostTrustMismatch {
+	if chk.Status() == ports.HostTrustMismatch || chk.Status() == ports.HostTrustRevoked {
 		state.recordMismatch()
 	}
 	if err := d.enforceHostTrustCheck(ctx, hop, pubInfo, chk, pauseDeadline); err != nil {
@@ -184,7 +184,7 @@ func (d *Dialer) verifyRekeyHostKey(hop plan.HopSpec, pubInfo ports.PublicKeyInf
 }
 
 func (d *Dialer) enforceRekeyHostTrustCheck(hop plan.HopSpec, pub ports.PublicKeyInfo, chk ports.HostTrustCheck) error {
-	if strings.HasSuffix(pub.Algorithm(), "-cert-v01@openssh.com") {
+	if hostkey.IsHostCertificateAlgorithm(pub.Algorithm()) {
 		return enforceHostCertTrustCheck(hop, pub, chk)
 	}
 	switch chk.Status() {
@@ -225,6 +225,22 @@ func (d *Dialer) verifyHostKey(ctx context.Context, req ports.HostTrustRequest, 
 	if err != nil {
 		return chk, err
 	}
+	if chk.Status() == ports.HostTrustUnknown && len(chk.ExpectedFingerprints()) > 0 {
+		upgraded, uErr := ports.NewHostTrustCheck(ports.HostTrustCheckSpec{
+			Endpoint:             chk.Endpoint(),
+			Presented:            chk.Presented(),
+			Status:               ports.HostTrustMismatch,
+			ExpectedFingerprints: chk.ExpectedFingerprints(),
+			Reason:               cmp.Or(chk.Reason(), "presented host key does not match expected host keys"),
+		})
+		if uErr != nil {
+			return chk, uErr
+		}
+		if obs, ok := d.hostTrust.(hostTrustCheckObserver); ok {
+			obs.ObserveHostTrustCheck(upgraded)
+		}
+		return upgraded, nil
+	}
 	if d.hostTrustHandlesSSHFP() {
 		return chk, nil
 	}
@@ -244,7 +260,7 @@ func (d *Dialer) applyFallbackSSHFP(
 	verifyDNS option.VerifyHostKeyDNSMode,
 	chk ports.HostTrustCheck,
 ) (ports.HostTrustCheck, error) {
-	if d.dnsResolver == nil || chk.Status() != ports.HostTrustUnknown || strings.HasSuffix(req.Presented().Algorithm(), "-cert-v01@openssh.com") {
+	if d.dnsResolver == nil || chk.Status() != ports.HostTrustUnknown || hostkey.IsHostCertificateAlgorithm(req.Presented().Algorithm()) {
 		return chk, nil
 	}
 	if verifyDNS != option.VerifyHostKeyDNSYes && verifyDNS != option.VerifyHostKeyDNSAsk {
@@ -298,7 +314,7 @@ func (d *Dialer) recordHostKey(ctx context.Context, hop plan.HopSpec, pub ports.
 }
 
 func (d *Dialer) enforceHostTrustCheck(ctx context.Context, hop plan.HopSpec, pub ports.PublicKeyInfo, chk ports.HostTrustCheck, pauseDeadline func() func()) error {
-	if strings.HasSuffix(pub.Algorithm(), "-cert-v01@openssh.com") {
+	if hostkey.IsHostCertificateAlgorithm(pub.Algorithm()) {
 		return enforceHostCertTrustCheck(hop, pub, chk)
 	}
 	switch chk.Status() {
