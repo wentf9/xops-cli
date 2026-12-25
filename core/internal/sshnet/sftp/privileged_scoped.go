@@ -8,13 +8,13 @@ import (
 	"time"
 
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
-	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
 	"github.com/wentf9/xops-cli/core/domain/pathalg"
 	"github.com/wentf9/xops-cli/core/ports"
 )
 
 type scopedRemoteFS struct {
 	inner   *Client
+	owned   *ownedPrivilegedRemoteFS
 	revoked atomic.Bool
 }
 
@@ -84,42 +84,7 @@ func (r *scopedRemoteFS) WithReadFile(ctx context.Context, p pathalg.RemotePath,
 	if fn == nil {
 		return ports.ErrNilCallback
 	}
-	if err := r.inner.checkOpen(ctx); err != nil {
-		return err
-	}
-	if !limits.IsValid() {
-		return ports.ErrInvalidReadLimits
-	}
-	if !p.IsValid() {
-		return domi18n.EF(ports.ErrInvalidArgument, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "remote_path"))
-	}
-	_, wirePath, err := r.inner.resolveWirePath(ctx, p)
-	if err != nil {
-		return err
-	}
-	handle, st, err := r.inner.openRegularForReadWire(ctx, p, wirePath)
-	if err != nil {
-		return err
-	}
-	defer r.inner.closeHandle(ctx, handle)
-
-	if st.Size() > limits.MaxBytes() {
-		allowSysFS, sErr := r.inner.allowDeferredSysFSRead(ctx, p, st.Size())
-		if sErr != nil {
-			return sErr
-		}
-		if !allowSysFS {
-			return domi18n.EF(ports.ErrLimitExceeded, domi18n.KeySFTPRemoteSizeLimit, domi18n.Int64("size", st.Size()), domi18n.Int64("limit", limits.MaxBytes()))
-		}
-	}
-	sr := &sftpScopedReader{
-		client:   r.inner,
-		ctx:      ctx,
-		handle:   handle,
-		maxBytes: limits.MaxBytes(),
-	}
-	defer sr.expired.Store(true)
-	return fn(sr, st.Size())
+	return r.inner.withReadFileScoped(ctx, p, limits, &r.revoked, func(rd io.Reader, size int64) error { return fn(rd, size) })
 }
 
 func (r *scopedRemoteFS) ReadChunk(ctx context.Context, p pathalg.RemotePath, offset int64, dst io.Writer, length int64) (int64, error) {
@@ -186,8 +151,11 @@ func (r *scopedRemoteFS) RemoveDir(ctx context.Context, dir pathalg.RemotePath) 
 }
 
 func (r *scopedRemoteFS) Close() error {
-	if err := r.check(); err != nil {
-		return err
+	if r == nil || r.revoked.Swap(true) || r.inner == nil {
+		return ports.ErrHandleExpired
+	}
+	if r.owned != nil {
+		return r.owned.Close()
 	}
 	return r.inner.Close()
 }

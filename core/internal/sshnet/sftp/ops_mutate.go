@@ -75,7 +75,7 @@ func (c *Client) validateRenameTarget(
 	srcStat ports.RemoteFileStat,
 	spec ports.RemoteRenameSpec,
 ) error {
-	if srcStat.IsDir() && strings.HasPrefix(newWire, strings.TrimRight(oldWire, "/")+"/") {
+	if srcStat.IsDir() && isWireSubtreePrefix(isWin, oldWire, newWire) {
 		return ports.ErrInvalidArgument
 	}
 	if expected, ok := spec.ExpectedAnchor().Get(); ok {
@@ -87,6 +87,24 @@ func (c *Client) validateRenameTarget(
 		return nil
 	}
 	return c.validateRenameDestKind(ctx, newPath, srcStat, spec.NoClobber())
+}
+
+func isWireSubtreePrefix(isWin bool, oldWire, newWire string) bool {
+	base := strings.TrimRight(oldWire, "/")
+	if !isWin {
+		return strings.HasPrefix(newWire, base+"/")
+	}
+	oldSegs := strings.Split(base, "/")
+	newSegs := strings.Split(strings.TrimRight(newWire, "/"), "/")
+	if len(newSegs) <= len(oldSegs) {
+		return false
+	}
+	for i, seg := range oldSegs {
+		if !pathalg.EqualFoldASCII(seg, newSegs[i]) {
+			return false
+		}
+	}
+	return true
 }
 
 func (c *Client) validateRenameDestKind(ctx context.Context, newPath pathalg.RemotePath, srcStat ports.RemoteFileStat, noClobber bool) error {

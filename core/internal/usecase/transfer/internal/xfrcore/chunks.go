@@ -13,6 +13,7 @@ import (
 	"github.com/wentf9/xops-cli/core/conc"
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
 	"github.com/wentf9/xops-cli/core/domain/fsm"
+	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
 	"github.com/wentf9/xops-cli/core/domain/pathalg"
 	"github.com/wentf9/xops-cli/core/domain/security"
 	"github.com/wentf9/xops-cli/core/internal/usecase/internal/remotecanon"
@@ -54,6 +55,9 @@ func StreamUploadChunks(
 	size, resumeOffset int64,
 	p UploadChunkParams,
 ) (security.Digest, int64, int64, error) {
+	if p.ChunkSize <= 0 || p.Concurrency <= 0 {
+		return algebraic.Zero[security.Digest](), 0, 0, domi18n.EF(ErrInvalidRequest, domi18n.KeyCommonFieldPositive, domi18n.Str("field", "ChunkSize/Concurrency"))
+	}
 	if size == 0 {
 		_ = rfs.Remove(ctx, p.StagePath)
 		return security.DigestBytes(nil), 0, 0, rfs.WriteChunk(ctx, p.StagePath, 0, bytes.NewReader(nil), 0)
@@ -142,6 +146,9 @@ func StreamDownloadChunks(
 	fileSize, resumeOffset int64,
 	p DownloadChunkParams,
 ) (int64, error) {
+	if p.ChunkSize <= 0 || p.Concurrency <= 0 {
+		return 0, domi18n.EF(ErrInvalidRequest, domi18n.KeyCommonFieldPositive, domi18n.Str("field", "ChunkSize/Concurrency"))
+	}
 	stagePerm := SanitizeLocalDownloadPerm(p.RemotePerm)
 	if fileSize <= resumeOffset {
 		if fileSize == 0 {
@@ -151,7 +158,8 @@ func StreamDownloadChunks(
 		}
 		return 0, nil
 	}
-	totalChunks := (fileSize - resumeOffset + p.ChunkSize - 1) / p.ChunkSize
+	rem := fileSize - resumeOffset
+	totalChunks := rem/p.ChunkSize + min(rem%p.ChunkSize, 1)
 	workers := int(min(int64(p.Concurrency), totalChunks))
 	slots, jobsCh, resultsCh := make(chan struct{}, workers), make(chan int64), make(chan chunkBuf, workers)
 	return totalChunks, conc.RunWait(ctx, func(wCtx context.Context, n *conc.Nursery) error {

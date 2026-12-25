@@ -342,6 +342,14 @@ func (h *rootHandle) CreateSymlink(link pathalg.LocalRootedDest, target string) 
 	return osfsutil.CreateSymlinkInRoot(h.root, h.prepareDest(link), link, target)
 }
 
+func (h *rootHandle) ReadLink(dest pathalg.LocalRootedDest) (string, error) {
+	if err := h.prepareDest(dest); err != nil {
+		return "", err
+	}
+	target, err := h.root.Readlink(dest.String())
+	return target, osfsutil.MapOSError(err)
+}
+
 func (h *rootHandle) Chtimes(dest pathalg.LocalRootedDest, atime, mtime time.Time) error {
 	return osfsutil.ChtimesInRoot(h.root, h.prepareDest(dest), dest, atime, mtime)
 }

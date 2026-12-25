@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"io"
+	"math"
 
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
 	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
@@ -15,6 +16,9 @@ import (
 )
 
 func ReadChunkExact(ctx context.Context, rfs ports.RemoteFSPort, p pathalg.RemotePath, offset, want int64) ([]byte, error) {
+	if offset < 0 || want < 0 {
+		return nil, domi18n.EF(ports.ErrInvalidArgument, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "read_chunk_args"))
+	}
 	var buf bytes.Buffer
 	buf.Grow(int(want))
 	got, err := rfs.ReadChunk(ctx, p, offset, &buf, want)
@@ -132,10 +136,15 @@ func prepareBoundedReadPath(
 func streamBoundedRead(ctx context.Context, rfs ports.RemoteFSPort, p pathalg.RemotePath, limits ports.ReadLimits, deferPrecheck bool) (data []byte, fstatSize int64, captured bool, err error) {
 	err = rfs.WithReadFile(ctx, p, limits, func(r io.Reader, size int64) (rErr error) {
 		fstatSize, captured = size, true
-		if size > limits.MaxBytes() && !deferPrecheck {
+		maxBytes := limits.MaxBytes()
+		if size > maxBytes && !deferPrecheck {
 			return ports.ErrLimitExceeded
 		}
-		if data, rErr = io.ReadAll(io.LimitReader(r, limits.MaxBytes()+1)); rErr == nil && int64(len(data)) > limits.MaxBytes() {
+		lr := r
+		if maxBytes < math.MaxInt64 {
+			lr = io.LimitReader(r, maxBytes+1)
+		}
+		if data, rErr = io.ReadAll(lr); rErr == nil && int64(len(data)) > maxBytes {
 			rErr = ports.ErrLimitExceeded
 		}
 		return rErr
@@ -173,6 +182,9 @@ func probePOSIXCanonicalPath(ctx context.Context, rfs ports.RemoteFSPort, p path
 }
 
 func HashRemoteStage(ctx context.Context, rfs ports.RemoteFSPort, stageOpt algebraic.Option[pathalg.RemotePath], totalBytes uint64, chunkSize int64, invalidErr error) (security.Digest, error) {
+	if chunkSize <= 0 {
+		return algebraic.Zero[security.Digest](), domi18n.EF(invalidErr, domi18n.KeyCommonFieldPositive, domi18n.Str("field", "chunk_size"))
+	}
 	stagePath, ok := stageOpt.Get()
 	if !ok {
 		return algebraic.Zero[security.Digest](), domi18n.EF(invalidErr, domi18n.KeyCommonFieldRequired, domi18n.Str("field", "remote_stage_path"))

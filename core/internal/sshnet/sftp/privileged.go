@@ -105,7 +105,7 @@ func (o *PrivilegedRemoteFSOpener) WithPrivilegedRemoteFSOnReady(
 	}
 	defer func() { _ = owned.closeWithMode(false) }()
 
-	scoped := &scopedRemoteFS{inner: owned.Client}
+	scoped := &scopedRemoteFS{inner: owned.Client, owned: owned}
 	cbDone := make(chan struct{})
 	var cbErr error
 	_ = conc.RunWait(ctx, func(nCtx context.Context, n *conc.Nursery) error {

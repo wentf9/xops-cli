@@ -340,6 +340,19 @@ func (h *simRootHandle) MkdirAll(dir pathalg.LocalRootedDest, perm fs.FileMode) 
 func (h *simRootHandle) CreateSymlink(link pathalg.LocalRootedDest, target string) error {
 	return h.withTree("fs.write", link.IsValid(), func() error { return h.tree.CreateSymlinkLocalLocked(link, target) })
 }
+func (h *simRootHandle) ReadLink(dest pathalg.LocalRootedDest) (target string, err error) {
+	return target, h.withTree("", dest.IsValid(), func() error {
+		_, nd, e := h.tree.WalkPathLocked(memtree.NormPath(dest.String()), false, false, false)
+		if e != nil {
+			return e
+		}
+		if nd.Kind != ports.RemoteFileSymlink {
+			return ports.ErrInvalidArgument
+		}
+		target = nd.Target
+		return nil
+	})
+}
 func (h *simRootHandle) Chtimes(dest pathalg.LocalRootedDest, atime, mtime time.Time) error {
 	return h.withTree("fs.write", dest.IsValid() && !atime.IsZero() && !mtime.IsZero(), func() error {
 		return h.tree.ChtimesLocalLocked(memtree.NormPath(dest.String()), atime, mtime)

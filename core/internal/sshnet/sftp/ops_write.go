@@ -299,11 +299,11 @@ func (c *Client) tryHardlinkNoClobber(ctx context.Context, src, dst pathalg.Remo
 }
 
 func (c *Client) atomicRenameOverwrite(ctx context.Context, src, dst pathalg.RemotePath) error {
-	_, srcWire, err := c.resolveWirePath(ctx, src)
+	srcWin, srcWire, err := c.resolveWirePath(ctx, src)
 	if err != nil {
 		return err
 	}
-	_, dstWire, err := c.resolveWirePath(ctx, dst)
+	dstWin, dstWire, err := c.resolveWirePath(ctx, dst)
 	if err != nil {
 		return err
 	}
@@ -312,21 +312,126 @@ func (c *Client) atomicRenameOverwrite(ctx context.Context, src, dst pathalg.Rem
 		return c.expectStatusOK(ctx, fxpExtended, body)
 	}
 	// Legacy SFTP v3 without posix-rename@openssh.com has no atomic overwrite rename;
-	// fallback Remove(dst)+fxpRename is non-atomic on crash/disconnect, so any post-Remove
-	// failure is masked via opaquePostRemoveRenameErr to force DurabilityOutcomeUnknown.
+	// fallback Remove(dst)+fxpRename is non-atomic on crash/disconnect, so we first prove
+	// src and dst are distinct non-aliased entries before removing dst, and mask any
+	// post-Remove failure via opaquePostRemoveRenameErr to force DurabilityOutcomeUnknown.
 	body := appendWireString(appendWireString(nil, srcWire), dstWire)
 	if err := c.expectStatusOK(ctx, fxpRename, body); err != nil {
 		if isSFTPStatusCode(err, fxFailure) {
-			if rErr := c.Remove(ctx, dst); rErr == nil {
-				if retryErr := c.expectStatusOK(ctx, fxpRename, body); retryErr != nil {
-					return opaquePostRemoveRenameErr(retryErr)
+			if safe, checkErr := c.canSafelyRemoveOverwriteTarget(ctx, src, dst, srcWin || dstWin, srcWire, dstWire); checkErr == nil && safe {
+				if rErr := c.Remove(ctx, dst); rErr == nil {
+					if retryErr := c.expectStatusOK(ctx, fxpRename, body); retryErr != nil {
+						return opaquePostRemoveRenameErr(retryErr)
+					}
+					return nil
 				}
-				return nil
 			}
 		}
 		return err
 	}
 	return nil
+}
+
+// canSafelyRemoveOverwriteTarget verifies src and dst are distinct existing non-dir entries
+// before legacy SFTP v3 overwrite fallback calls Remove(dst), preventing permanent self-delete
+// on Windows case-only renames, symlinked-parent aliases, hardlinks, or case-insensitive mounts.
+func (c *Client) canSafelyRemoveOverwriteTarget(
+	ctx context.Context,
+	src, dst pathalg.RemotePath,
+	isWin bool,
+	srcWire, dstWire string,
+) (bool, error) {
+	if srcWire == dstWire {
+		return false, nil
+	}
+	if !isWin {
+		w, err := c.ensureWinSFTPNamespace(ctx)
+		if err != nil {
+			return false, err
+		}
+		isWin = w
+	}
+	if isWin && pathalg.EqualFoldASCII(srcWire, dstWire) {
+		return false, nil
+	}
+	srcStat, sErr := c.Lstat(ctx, src)
+	if sErr != nil {
+		return false, sErr
+	}
+	dstStat, dErr := c.Lstat(ctx, dst)
+	if dErr != nil {
+		return false, dErr
+	}
+	if dstStat.IsDir() {
+		return false, nil
+	}
+	hasBothDevIno := srcStat.Anchor().HasDevIno() && dstStat.Anchor().HasDevIno()
+	if hasBothDevIno && srcStat.Anchor().Matches(dstStat.Anchor()) {
+		return false, nil
+	}
+	foldCase := isWin || !hasBothDevIno
+	distinctCanon, err := c.hasDistinctCanonicalEntries(ctx, src, dst, isWin, foldCase)
+	if err != nil || !distinctCanon {
+		return false, err
+	}
+	if srcStat.IsSymlink() || dstStat.IsSymlink() {
+		return true, nil
+	}
+	return c.hasDistinctRealPaths(ctx, src, dst, foldCase)
+}
+
+func (c *Client) hasDistinctCanonicalEntries(ctx context.Context, src, dst pathalg.RemotePath, isWin, foldCase bool) (bool, error) {
+	srcCanon, err := c.canonicalSFTPEntryPath(ctx, src, isWin)
+	if err != nil {
+		return false, err
+	}
+	dstCanon, err := c.canonicalSFTPEntryPath(ctx, dst, isWin)
+	if err != nil {
+		return false, err
+	}
+	return !pathsEquivalent(srcCanon, dstCanon, foldCase), nil
+}
+
+func (c *Client) hasDistinctRealPaths(ctx context.Context, src, dst pathalg.RemotePath, foldCase bool) (bool, error) {
+	realSrc, err := c.RealPath(ctx, src)
+	if err != nil {
+		return false, err
+	}
+	realDst, err := c.RealPath(ctx, dst)
+	if err != nil {
+		return false, err
+	}
+	return !pathsEquivalent(realSrc.String(), realDst.String(), foldCase), nil
+}
+
+func pathsEquivalent(a, b string, foldCase bool) bool {
+	return a == b || (foldCase && pathalg.EqualFoldASCII(a, b))
+}
+
+func (c *Client) canonicalSFTPEntryPath(ctx context.Context, p pathalg.RemotePath, isWin bool) (string, error) {
+	if isWin {
+		if winAbs, ok := p.AsSFTPWindowsAbs(); ok {
+			p = winAbs
+		}
+	}
+	base, ok := p.Base()
+	if !ok {
+		return "", ports.ErrInvalidArgument
+	}
+	parentReal, err := c.RealPath(ctx, p.Dir())
+	if err != nil {
+		return "", err
+	}
+	if isWin {
+		if winParent, ok := parentReal.AsSFTPWindowsAbs(); ok {
+			parentReal = winParent
+		}
+	}
+	joined, err := parentReal.Join(base)
+	if err != nil {
+		return "", err
+	}
+	return joined.String(), nil
 }
 
 // opaquePostRemoveRenameErr 在旧目标已被 Remove 删除后发生的二次 RENAME 失败场景下，

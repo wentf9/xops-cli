@@ -176,10 +176,9 @@ func filterPlannedDownloadSymlinks(ctx context.Context, pl *xfrcore.RecursiveDow
 	return nil
 }
 
-func verifyUploadDirsAvailable(ctx context.Context, rfs ports.RemoteFSPort, dirs []xfrcore.PlannedUploadDir, p DirUploadParams) error {
-	sent := canonSentinels()
+func verifyUploadDirsAvailable(ctx context.Context, rfs ports.RemoteFSPort, ns remotecanon.RemoteNamespace, dirs []xfrcore.PlannedUploadDir, p DirUploadParams, sent remotecanon.Sentinels) error {
 	for _, d := range dirs {
-		if err := remotecanon.VerifyPathAuthorized(ctx, p.StrictPaths, rfs, p.Binding, d.Remote, sent); err != nil {
+		if err := remotecanon.VerifyPathAuthorizedWithNS(ctx, p.StrictPaths, rfs, ns, p.Binding, d.Remote, sent); err != nil {
 			return err
 		}
 		exists, isDir, err := remotecanon.InspectUploadTarget(ctx, rfs, d.Remote)
@@ -199,11 +198,23 @@ func verifyUploadDirsAvailable(ctx context.Context, rfs ports.RemoteFSPort, dirs
 }
 
 func filterUploadOverwriteConflicts(ctx context.Context, rfs ports.RemoteFSPort, pl *xfrcore.RecursiveUploadPlan, p DirUploadParams) error {
-	if err := verifyUploadDirsAvailable(ctx, rfs, pl.Dirs, p); err != nil {
+	sent := canonSentinels()
+	var ns remotecanon.RemoteNamespace
+	if p.StrictPaths && (len(pl.Dirs) > 0 || len(pl.Files) > 0) {
+		var nErr error
+		ns, nErr = remotecanon.ProbeNamespace(ctx, rfs, sent.Invalid)
+		if nErr != nil {
+			return nErr
+		}
+	}
+	if err := verifyUploadDirsAvailable(ctx, rfs, ns, pl.Dirs, p, sent); err != nil {
 		return err
 	}
 	existing := make([]bool, len(pl.Files))
 	for i, f := range pl.Files {
+		if err := remotecanon.VerifyPathAuthorizedWithNS(ctx, p.StrictPaths, rfs, ns, p.Binding, f.Remote, sent); err != nil {
+			return err
+		}
 		exists, isDir, err := remotecanon.InspectUploadTarget(ctx, rfs, f.Remote)
 		if err != nil {
 			return err

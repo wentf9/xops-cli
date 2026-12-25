@@ -3,7 +3,6 @@ package xfrtree
 import (
 	"cmp"
 	"context"
-	"strings"
 	"time"
 
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
@@ -257,7 +256,7 @@ func commitCopyDirPlan(
 	}
 	if p.PreserveTimes {
 		if err := xfrcore.ApplyDirTimesOrdered(pl.Dirs, func(a, b xfrcore.PlannedRelayDir) int {
-			return cmp.Or(cmp.Compare(strings.Count(b.Dst.String(), "/"), strings.Count(a.Dst.String(), "/")), a.Dst.Compare(b.Dst))
+			return xfrcore.CompareRemotePathBottomUp(a.Dst, b.Dst)
 		}, func(d xfrcore.PlannedRelayDir) time.Time { return d.ModTime }, func(d xfrcore.PlannedRelayDir, mt time.Time) error {
 			return rfs.Chtimes(ctx, d.Dst, mt, mt)
 		}, &out.ModTimePreserved); err != nil {

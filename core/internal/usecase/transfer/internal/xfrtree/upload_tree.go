@@ -1,10 +1,8 @@
 package xfrtree
 
 import (
-	"cmp"
 	"context"
 	"io/fs"
-	"strings"
 	"sync/atomic"
 	"time"
 
@@ -263,7 +261,7 @@ func ExecuteUploadDirectoryTree(
 	}
 	if p.PreserveTimes {
 		if err := xfrcore.ApplyDirTimesOrdered(pl.Dirs, func(a, b xfrcore.PlannedUploadDir) int {
-			return cmp.Or(cmp.Compare(strings.Count(b.Remote.String(), "/"), strings.Count(a.Remote.String(), "/")), a.Remote.Compare(b.Remote))
+			return xfrcore.CompareRemotePathBottomUp(a.Remote, b.Remote)
 		}, func(d xfrcore.PlannedUploadDir) time.Time { return d.ModTime }, func(d xfrcore.PlannedUploadDir, mt time.Time) error {
 			return rfs.Chtimes(ctx, d.Remote, mt, mt)
 		}, &out.ModTimePreserved); err != nil {
@@ -446,10 +444,10 @@ func uploadOneFileWorker(
 	p DirUploadParams,
 ) (UploadSummary, error) {
 	f := job.file
-	if err := checkUploadTargetAvailable(ctx, rfs, f.Remote, p.NoClobber); err != nil {
+	if err := remotecanon.VerifyPathAuthorized(ctx, p.StrictPaths, rfs, p.Binding, f.Remote, canonSentinels()); err != nil {
 		return UploadSummary{}, err
 	}
-	if err := remotecanon.VerifyPathAuthorized(ctx, p.StrictPaths, rfs, p.Binding, f.Remote, canonSentinels()); err != nil {
+	if err := checkUploadTargetAvailable(ctx, rfs, f.Remote, p.NoClobber); err != nil {
 		return UploadSummary{}, err
 	}
 	perm := p.Perm

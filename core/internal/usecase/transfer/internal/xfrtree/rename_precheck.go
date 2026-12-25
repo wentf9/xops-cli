@@ -42,24 +42,6 @@ func PrecheckRemoteRename(
 	if newPath.IsRoot() {
 		return RenamePrecheckResult{}, forbiddenRenameRootErr(newPath)
 	}
-	if !ovPol.NeedsOverwriteCheck() {
-		if oldPath.IsWindowsDriveRoot() || newPath.IsWindowsDriveRoot() {
-			return RenamePrecheckResult{}, rejectWinDriveRootRename(ctx, rfs, oldPath, newPath)
-		}
-		return RenamePrecheckResult{}, nil
-	}
-	return precheckRemoteRenameWithOverwrite(ctx, rfs, oldPath, newPath, hasExpectedAnchor, ovPol, interaction, prompt)
-}
-
-func precheckRemoteRenameWithOverwrite(
-	ctx context.Context,
-	rfs ports.RemoteFSPort,
-	oldPath, newPath pathalg.RemotePath,
-	hasExpectedAnchor bool,
-	ovPol xfrcore.OverwritePolicy,
-	interaction ports.InteractionPort,
-	prompt xfrcore.OverwritePromptFunc,
-) (RenamePrecheckResult, error) {
 	if oldPath.IsWindowsDriveRoot() || newPath.IsWindowsDriveRoot() {
 		if err := rejectWinDriveRootRename(ctx, rfs, oldPath, newPath); err != nil {
 			return RenamePrecheckResult{}, err
@@ -69,7 +51,7 @@ func precheckRemoteRenameWithOverwrite(
 	if oldErr != nil {
 		return RenamePrecheckResult{}, oldErr
 	}
-	rel, relErr := checkRemoteRenameRelation(ctx, rfs, oldPath, newPath, oldStat.IsDir())
+	rel, relErr := checkRemoteRenameRelation(ctx, rfs, oldPath, newPath, oldStat)
 	if relErr != nil {
 		return RenamePrecheckResult{}, relErr
 	}
@@ -80,6 +62,9 @@ func precheckRemoteRenameWithOverwrite(
 		return RenamePrecheckResult{CaseOnlyRename: true}, nil
 	case remoteRenameSubtreeOverlap:
 		return RenamePrecheckResult{}, domi18n.EF(ports.ErrInvalidArgument, domi18n.KeyUCTransferSubtreeOverlap, domi18n.BoundStr("src", oldPath.String()), domi18n.BoundStr("dst", newPath.String()))
+	}
+	if !ovPol.NeedsOverwriteCheck() {
+		return RenamePrecheckResult{}, nil
 	}
 	return decideRemoteRenameOverwrite(ctx, rfs, newPath, oldStat.IsDir(), ovPol, interaction, prompt)
 }
@@ -149,32 +134,63 @@ func rejectWinDriveRootRename(ctx context.Context, rfs ports.RemoteFSPort, oldPa
 	return nil
 }
 
-func checkRemoteRenameRelation(ctx context.Context, rfs ports.RemoteFSPort, oldPath, newPath pathalg.RemotePath, srcIsDir bool) (remoteRenameRelation, error) {
+func checkRemoteRenameRelation(ctx context.Context, rfs ports.RemoteFSPort, oldPath, newPath pathalg.RemotePath, oldStat ports.RemoteFileStat) (remoteRenameRelation, error) {
 	sent := canonSentinels()
 	ns, nErr := remotecanon.ProbeNamespace(ctx, rfs, sent.Invalid)
 	if nErr != nil {
 		if errors.Is(nErr, ports.ErrUnsupported) {
-			return fallbackRenameRelation(oldPath, newPath), nil
+			return fallbackRenameRelation(oldPath, newPath, oldStat.IsDir()), nil
 		}
 		return remoteRenameDistinct, nErr
 	}
 	if err := checkForbiddenRenameRoots(ns, oldPath, newPath); err != nil {
 		return remoteRenameDistinct, err
 	}
+	if err := checkCanonicalRootAlias(ctx, rfs, ns, oldPath, oldStat.IsSymlink()); err != nil {
+		return remoteRenameDistinct, err
+	}
+	if dstStat, dstErr := rfs.Lstat(ctx, newPath); dstErr == nil {
+		if err := checkCanonicalRootAlias(ctx, rfs, ns, newPath, dstStat.IsSymlink()); err != nil {
+			return remoteRenameDistinct, err
+		}
+	} else if !errors.Is(dstErr, ports.ErrNotFound) {
+		return remoteRenameDistinct, dstErr
+	}
 	oldCanon, e1 := canonicalRemoteEntryPath(ctx, rfs, ns, oldPath, sent)
 	newCanon, e2 := canonicalRemoteEntryPath(ctx, rfs, ns, newPath, sent)
 	if cErr := cmp.Or(e1, e2); cErr != nil {
 		if errors.Is(cErr, ports.ErrUnsupported) {
-			return fallbackRenameRelation(oldPath, newPath), nil
+			return fallbackRenameRelation(oldPath, newPath, oldStat.IsDir()), nil
 		}
 		return remoteRenameDistinct, cErr
 	}
-	return classifyCanonicalRenameRelation(ns, oldCanon, newCanon, srcIsDir)
+	return classifyCanonicalRenameRelation(ns, oldCanon, newCanon, oldStat.IsDir())
 }
 
-func fallbackRenameRelation(oldPath, newPath pathalg.RemotePath) remoteRenameRelation {
+func checkCanonicalRootAlias(ctx context.Context, rfs ports.RemoteFSPort, ns remotecanon.RemoteNamespace, p pathalg.RemotePath, isSymlink bool) error {
+	if isSymlink {
+		return nil
+	}
+	realP, err := rfs.RealPath(ctx, p)
+	if err != nil {
+		if errors.Is(err, ports.ErrNotFound) || errors.Is(err, ports.ErrUnsupported) {
+			return nil
+		}
+		return err
+	}
+	if isForbiddenRenameRoot(ns, realP) {
+		return forbiddenRenameRootErr(p)
+	}
+	return nil
+}
+
+func fallbackRenameRelation(oldPath, newPath pathalg.RemotePath, srcIsDir bool) remoteRenameRelation {
 	if oldPath.Equal(newPath) {
 		return remoteRenameSameEntry
+	}
+	var zeroNS remotecanon.RemoteNamespace
+	if srcIsDir && xfrcore.IsRemoteSubtreeOverlapWithNS(zeroNS, oldPath, newPath) {
+		return remoteRenameSubtreeOverlap
 	}
 	return remoteRenameDistinct
 }

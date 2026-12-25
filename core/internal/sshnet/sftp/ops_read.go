@@ -198,6 +198,15 @@ func (c *Client) WithReadFile(ctx context.Context, p pathalg.RemotePath, limits 
 	if fn == nil {
 		return ports.ErrNilCallback
 	}
+	return c.withReadFileScoped(ctx, p, limits, nil, func(r io.Reader, size int64) error { return fn(r, size) })
+}
+
+//xops:syncclosure
+//xops:borrowed
+func (c *Client) withReadFileScoped(ctx context.Context, p pathalg.RemotePath, limits ports.ReadLimits, revoked *atomic.Bool, fn func(r io.Reader, size int64) error) error {
+	if fn == nil {
+		return ports.ErrNilCallback
+	}
 	if err := c.checkOpen(ctx); err != nil {
 		return err
 	}
@@ -231,6 +240,7 @@ func (c *Client) WithReadFile(ctx context.Context, p pathalg.RemotePath, limits 
 		ctx:      ctx,
 		handle:   handle,
 		maxBytes: limits.MaxBytes(),
+		revoked:  revoked,
 	}
 	defer sr.expired.Store(true)
 	return fn(sr, st.Size())
@@ -342,10 +352,11 @@ type sftpScopedReader struct {
 	buf       []byte
 	eof       bool
 	expired   atomic.Bool
+	revoked   *atomic.Bool
 }
 
 func (sr *sftpScopedReader) Read(p []byte) (int, error) {
-	if sr == nil || sr.expired.Load() {
+	if sr == nil || sr.expired.Load() || (sr.revoked != nil && sr.revoked.Load()) {
 		return 0, ports.ErrHandleExpired
 	}
 	if len(p) == 0 {
@@ -360,7 +371,11 @@ func (sr *sftpScopedReader) Read(p []byte) (int, error) {
 		return 0, io.EOF
 	}
 	remBudget := sr.maxBytes - sr.readSoFar
-	want := min(int64(sr.client.maxReadLen), remBudget+1)
+	maxRead := int64(sr.client.maxReadLen)
+	want := maxRead
+	if remBudget < maxRead {
+		want = remBudget + 1
+	}
 	chunk, eof, err := sr.client.readHandleAt(sr.ctx, sr.handle, sr.offset, uint32(want))
 	if err != nil {
 		return 0, err
@@ -370,8 +385,12 @@ func (sr *sftpScopedReader) Read(p []byte) (int, error) {
 		return 0, io.EOF
 	}
 	sr.offset += uint64(len(chunk))
-	if sr.readSoFar+int64(len(chunk)) > sr.maxBytes {
-		return 0, domi18n.EF(ports.ErrLimitExceeded, domi18n.KeySFTPRemoteSizeLimit, domi18n.Int64("size", sr.readSoFar+int64(len(chunk))), domi18n.Int64("limit", sr.maxBytes))
+	if int64(len(chunk)) > remBudget {
+		reportedSize := sr.maxBytes
+		if sr.readSoFar <= math.MaxInt64-int64(len(chunk)) {
+			reportedSize = sr.readSoFar + int64(len(chunk))
+		}
+		return 0, domi18n.EF(ports.ErrLimitExceeded, domi18n.KeySFTPRemoteSizeLimit, domi18n.Int64("size", reportedSize), domi18n.Int64("limit", sr.maxBytes))
 	}
 	sr.readSoFar += int64(len(chunk))
 	n := copy(p, chunk)

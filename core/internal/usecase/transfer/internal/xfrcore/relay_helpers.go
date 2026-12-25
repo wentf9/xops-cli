@@ -336,6 +336,9 @@ func StreamRemoteToRemoteFile(
 	emitter *Emitter,
 	p RelayFileStreamParams,
 ) (security.Digest, bool, error) {
+	if p.ChunkSize <= 0 {
+		return algebraic.Zero[security.Digest](), false, domi18n.EF(ErrInvalidRequest, domi18n.KeyCommonFieldPositive, domi18n.Str("field", "chunk_size"))
+	}
 	if p.Size < 0 || uint64(p.Size) > fsm.MaxTransferBytes {
 		return algebraic.Zero[security.Digest](), false, domi18n.EF(
 			fsm.ErrTransferSizeExceeded,

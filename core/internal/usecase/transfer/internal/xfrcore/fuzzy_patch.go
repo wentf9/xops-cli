@@ -106,29 +106,48 @@ func formatOneBasedLineNumbers(zeroBased []int) string {
 	return strings.Join(parts, ", ")
 }
 
-func firstNonEmptyIndent(lines []textLine) string {
+func commonNonEmptyIndent(lines []textLine) string {
+	prefix := ""
+	found := false
 	for _, l := range lines {
-		if l.trimmed != "" {
-			return l.indent
+		if l.trimmed == "" {
+			continue
+		}
+		if !found {
+			prefix, found = l.indent, true
+			continue
+		}
+		prefix = commonBytePrefix(prefix, l.indent)
+		if prefix == "" {
+			return ""
 		}
 	}
-	if len(lines) > 0 {
+	if !found && len(lines) > 0 {
 		return lines[0].indent
 	}
-	return ""
+	return prefix
+}
+
+func commonBytePrefix(a, b string) string {
+	n := min(len(a), len(b))
+	i := 0
+	for i < n && a[i] == b[i] {
+		i++
+	}
+	return a[:i]
 }
 
 func renderFuzzyReplacements(fileLines, patLines []textLine, newText string, matches []int) string {
 	m := len(patLines)
 	newLines := splitTextLines(newText)
-	newBase := firstNonEmptyIndent(newLines)
+	newBase := commonNonEmptyIndent(newLines)
 
 	var out strings.Builder
 	cursor := 0
 	for _, start := range matches {
 		writeRawLines(&out, fileLines[cursor:start])
-		matchedBase := firstNonEmptyIndent(fileLines[start : start+m])
-		defaultEOL := detectWindowEOL(fileLines[start : start+m])
+		matchedBase := commonNonEmptyIndent(fileLines[start : start+m])
+		defaultEOL := detectBlockEOL(fileLines[start:start+m], fileLines)
 		trailingEOL := fileLines[start+m-1].eol
 		writeReindentedLines(&out, newLines, matchedBase, newBase, defaultEOL, trailingEOL)
 		cursor = start + m
@@ -144,8 +163,13 @@ func writeRawLines(b *strings.Builder, lines []textLine) {
 	}
 }
 
-func detectWindowEOL(window []textLine) string {
+func detectBlockEOL(window, fileLines []textLine) string {
 	for _, l := range window {
+		if l.eol != "" {
+			return l.eol
+		}
+	}
+	for _, l := range fileLines {
 		if l.eol != "" {
 			return l.eol
 		}
@@ -160,11 +184,7 @@ func writeReindentedLines(b *strings.Builder, newLines []textLine, matchedBase, 
 			b.WriteString(stripBaseIndent(nl, newBase))
 		}
 		if i < len(newLines)-1 {
-			if nl.eol != "" {
-				b.WriteString(nl.eol)
-			} else {
-				b.WriteString(defaultEOL)
-			}
+			b.WriteString(defaultEOL)
 		} else {
 			b.WriteString(trailingEOL)
 		}

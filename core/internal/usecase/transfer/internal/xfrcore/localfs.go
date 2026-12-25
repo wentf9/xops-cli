@@ -1,11 +1,13 @@
 package xfrcore
 
 import (
+	"cmp"
 	"crypto/sha256"
 	"errors"
 	"io"
 	"io/fs"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/wentf9/xops-cli/core/domain/algebraic"
@@ -133,6 +135,9 @@ func RemoveLocalIf(
 
 //xops:syncclosure
 func CalcResumeOffset(totalSize, chunkSize int64, resume bool, statFn func() (int64, bool, error), rmFn func() error) (int64, error) {
+	if totalSize < 0 || chunkSize <= 0 {
+		return 0, domi18n.EF(ErrInvalidRequest, domi18n.KeyCommonFieldPositive, domi18n.Str("field", "chunk_size"))
+	}
 	if !resume || totalSize == 0 {
 		return 0, nil
 	}
@@ -150,6 +155,20 @@ func CalcResumeOffset(totalSize, chunkSize int64, resume bool, statFn func() (in
 		return 0, rmErr
 	}
 	return 0, nil
+}
+
+// RemotePathDepth returns the component depth of a cleaned remote path ("/" and "." are 0, "/a" and "a" are 1).
+func RemotePathDepth(p pathalg.RemotePath) int {
+	trimmed := strings.Trim(p.String(), "/")
+	if trimmed == "" || trimmed == "." {
+		return 0
+	}
+	return strings.Count(trimmed, "/") + 1
+}
+
+// CompareRemotePathBottomUp orders deeper child paths before shallower parents with deterministic tie-breaking.
+func CompareRemotePathBottomUp(a, b pathalg.RemotePath) int {
+	return cmp.Or(cmp.Compare(RemotePathDepth(b), RemotePathDepth(a)), a.Compare(b))
 }
 
 // Apply directory mtimes bottom-up so child writes never clobber parent directory timestamps.
