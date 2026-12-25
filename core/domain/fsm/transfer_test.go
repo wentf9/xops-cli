@@ -222,8 +222,8 @@ func TestTransferDualGenerationCrashRecovery(t *testing.T) {
 	if st, _, _, err := RecoverTransferFromDualJournal(fullG1[:2], fullG2[:2]); err != nil || TransferMetaOf(st).Generation() != 2 {
 		t.Fatalf("双代均完好时应选择更高世代 gen=2: st=%v err=%v", st, err)
 	}
-	if st, _, _, err := RecoverTransferFromDualJournal(fullG1[:2], brokenG2); err != nil || TransferMetaOf(st).Generation() != 1 || st.Kind() != TransferKindStreaming {
-		t.Fatalf("gen=2 提交前损坏应安全回退至完好 active(gen=1): st=%v err=%v", st, err)
+	if st, effs, _, err := RecoverTransferFromDualJournal(fullG1[:2], brokenG2); !errors.Is(err, ErrCorruptJournal) || st != nil || len(effs) != 0 {
+		t.Fatalf("高世代 staging(gen=2) 损坏严禁回退至低世代 active(gen=1): st=%v effs=%v err=%v", st, effs, err)
 	}
 	if _, _, _, err := RecoverTransferFromDualJournal(fullG1[:2], fullG1[:3]); !errors.Is(err, ErrCorruptJournal) {
 		t.Fatalf("同世代重复双代 Journal 应失败关闭: %v", err)
@@ -352,8 +352,8 @@ func TestTransferExhaustiveStateInputMatrix(t *testing.T) {
 	states := []TransferState{
 		&TransferInitialized{tMix(meta, TransferKindInitialized, "")},
 		&TransferStreaming{tProg(meta, TransferKindStreaming, 0, 0, 2, dig)},
-		&TransferVerifying{tProg(meta, TransferKindVerifying, 0, 1, 3, dig)},
-		&TransferCommitting{tProg(meta, TransferKindCommitting, 0, 1, 5, dig)},
+		&TransferVerifying{tProg(meta, TransferKindVerifying, 100, 1, 3, dig)},
+		&TransferCommitting{tProg(meta, TransferKindCommitting, 100, 1, 5, dig)},
 		&TransferCommitted{tMix(meta, TransferKindCommitted, "")},
 		&TransferAborted{tMix(meta, TransferKindAborted, "ab")},
 		&TransferUncertainCommit{tMix(meta, TransferKindUncertainCommit, "unc")},
@@ -466,5 +466,136 @@ func assertTransferDestCodecs(t *testing.T, up, dl TransferDest) {
 		if err := jsonv2.Unmarshal([]byte(bad), &dst); err == nil || dst.IsValid() {
 			t.Fatalf("非法 TransferDest JSON %s 必须拒绝", bad)
 		}
+	}
+}
+
+func TestTransferDualJournalSymmetryAndNoRollback(t *testing.T) {
+	metaG1 := mustTransferMeta(t, 1000, JournalVersionV2, 1)
+	metaG2 := mustTransferMeta(t, 1000, JournalVersionV2, 2)
+	_, fullG1, _ := driveTransferAndCollectJournal(t, metaG1, []uint64{400, 600}, DurabilityCommitted)
+	_, fullG2, _ := driveTransferAndCollectJournal(t, metaG2, []uint64{1000}, DurabilityCommitted)
+	brokenG1Stream := []TransferJournalRecord{fullG1[0], fullG1[2]}
+	brokenG2Stream := []TransferJournalRecord{fullG2[0], fullG2[2]}
+	brokenG1Verifying := []TransferJournalRecord{fullG1[0], fullG1[1], fullG1[2], fullG1[3], fullG1[1]}
+	noHeadG2 := []TransferJournalRecord{fullG2[1]}
+
+	// 1. Symmetric no-rollback when higher generation is corrupt.
+	for _, pair := range [][2][]TransferJournalRecord{
+		{fullG1[:2], brokenG2Stream},
+		{brokenG2Stream, fullG1[:2]},
+		{fullG1[:2], noHeadG2},
+		{noHeadG2, fullG1[:2]},
+	} {
+		if st, effs, _, err := RecoverTransferFromDualJournal(pair[0], pair[1]); !errors.Is(err, ErrCorruptJournal) || st != nil || len(effs) != 0 {
+			t.Fatalf("corrupt higher/unknown-head gen must fail closed symmetrically: st=%v effs=%v err=%v", st, effs, err)
+		}
+	}
+
+	// 2. Corrupt lower gen with Streaming prefix (not proven pre-commit Aborted) must fail closed symmetrically.
+	for _, pair := range [][2][]TransferJournalRecord{
+		{brokenG1Stream, fullG2[:2]},
+		{fullG2[:2], brokenG1Stream},
+	} {
+		if st, effs, _, err := RecoverTransferFromDualJournal(pair[0], pair[1]); !errors.Is(err, ErrCorruptJournal) || st != nil || len(effs) != 0 {
+			t.Fatalf("non-aborted corrupt lower gen must not be superseded: st=%v effs=%v err=%v", st, effs, err)
+		}
+	}
+
+	// 3. Corrupt lower gen whose intact prefix reached Verifying/Verified must yield UncertainCommit symmetrically.
+	for _, pair := range [][2][]TransferJournalRecord{
+		{brokenG1Verifying, fullG2[:2]},
+		{fullG2[:2], brokenG1Verifying},
+	} {
+		if st, effs, _, err := RecoverTransferFromDualJournal(pair[0], pair[1]); !errors.Is(err, ErrCorruptJournal) || st == nil || st.Kind() != TransferKindUncertainCommit || len(effs) != 0 {
+			t.Fatalf("corrupt verifying-prefix gen must dominate as UncertainCommit: st=%v effs=%v err=%v", st, effs, err)
+		}
+	}
+
+	// 4. Corrupt lower gen whose intact prefix proves pre-commit Aborted may be superseded symmetrically.
+	abRec, err := buildFollowRecord(metaG1, 2, fullG1[0].RecordDigest(), JournalRecordAborted, 0, 0, algebraic.None[security.Digest]())
+	if err != nil {
+		t.Fatal(err)
+	}
+	corruptAfterAbortG1 := []TransferJournalRecord{fullG1[0], abRec, fullG1[2]}
+	for _, pair := range [][2][]TransferJournalRecord{
+		{corruptAfterAbortG1, fullG2[:2]},
+		{fullG2[:2], corruptAfterAbortG1},
+	} {
+		if st, _, _, err := RecoverTransferFromDualJournal(pair[0], pair[1]); err != nil || st == nil || TransferMetaOf(st).Generation() != 2 {
+			t.Fatalf("proven pre-commit Aborted corrupt lower gen should allow healthy higher gen: st=%v err=%v", st, err)
+		}
+	}
+
+	// 5. Dual UncertainCommit selects the same higher generation in both argument orders.
+	stAB, _, _, errAB := RecoverTransferFromDualJournal(fullG1[:5], fullG2[:4])
+	stBA, _, _, errBA := RecoverTransferFromDualJournal(fullG2[:4], fullG1[:5])
+	if errAB != nil || errBA != nil || stAB.Kind() != TransferKindUncertainCommit || stBA.Kind() != TransferKindUncertainCommit ||
+		TransferMetaOf(stAB).Generation() != 2 || TransferMetaOf(stBA).Generation() != 2 {
+		t.Fatalf("dual UncertainCommit must symmetrically pick gen=2: AB=(%v,%v) BA=(%v,%v)", stAB, errAB, stBA, errBA)
+	}
+}
+
+func TestTransferMaxJournalRecordsHeadroomAndVariantIsValid(t *testing.T) {
+	meta := mustTransferMeta(t, 100, JournalVersionV2, 1)
+	dig := testDigest("last")
+
+	// 1. NewTransferJournalRecord rejects Seq > MaxJournalRecords.
+	if _, err := NewTransferJournalRecord(TransferJournalRecordSpec{
+		Version: JournalVersionV2, Generation: 1, Seq: MaxJournalRecords + 1, Kind: JournalRecordAborted,
+		TransferID: meta.TransferID(), TotalBytes: 100, PrevDigest: algebraic.Some(dig),
+	}); !errors.Is(err, ErrInvalidJournal) {
+		t.Fatalf("Seq > MaxJournalRecords must return ErrInvalidJournal, got %v", err)
+	}
+
+	// 2. Streaming headroom: nextSeq == MaxJournalRecords-3 rejects non-final chunk (needs +4), accepts final chunk (+3) & Abort.
+	stStreamNear := &TransferStreaming{tProg(meta, TransferKindStreaming, 50, 1, MaxJournalRecords-3, dig)}
+	nonFinalIn, _ := TransferInputChunk(50, 10, testDigest("c1"))
+	if _, _, _, err := TransitionTransfer(stStreamNear, nonFinalIn); !errors.Is(err, ErrInvalidJournal) {
+		t.Fatalf("non-final chunk at MaxJournalRecords-3 must fail with ErrInvalidJournal, got %v", err)
+	}
+	finalIn, _ := TransferInputChunk(50, 50, testDigest("c2"))
+	if verSt, _, _, err := TransitionTransfer(stStreamNear, finalIn); err != nil || verSt.Kind() != TransferKindVerifying {
+		t.Fatalf("final chunk at MaxJournalRecords-3 must succeed: st=%v err=%v", verSt, err)
+	}
+	if abSt, _, _, err := TransitionTransfer(stStreamNear, TransferInputAbort("limit")); err != nil || abSt.Kind() != TransferKindAborted {
+		t.Fatalf("Abort at MaxJournalRecords-3 must succeed: st=%v err=%v", abSt, err)
+	}
+
+	// 3. Verifying headroom: nextSeq == MaxJournalRecords-1 rejects VerifyResult(ok=true) (needs +2 for Verified+CommitStarted+Committed),
+	//    while Abort still succeeds and nextSeq == MaxJournalRecords-2 completes through Committed at MaxJournalRecords.
+	verDigest := meta.ExpectedDigest().OrElse(testDigest("full-payload"))
+	verIn, _ := TransferInputVerifyResult(true, verDigest, "")
+	stVerAtCap := &TransferVerifying{tProg(meta, TransferKindVerifying, 100, 1, MaxJournalRecords-1, dig)}
+	if _, _, _, err := TransitionTransfer(stVerAtCap, verIn); !errors.Is(err, ErrInvalidJournal) {
+		t.Fatalf("VerifyResult(ok) at MaxJournalRecords-1 must fail with ErrInvalidJournal, got %v", err)
+	}
+	if abSt, _, _, err := TransitionTransfer(stVerAtCap, TransferInputAbort("limit")); err != nil || abSt.Kind() != TransferKindAborted {
+		t.Fatalf("Abort at MaxJournalRecords-1 must succeed: st=%v err=%v", abSt, err)
+	}
+	stVerExact := &TransferVerifying{tProg(meta, TransferKindVerifying, 100, 1, MaxJournalRecords-2, dig)}
+	comSt, _, _, err := TransitionTransfer(stVerExact, verIn)
+	if err != nil || comSt.Kind() != TransferKindCommitting {
+		t.Fatalf("VerifyResult(ok) at MaxJournalRecords-2 must succeed: st=%v err=%v", comSt, err)
+	}
+	comIn, _ := TransferInputCommitResult(DurabilityCommitted, "")
+	if doneSt, _, _, err := TransitionTransfer(comSt, comIn); err != nil || doneSt.Kind() != TransferKindCommitted {
+		t.Fatalf("CommitResult(Committed) at MaxJournalRecords must succeed: st=%v err=%v", doneSt, err)
+	}
+
+	// 4. Variant IsValid() offset invariants.
+	badVer := &TransferVerifying{tProg(meta, TransferKindVerifying, 50, 1, 3, dig)}
+	if badVer.IsValid() {
+		t.Fatal("TransferVerifying with offset != totalBytes must be invalid")
+	}
+	if _, _, _, err := TransitionTransfer(badVer, verIn); !errors.Is(err, ErrInvalidState) {
+		t.Fatalf("TransitionTransfer(invalid TransferVerifying) = %v, want ErrInvalidState", err)
+	}
+	badCom := &TransferCommitting{tProg(meta, TransferKindCommitting, 50, 1, 5, dig)}
+	if badCom.IsValid() {
+		t.Fatal("TransferCommitting with offset != totalBytes must be invalid")
+	}
+	badStream := &TransferStreaming{tProg(meta, TransferKindStreaming, 100, 1, 3, dig)}
+	if badStream.IsValid() {
+		t.Fatal("TransferStreaming with offset == totalBytes must be invalid")
 	}
 }

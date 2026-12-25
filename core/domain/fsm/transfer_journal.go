@@ -62,7 +62,7 @@ func NewTransferJournalRecord(spec TransferJournalRecordSpec) (TransferJournalRe
 }
 
 func validateJournalRecordSpec(s TransferJournalRecordSpec) error {
-	if !s.Version.IsValid() || s.Generation == 0 || s.Seq == 0 || !s.Kind.IsValid() || !s.TransferID.IsValid() {
+	if !s.Version.IsValid() || s.Generation == 0 || s.Seq == 0 || s.Seq > MaxJournalRecords || !s.Kind.IsValid() || !s.TransferID.IsValid() {
 		return fmt.Errorf("%w: journal_header is invalid", ErrInvalidJournal)
 	}
 	if s.TotalBytes > MaxTransferBytes {
@@ -102,7 +102,7 @@ func validateJournalKindFields(s TransferJournalRecordSpec) error {
 }
 
 func (r TransferJournalRecord) IsValid() bool {
-	return r.valid && r.version.IsValid() && r.generation > 0 && r.seq > 0 && r.kind.IsValid() &&
+	return r.valid && r.version.IsValid() && r.generation > 0 && r.seq > 0 && r.seq <= MaxJournalRecords && r.kind.IsValid() &&
 		r.transferID.IsValid() && r.recordDigest.IsValid() && r.totalBytes <= MaxTransferBytes
 }
 func (r TransferJournalRecord) Version() JournalVersion                       { return r.version }
@@ -207,6 +207,36 @@ func hasCommitMarkerInTail(tail []TransferJournalRecord, meta TransferMeta) bool
 		return rec.IsValid() && rec.transferID.Equal(meta.transferID) && rec.generation == meta.generation &&
 			(rec.kind == JournalRecordCommitStarted || rec.kind == JournalRecordCommitted)
 	})
+}
+
+// inspectCorruptJournalPrefix replays records up to the first corrupt entry and returns the
+// intact prefix's recovered state kind, whether any commit marker was observed, and the cause error.
+func inspectCorruptJournalPrefix(records []TransferJournalRecord) (TransferStateKind, bool, error) {
+	meta, first, err := parseJournalInitMeta(records)
+	if err != nil {
+		return TransferKindInvalid, false, err
+	}
+	acc := recoveryAcc{meta: meta, lastSeq: 1, lastDigest: first.recordDigest, phase: JournalRecordInit}
+	var corruptErr error
+	commitSeen := false
+	for i := 1; i < len(records); i++ {
+		if aErr := applyRecoveryRecord(&acc, records[i]); aErr != nil {
+			corruptErr = aErr
+			commitSeen = acc.commitSeen || hasCommitMarkerInTail(records[i:], acc.meta)
+			break
+		}
+	}
+	if commitSeen {
+		return TransferKindUncertainCommit, true, corruptErr
+	}
+	st, _, _, rErr := finalizeRecoveryAcc(acc)
+	if rErr != nil {
+		return TransferKindInvalid, false, rErr
+	}
+	if st == nil {
+		return TransferKindInvalid, false, corruptErr
+	}
+	return st.Kind(), false, corruptErr
 }
 func applyRecoveryRecord(acc *recoveryAcc, rec TransferJournalRecord) error {
 	if !rec.IsValid() || !rec.transferID.Equal(acc.meta.transferID) || rec.version != acc.meta.journalVersion ||

@@ -346,6 +346,178 @@ func verifyMissingTrailingNLPreservesCommitStarted(t *testing.T, ctx context.Con
 	}
 }
 
+func TestWALCommitMarkerRescueModesABC(t *testing.T) {
+	defer goleak.VerifyNone(t)
+	ctx := context.Background()
+	dir, rootDir := newPrivateStoreRoot(t)
+	st, err := store.NewWALJournalStore(store.JournalStoreSpec{
+		ScopedFS: osfs.NewScopedRootFS(),
+		RootDir:  rootDir,
+	})
+	if err != nil {
+		t.Fatalf("NewWALJournalStore: %v", err)
+	}
+	t.Run("mode_a_offset_0_commit_started_with_trailing_junk_or_glued_committed", func(t *testing.T) {
+		id, _ := security.NewOperationIDFrom(tck.NewDeterministicEntropy(241))
+		full, lines := seedWALChainLines(t, ctx, dir, st, id)
+		glued := append(append(bytes.Clone(lines[3]), 'X'), lines[4]...)
+		mutated := append(bytes.Join([][]byte{lines[0], glued}, []byte{'\n'}), []byte("JUNK")...)
+		assertRescuedCommitMarkers(t, ctx, st, id, full, mutated, true, true, "Mode A")
+	})
+	t.Run("mode_b_torn_prefix_and_trailing_junk_without_v1", func(t *testing.T) {
+		id, _ := security.NewOperationIDFrom(tck.NewDeterministicEntropy(242))
+		full, lines := seedWALChainLines(t, ctx, dir, st, id)
+		fused := append(append(bytes.Clone([]byte("torn-prefix-junk")), lines[3]...), []byte("trailing-junk-no-marker")...)
+		mutated := append(bytes.Join([][]byte{lines[0], fused}, []byte{'\n'}), '\n')
+		assertRescuedCommitMarkers(t, ctx, st, id, full, mutated, true, false, "Mode B")
+	})
+	t.Run("mode_c_operation_id_containing_v1_prefix_and_braces_in_json_string", func(t *testing.T) {
+		id, err := security.ParseOperationID(`op-v1:12345678:{nested}\"v1:end`)
+		if err != nil {
+			t.Fatalf("ParseOperationID: %v", err)
+		}
+		full, lines := seedWALChainLines(t, ctx, dir, st, id)
+		fused := append(append(bytes.Clone([]byte(`v1:00000000:{"torn":"`)), lines[3]...), lines[4]...)
+		mutated := append(bytes.Join([][]byte{lines[0], fused}, []byte{'\n'}), '\n')
+		assertRescuedCommitMarkers(t, ctx, st, id, full, mutated, true, true, "Mode C")
+	})
+}
+
+func seedWALChainLines(t *testing.T, ctx context.Context, dir string, st *store.WALJournalStore, id security.OperationID) (string, [][]byte) {
+	t.Helper()
+	chain := tck.MustV2JournalChainGen(t, id, 1)
+	if err := appendAllWALRecords(ctx, st, chain); err != nil {
+		t.Fatal(err)
+	}
+	rel, _ := st.JournalGenerationFile(id, 1)
+	full := filepath.Join(dir, filepath.FromSlash(rel.String()))
+	raw := mustReadFileBytes(t, full)
+	return full, bytes.Split(bytes.TrimSuffix(raw, []byte{'\n'}), []byte{'\n'})
+}
+
+func assertRescuedCommitMarkers(
+	t *testing.T,
+	ctx context.Context,
+	st *store.WALJournalStore,
+	id security.OperationID,
+	full string,
+	mutated []byte,
+	wantCS, wantCom bool,
+	label string,
+) {
+	t.Helper()
+	if err := os.WriteFile(full, mutated, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	snaps, err := st.LoadGenerations(ctx, id)
+	if err != nil || len(snaps) != 1 || !snaps[0].Corrupt() {
+		t.Fatalf("%s LoadGenerations = (%+v, %v)", label, snaps, err)
+	}
+	partial := snaps[0].PartialRecords()
+	hasCS := slices.ContainsFunc(partial, func(r fsm.TransferJournalRecord) bool { return r.Kind() == fsm.JournalRecordCommitStarted })
+	hasCom := slices.ContainsFunc(partial, func(r fsm.TransferJournalRecord) bool { return r.Kind() == fsm.JournalRecordCommitted })
+	if (wantCS && !hasCS) || (wantCom && !hasCom) {
+		t.Fatalf("%s lost commit markers: hasCS=%v(want %v) hasCom=%v(want %v) partial=%d", label, hasCS, wantCS, hasCom, wantCom, len(partial))
+	}
+}
+
+func TestWALAppendPreWriteSizeHeadroom(t *testing.T) {
+	defer goleak.VerifyNone(t)
+	ctx := context.Background()
+	dir, rootDir := newPrivateStoreRoot(t)
+	id, _ := security.NewOperationIDFrom(tck.NewDeterministicEntropy(243))
+	chain := tck.MustV2JournalChainGen(t, id, 1) // Init(0), Chunk(1), Verified(2), CommitStarted(3), Committed(4)
+
+	// Measure exact sizes using an unrestricted store first.
+	measureStore, err := store.NewWALJournalStore(store.JournalStoreSpec{ScopedFS: osfs.NewScopedRootFS(), RootDir: rootDir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := appendAllWALRecords(ctx, measureStore, chain[:4]); err != nil {
+		t.Fatal(err)
+	}
+	rel, _ := measureStore.JournalGenerationFile(id, 1)
+	sizeThroughCS := int64(len(mustReadFileBytes(t, filepath.Join(dir, filepath.FromSlash(rel.String())))))
+	if err := measureStore.Append(ctx, chain[4]); err != nil {
+		t.Fatal(err)
+	}
+	sizeFull := int64(len(mustReadFileBytes(t, filepath.Join(dir, filepath.FromSlash(rel.String())))))
+	if err := measureStore.Delete(ctx, id); err != nil {
+		t.Fatal(err)
+	}
+
+	// Set MaxFileBytes between sizeThroughCS and sizeFull-1: CommitStarted MUST be rejected BEFORE write
+	// because Committed would not fit, while Aborted MUST still fit in the reserved headroom.
+	tightMax := sizeFull - 1
+	if tightMax < sizeThroughCS {
+		t.Fatalf("unexpected WAL sizes: throughCS=%d full=%d", sizeThroughCS, sizeFull)
+	}
+	_, tightRoot := newPrivateStoreRoot(t)
+	tightStore, err := store.NewWALJournalStore(store.JournalStoreSpec{
+		ScopedFS:     osfs.NewScopedRootFS(),
+		RootDir:      tightRoot,
+		MaxFileBytes: tightMax,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := tightStore.Append(ctx, chain[0]); err != nil {
+		t.Fatalf("Append(Init): %v", err)
+	}
+	if err := tightStore.Append(ctx, chain[1]); err != nil {
+		t.Fatalf("Append(Chunk): %v", err)
+	}
+	if err := tightStore.Append(ctx, chain[2]); err != nil {
+		t.Fatalf("Append(Verified): %v", err)
+	}
+	if err := tightStore.Append(ctx, chain[3]); !errors.Is(err, ports.ErrLimitExceeded) {
+		t.Fatalf("Append(CommitStarted) without room for Committed = %v, want ErrLimitExceeded", err)
+	}
+	// Pre-commit Aborted MUST consume reserved headroom cleanly and keep the WAL readable.
+	abRec, err := fsm.NewTransferJournalRecord(fsm.TransferJournalRecordSpec{
+		Version: chain[2].Version(), Generation: 1, Seq: chain[2].Seq() + 1,
+		Kind: fsm.JournalRecordAborted, TransferID: id, TotalBytes: chain[2].TotalBytes(),
+		PrevDigest: algebraic.Some(chain[2].RecordDigest()),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := tightStore.Append(ctx, abRec); err != nil {
+		t.Fatalf("Append(Aborted) after pre-commit limit hit failed: %v", err)
+	}
+	snaps, err := tightStore.LoadGenerations(ctx, id)
+	if err != nil || len(snaps) != 1 || snaps[0].Corrupt() {
+		t.Fatalf("LoadGenerations after clean headroom abort = (%+v, %v)", snaps, err)
+	}
+
+	// Once MaxFileBytes permits CommitStarted with its 1x tail reserve, Committed MUST always fit cleanly.
+	exactCommitMax := sizeFull + 16
+	_, okRoot := newPrivateStoreRoot(t)
+	okStore, err := store.NewWALJournalStore(store.JournalStoreSpec{
+		ScopedFS:     osfs.NewScopedRootFS(),
+		RootDir:      okRoot,
+		MaxFileBytes: exactCommitMax,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := appendAllWALRecords(ctx, okStore, chain); err != nil {
+		t.Fatalf("full chain with reserved headroom must succeed through Committed: %v", err)
+	}
+	if snapsOK, lErr := okStore.LoadGenerations(ctx, id); lErr != nil || len(snapsOK) != 1 || snapsOK[0].Corrupt() {
+		t.Fatalf("LoadGenerations after headroom commit = (%+v, %v)", snapsOK, lErr)
+	}
+}
+
+func mustReadFileBytes(t *testing.T, path string) []byte {
+	t.Helper()
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("ReadFile(%s): %v", path, err)
+	}
+	return b
+}
+
 func TestWALPruneSupersededGenerationGuardrails(t *testing.T) {
 	defer goleak.VerifyNone(t)
 	ctx := context.Background()

@@ -124,11 +124,18 @@ func acceptTransferChunk(s *TransferStreaming, in TransferInput) (TransferState,
 	if in.length > s.meta.totalBytes-s.offset {
 		return s, nil, nil, fmt.Errorf("%w: chunk length %d exceeds remaining %d bytes", ErrTransferSizeExceeded, in.length, s.meta.totalBytes-s.offset)
 	}
+	nextOffset := s.offset + in.length
+	tailSlots := uint64(4) // reserve: >=1 final Chunk + Verified + CommitStarted + Committed/Aborted
+	if nextOffset == s.meta.totalBytes {
+		tailSlots = 3 // reserve: Verified + CommitStarted + Committed/Aborted
+	}
+	if s.nextSeq > MaxJournalRecords-tailSlots {
+		return s, nil, nil, fmt.Errorf("%w: journal sequence %d exceeds headroom for limit %d", ErrInvalidJournal, s.nextSeq, MaxJournalRecords)
+	}
 	rec, err := buildFollowRecord(s.meta, s.nextSeq, s.lastDigest, JournalRecordChunk, in.offset, in.length, algebraic.Some(in.digest))
 	if err != nil {
 		return s, nil, nil, err
 	}
-	nextOffset := s.offset + in.length
 	if nextOffset == s.meta.totalBytes {
 		return &TransferVerifying{tProg(s.meta, TransferKindVerifying, nextOffset, s.chunkCount+1, s.nextSeq+1, rec.recordDigest)}, []TransferEffect{
 			journalEffect(rec),
@@ -153,6 +160,10 @@ func stepTransferVerifying(s *TransferVerifying, in TransferInput) (TransferStat
 		exp, hasExp := s.meta.expectedDigest.Get()
 		if !in.ok || (hasExp && !exp.Equal(in.digest)) {
 			return abortTransferWithJournal(s, s.meta, s.meta.totalBytes, s.nextSeq, s.lastDigest, cmp.Or(in.reason, "full stream digest mismatch"))
+		}
+		// Reserve 2 tail slots after Verified for CommitStarted (nextSeq+1) and Committed/Aborted (nextSeq+2).
+		if s.nextSeq > MaxJournalRecords-2 {
+			return s, nil, nil, fmt.Errorf("%w: journal sequence %d exceeds headroom for limit %d", ErrInvalidJournal, s.nextSeq, MaxJournalRecords)
 		}
 		verRec, err := buildFollowRecord(s.meta, s.nextSeq, s.lastDigest, JournalRecordVerified, 0, 0, algebraic.Some(in.digest))
 		if err != nil {
@@ -222,6 +233,16 @@ func abortTransferWithJournal(cur TransferState, meta TransferMeta, offset, next
 	}, []TransferEvent{transferEvent(TransferEventAborted, offset, clean)}, nil
 }
 
+type dualJournalSide struct {
+	hasHead bool
+	meta    TransferMeta
+	recs    []TransferJournalRecord
+	st      TransferState
+	eff     []TransferEffect
+	ev      []TransferEvent
+	err     error
+}
+
 func RecoverTransferFromDualJournal(active, staging []TransferJournalRecord) (TransferState, []TransferEffect, []TransferEvent, error) {
 	if len(active) == 0 {
 		return RecoverTransferFromJournal(staging)
@@ -229,23 +250,44 @@ func RecoverTransferFromDualJournal(active, staging []TransferJournalRecord) (Tr
 	if len(staging) == 0 {
 		return RecoverTransferFromJournal(active)
 	}
-	mA, _, errHeadA := parseJournalInitMeta(active)
-	mS, _, errHeadS := parseJournalInitMeta(staging)
-	if errHeadA == nil && errHeadS == nil && (!sameTransferIdentity(mA, mS) || mA.generation == mS.generation) {
+	sideA := evalDualJournalSide(active)
+	sideS := evalDualJournalSide(staging)
+	if sideA.hasHead && sideS.hasHead && (!sameTransferIdentity(sideA.meta, sideS.meta) || sideA.meta.generation == sideS.meta.generation) {
 		return nil, nil, nil, fmt.Errorf("%w: dual_journal_meta is invalid", ErrCorruptJournal)
 	}
-	stA, effA, evA, errA := RecoverTransferFromJournal(active)
-	stS, effS, evS, errS := RecoverTransferFromJournal(staging)
-	if stA != nil && stA.Kind() == TransferKindUncertainCommit {
-		return stA, effA, evA, errA
+	uncA := sideA.st != nil && sideA.st.Kind() == TransferKindUncertainCommit
+	uncS := sideS.st != nil && sideS.st.Kind() == TransferKindUncertainCommit
+	if uncA && uncS {
+		if sideS.meta.generation > sideA.meta.generation {
+			return sideS.st, sideS.eff, sideS.ev, sideS.err
+		}
+		return sideA.st, sideA.eff, sideA.ev, sideA.err
 	}
-	if stS != nil && stS.Kind() == TransferKindUncertainCommit {
-		return stS, effS, evS, errS
+	if uncA {
+		return sideA.st, sideA.eff, sideA.ev, sideA.err
 	}
-	if errA == nil && errS == nil {
-		return selectBothValidDualJournal(mA, stA, effA, evA, mS, stS, effS, evS)
+	if uncS {
+		return sideS.st, sideS.eff, sideS.ev, sideS.err
 	}
-	return selectSingleValidDualJournal(errHeadA == nil, mA, stA, effA, evA, errA, mS, stS, effS, evS, errS)
+	if sideA.err == nil && sideS.err == nil {
+		return selectBothValidDualJournal(sideA.meta, sideA.st, sideA.eff, sideA.ev, sideS.meta, sideS.st, sideS.eff, sideS.ev)
+	}
+	return selectSingleValidDualJournal(sideA, sideS)
+}
+
+func evalDualJournalSide(recs []TransferJournalRecord) dualJournalSide {
+	meta, _, headErr := parseJournalInitMeta(recs)
+	st, eff, ev, err := RecoverTransferFromJournal(recs)
+	if err != nil && headErr == nil && (st == nil || st.Kind() != TransferKindUncertainCommit) {
+		if prefixKind, _, prefixErr := inspectCorruptJournalPrefix(recs); prefixKind == TransferKindVerifying {
+			cause := cmp.Or(prefixErr, err)
+			reason := sanitizeReason(cause.Error())
+			st = &TransferUncertainCommit{tMix(meta, TransferKindUncertainCommit, reason)}
+			eff = nil
+			ev = []TransferEvent{transferEvent(TransferEventUncertainCommit, meta.totalBytes, cause.Error())}
+		}
+	}
+	return dualJournalSide{hasHead: headErr == nil, meta: meta, recs: recs, st: st, eff: eff, ev: ev, err: err}
 }
 
 func sameTransferIdentity(a, b TransferMeta) bool {
@@ -271,29 +313,22 @@ func selectBothValidDualJournal(
 	}
 	return hiSt, hiEff, hiEv, nil
 }
-func selectSingleValidDualJournal(
-	hasHeadA bool,
-	mA TransferMeta,
-	stA TransferState,
-	effA []TransferEffect,
-	evA []TransferEvent,
-	errA error,
-	mS TransferMeta,
-	stS TransferState,
-	effS []TransferEffect,
-	evS []TransferEvent,
-	errS error,
-) (TransferState, []TransferEffect, []TransferEvent, error) {
-	if errA == nil {
-		return stA, effA, evA, nil
+func selectSingleValidDualJournal(a, b dualJournalSide) (TransferState, []TransferEffect, []TransferEvent, error) {
+	if a.err != nil && b.err != nil {
+		return nil, nil, nil, fmt.Errorf("%w: both journals are corrupt: %w", ErrCorruptJournal, a.err)
 	}
-	if errS != nil {
-		return nil, nil, nil, fmt.Errorf("%w: both active and staging journals are corrupt: %w", ErrCorruptJournal, errA)
+	validSide, corruptSide := a, b
+	if b.err == nil {
+		validSide, corruptSide = b, a
 	}
-	if !hasHeadA || mS.generation <= mA.generation {
-		return nil, nil, nil, fmt.Errorf("%w: cannot roll back from corrupt higher-generation active journal to older staging journal: %w", ErrCorruptJournal, errA)
+	if !corruptSide.hasHead || validSide.meta.generation <= corruptSide.meta.generation {
+		return nil, nil, nil, fmt.Errorf("%w: cannot roll back from corrupt higher-generation journal to older journal: %w", ErrCorruptJournal, corruptSide.err)
 	}
-	return stS, effS, evS, nil
+	prefixKind, commitSeen, prefixErr := inspectCorruptJournalPrefix(corruptSide.recs)
+	if commitSeen || prefixKind != TransferKindAborted {
+		return nil, nil, nil, fmt.Errorf("%w: cannot supersede non-aborted corrupt lower-generation journal: %w", ErrCorruptJournal, cmp.Or(prefixErr, corruptSide.err))
+	}
+	return validSide.st, validSide.eff, validSide.ev, nil
 }
 func journalEffect(r TransferJournalRecord) TransferEffect {
 	return TransferEffect{TransferEffectWriteJournal, algebraic.Some(r), true}

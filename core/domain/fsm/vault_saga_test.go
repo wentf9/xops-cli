@@ -290,3 +290,37 @@ func mustVaultIn(t *testing.T) func(VaultSagaInput, error) VaultSagaInput {
 		return in
 	}
 }
+
+func TestVaultSagaContextIsValidEnforcesOldRefInvariant(t *testing.T) {
+	ref := mustSecretRef(t, "vault", "same-key")
+	sameOldCtx := VaultSagaContext{
+		sagaID: testOpID(9),
+		newRef: ref,
+		oldRef: algebraic.Some(ref),
+		valid:  true,
+	}
+	if sameOldCtx.IsValid() {
+		t.Fatal("VaultSagaContext with oldRef == newRef must report IsValid() == false")
+	}
+	if _, _, _, err := TransitionVaultSaga(&VaultSagaInit{vMix(sameOldCtx, VaultSagaKindInit, "")}, VaultInputStart()); !errors.Is(err, ErrInvalidState) {
+		t.Fatalf("TransitionVaultSaga with oldRef == newRef = %v, want ErrInvalidState", err)
+	}
+
+	invalidOldCtx := VaultSagaContext{
+		sagaID: testOpID(10),
+		newRef: ref,
+		oldRef: algebraic.Some(algebraic.Zero[secret.Ref]()),
+		valid:  true,
+	}
+	if invalidOldCtx.IsValid() {
+		t.Fatal("VaultSagaContext with invalid zero oldRef must report IsValid() == false")
+	}
+
+	noOldCtx := mustVaultCtx(t, false)
+	if (&VaultSagaCheckingOldRefs{vMix(noOldCtx, VaultSagaKindCheckingOldRefs, "")}).IsValid() {
+		t.Fatal("VaultSagaCheckingOldRefs with None oldRef must be invalid")
+	}
+	if (&VaultSagaDeletingOld{vMix(noOldCtx, VaultSagaKindDeletingOld, "")}).IsValid() {
+		t.Fatal("VaultSagaDeletingOld with None oldRef must be invalid")
+	}
+}

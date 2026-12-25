@@ -60,6 +60,8 @@ func parseWALGenerationBytes(transferID security.OperationID, gen uint64, raw []
 	return ports.NewJournalGenerationSnapshot(gen, sorted)
 }
 
+const walMaxRescueFramePayloadBytes = 32 << 10
+
 func isWALCommitMarker(rec fsm.TransferJournalRecord) bool {
 	return rec.IsValid() && (rec.Kind() == fsm.JournalRecordCommitStarted || rec.Kind() == fsm.JournalRecordCommitted)
 }
@@ -67,27 +69,73 @@ func isWALCommitMarker(rec fsm.TransferJournalRecord) bool {
 func rescueEmbeddedCommitFrames(line []byte, wantID security.OperationID, wantGen uint64) []fsm.TransferJournalRecord {
 	prefix := []byte(walFrameVersionPrefix)
 	var rescued []fsm.TransferJournalRecord
-	for off := 1; off < len(line); {
+	for off := 0; off < len(line); {
 		idx := bytes.Index(line[off:], prefix)
 		if idx < 0 {
 			break
 		}
 		start := off + idx
-		candidate := line[start:]
-		if next := bytes.Index(candidate[len(prefix):], prefix); next >= 0 {
-			if rec, err := decodeWALFrame(candidate[:len(prefix)+next], wantID, wantGen); err == nil && isWALCommitMarker(rec) {
-				rescued = append(rescued, rec)
-				off = start + len(prefix) + next
-				continue
+		payloadStart := start + walMinFrameLen
+		if payloadStart < len(line) && isValidWALCRCHeader(line[start+len(prefix):payloadStart]) && line[payloadStart] == '{' {
+			if objEnd, ok := scanJSONObjectEnd(line[payloadStart:], walMaxRescueFramePayloadBytes); ok {
+				frameEnd := payloadStart + objEnd
+				if rec, err := decodeWALFrame(line[start:frameEnd], wantID, wantGen); err == nil && isWALCommitMarker(rec) {
+					rescued = append(rescued, rec)
+					off = frameEnd
+					continue
+				}
 			}
-		}
-		if rec, err := decodeWALFrame(candidate, wantID, wantGen); err == nil && isWALCommitMarker(rec) {
-			rescued = append(rescued, rec)
-			break
 		}
 		off = start + len(prefix)
 	}
 	return rescued
+}
+
+func isValidWALCRCHeader(hdr []byte) bool {
+	if len(hdr) != walCRC32HexLen+1 || hdr[walCRC32HexLen] != ':' {
+		return false
+	}
+	for _, b := range hdr[:walCRC32HexLen] {
+		if (b < '0' || b > '9') && (b < 'a' || b > 'f') {
+			return false
+		}
+	}
+	return true
+}
+
+func scanJSONObjectEnd(data []byte, maxBytes int) (int, bool) {
+	if len(data) == 0 || data[0] != '{' {
+		return 0, false
+	}
+	limit := min(len(data), maxBytes)
+	depth := 0
+	inString := false
+	escaped := false
+	for i := range limit {
+		b := data[i]
+		if inString {
+			if escaped {
+				escaped = false
+			} else if b == '\\' {
+				escaped = true
+			} else if b == '"' {
+				inString = false
+			}
+			continue
+		}
+		switch b {
+		case '"':
+			inString = true
+		case '{':
+			depth++
+		case '}':
+			depth--
+			if depth == 0 {
+				return i + 1, true
+			}
+		}
+	}
+	return 0, false
 }
 
 func sortJournalRecordsStable(in []fsm.TransferJournalRecord) []fsm.TransferJournalRecord {

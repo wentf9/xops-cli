@@ -21,12 +21,13 @@ import (
 )
 
 const (
-	walKeyPrefix       = "j_"
-	walFileSuffix      = ".wal"
-	walGenMarker       = ".g"
-	walLockExt         = ".lock"
-	walLockStripeCount = 64
-	walMinFrameLen     = len(walFrameVersionPrefix) + walCRC32HexLen + 1
+	walKeyPrefix             = "j_"
+	walFileSuffix            = ".wal"
+	walGenMarker             = ".g"
+	walLockExt               = ".lock"
+	walLockStripeCount       = 64
+	walMinFrameLen           = len(walFrameVersionPrefix) + walCRC32HexLen + 1
+	walInitAbortReserveDelta = int64(128)
 )
 
 // WALJournalStore 按 (TransferID, Generation) 物理分文件隔离单代损坏，绝不对 .wal 本身加锁以避开 Windows 共享删文件冲突。
@@ -110,11 +111,15 @@ func (s *WALJournalStore) appendLocked(root ports.RootHandle, record fsm.Transfe
 	if cErr != nil {
 		return cErr
 	}
+	lineLen := int64(len(frame)) + 1
 	if record.Seq() == 1 {
 		if exists {
 			return ports.ErrRevisionConflict
 		}
 		if err := s.verifyInitGenerationBarrierLocked(root, record.TransferID(), record.Generation()); err != nil {
+			return err
+		}
+		if err := s.checkAppendSizeHeadroom(0, record.Kind(), lineLen); err != nil {
 			return err
 		}
 		lineFrame := append(bytes.Clone(frame), '\n')
@@ -130,7 +135,7 @@ func (s *WALJournalStore) appendLocked(root ports.RootHandle, record fsm.Transfe
 	if !exists {
 		return ports.ErrRevisionConflict
 	}
-	curSnap, sErr := s.readSingleGenerationLocked(root, record.TransferID(), record.Generation())
+	curSnap, curSize, sErr := s.readSingleGenerationWithSizeLocked(root, record.TransferID(), record.Generation())
 	if errors.Is(sErr, ports.ErrNotFound) {
 		return ports.ErrRevisionConflict
 	}
@@ -145,11 +150,38 @@ func (s *WALJournalStore) appendLocked(root ports.RootHandle, record fsm.Transfe
 			return err
 		}
 	}
+	if err := s.checkAppendSizeHeadroom(curSize, record.Kind(), lineLen); err != nil {
+		return err
+	}
 	err := osfs.AppendLineExisting(root, walDest, storeFilePerm, frame)
 	if errors.Is(err, ports.ErrNotFound) {
 		return domi18n.WrapSentinel(ports.ErrRevisionConflict, err)
 	}
 	return err
+}
+
+// checkAppendSizeHeadroom ensures an Append never pushes a WAL file past s.limits.MaxBytes()
+// and reserves terminal-record headroom on non-terminal writes so Aborted (or Committed after
+// CommitStarted) always fits within the bounded read limit.
+func (s *WALJournalStore) checkAppendSizeHeadroom(curSize int64, kind fsm.JournalRecordKind, lineLen int64) error {
+	maxBytes := s.limits.MaxBytes()
+	var tailReserve int64
+	switch kind {
+	case fsm.JournalRecordInit:
+		// V2 Init omits prev_digest while Aborted(Seq=2) carries prev_digest (~48B max delta).
+		tailReserve = lineLen + walInitAbortReserveDelta
+	case fsm.JournalRecordChunk, fsm.JournalRecordVerified, fsm.JournalRecordCommitStarted:
+		// Committed/Aborted lines are strictly shorter than Chunk/Verified/CommitStarted lines.
+		tailReserve = lineLen
+	case fsm.JournalRecordCommitted, fsm.JournalRecordAborted:
+		tailReserve = 0
+	default:
+		tailReserve = lineLen
+	}
+	if curSize > maxBytes-lineLen || curSize+lineLen > maxBytes-tailReserve {
+		return i18n.EF(ports.ErrLimitExceeded, i18n.KeyHostSizeExceedsLimit, i18n.Int64("max", maxBytes))
+	}
+	return nil
 }
 
 // verifySameGenAppendLocked serializes same-generation cross-process writers under the
@@ -633,18 +665,25 @@ func ensureRegularWALEntry(e ports.LocalDirEntry) error {
 }
 
 func (s *WALJournalStore) readSingleGenerationLocked(root ports.RootHandle, transferID security.OperationID, gen uint64) (ports.JournalGenerationSnapshot, error) {
+	snap, _, err := s.readSingleGenerationWithSizeLocked(root, transferID, gen)
+	return snap, err
+}
+
+func (s *WALJournalStore) readSingleGenerationWithSizeLocked(root ports.RootHandle, transferID security.OperationID, gen uint64) (ports.JournalGenerationSnapshot, int64, error) {
 	walDest, err := s.walFileDest(transferID, gen)
 	if err != nil {
-		return algebraic.Zero[ports.JournalGenerationSnapshot](), err
+		return algebraic.Zero[ports.JournalGenerationSnapshot](), 0, err
 	}
 	raw, err := root.ReadAllBounded(walDest, s.limits)
 	if err != nil {
 		if errors.Is(err, ports.ErrLimitExceeded) || errors.Is(err, ports.ErrCorruptData) {
-			return ports.NewCorruptJournalGenerationSnapshot(gen, domi18n.WrapSentinel(ports.ErrCorruptData, err))
+			snap, sErr := ports.NewCorruptJournalGenerationSnapshot(gen, domi18n.WrapSentinel(ports.ErrCorruptData, err))
+			return snap, 0, sErr
 		}
-		return algebraic.Zero[ports.JournalGenerationSnapshot](), err
+		return algebraic.Zero[ports.JournalGenerationSnapshot](), 0, err
 	}
-	return parseWALGenerationBytes(transferID, gen, raw)
+	snap, pErr := parseWALGenerationBytes(transferID, gen, raw)
+	return snap, int64(len(raw)), pErr
 }
 
 // transferLockTarget 将 TransferID 哈希至 64 个固定永不删除的条带锁，根除 Unix flock+unlink 竞态与孤儿锁泄漏。

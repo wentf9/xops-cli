@@ -98,7 +98,15 @@ func NewVaultSagaContext(spec VaultSagaContextSpec) (VaultSagaContext, error) {
 	}
 	return VaultSagaContext{spec.SagaID, spec.NewRef, spec.OldRef, spec.ExpectedCASVersion, true}, nil
 }
-func (c VaultSagaContext) IsValid() bool                        { return c.valid && c.sagaID.IsValid() && c.newRef.IsValid() }
+func (c VaultSagaContext) IsValid() bool {
+	if !c.valid || !c.sagaID.IsValid() || !c.newRef.IsValid() {
+		return false
+	}
+	if old, ok := c.oldRef.Get(); ok && (!old.IsValid() || old.Equal(c.newRef)) {
+		return false
+	}
+	return true
+}
 func (c VaultSagaContext) SagaID() security.OperationID         { return c.sagaID }
 func (c VaultSagaContext) NewRef() secret.Ref                   { return c.newRef }
 func (c VaultSagaContext) OldRef() algebraic.Option[secret.Ref] { return c.oldRef }
@@ -174,17 +182,39 @@ type (
 	}
 )
 
-func (s *VaultSagaInit) IsValid() bool                           { return s != nil && s.valid && s.ctx.IsValid() }
-func (s *VaultSagaWritingNew) IsValid() bool                     { return s != nil && s.valid && s.ctx.IsValid() }
-func (s *VaultSagaVerifyingReadback) IsValid() bool              { return s != nil && s.valid && s.ctx.IsValid() }
-func (s *VaultSagaCommittingConfig) IsValid() bool               { return s != nil && s.valid && s.ctx.IsValid() }
-func (s *VaultSagaCheckingOldRefs) IsValid() bool                { return s != nil && s.valid && s.ctx.IsValid() }
-func (s *VaultSagaDeletingOld) IsValid() bool                    { return s != nil && s.valid && s.ctx.IsValid() }
-func (s *VaultSagaCompensating) IsValid() bool                   { return s != nil && s.valid && s.ctx.IsValid() }
-func (s *VaultSagaCompleted) IsValid() bool                      { return s != nil && s.valid && s.ctx.IsValid() }
-func (s *VaultSagaRolledBack) IsValid() bool                     { return s != nil && s.valid && s.ctx.IsValid() }
-func (s *VaultSagaUncertainDurability) IsValid() bool            { return s != nil && s.valid && s.ctx.IsValid() }
-func (s *VaultSagaFailedUncertain) IsValid() bool                { return s != nil && s.valid && s.ctx.IsValid() }
+func (s *VaultSagaInit) IsValid() bool {
+	return s != nil && s.valid && s.kind == VaultSagaKindInit && s.ctx.IsValid()
+}
+func (s *VaultSagaWritingNew) IsValid() bool {
+	return s != nil && s.valid && s.kind == VaultSagaKindWritingNew && s.ctx.IsValid()
+}
+func (s *VaultSagaVerifyingReadback) IsValid() bool {
+	return s != nil && s.valid && s.kind == VaultSagaKindVerifyingReadback && s.ctx.IsValid()
+}
+func (s *VaultSagaCommittingConfig) IsValid() bool {
+	return s != nil && s.valid && s.kind == VaultSagaKindCommittingConfig && s.ctx.IsValid()
+}
+func (s *VaultSagaCheckingOldRefs) IsValid() bool {
+	return s != nil && s.valid && s.kind == VaultSagaKindCheckingOldRefs && s.ctx.IsValid() && s.ctx.oldRef.IsSome()
+}
+func (s *VaultSagaDeletingOld) IsValid() bool {
+	return s != nil && s.valid && s.kind == VaultSagaKindDeletingOld && s.ctx.IsValid() && s.ctx.oldRef.IsSome()
+}
+func (s *VaultSagaCompensating) IsValid() bool {
+	return s != nil && s.valid && s.kind == VaultSagaKindCompensating && s.ctx.IsValid()
+}
+func (s *VaultSagaCompleted) IsValid() bool {
+	return s != nil && s.valid && s.kind == VaultSagaKindCompleted && s.ctx.IsValid()
+}
+func (s *VaultSagaRolledBack) IsValid() bool {
+	return s != nil && s.valid && s.kind == VaultSagaKindRolledBack && s.ctx.IsValid()
+}
+func (s *VaultSagaUncertainDurability) IsValid() bool {
+	return s != nil && s.valid && s.kind == VaultSagaKindUncertainDurability && s.ctx.IsValid()
+}
+func (s *VaultSagaFailedUncertain) IsValid() bool {
+	return s != nil && s.valid && s.kind == VaultSagaKindFailedUncertain && s.ctx.IsValid() && s.step.IsValid()
+}
 func (s *VaultSagaInit) Kind() VaultSagaStateKind                { return vKind(s) }
 func (s *VaultSagaWritingNew) Kind() VaultSagaStateKind          { return vKind(s) }
 func (s *VaultSagaVerifyingReadback) Kind() VaultSagaStateKind   { return vKind(s) }

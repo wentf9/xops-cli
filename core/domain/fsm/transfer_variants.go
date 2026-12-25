@@ -269,16 +269,30 @@ type (
 	TransferUncertainCommit struct{ sealedTransferMixin }
 )
 
-func (m *sealedTransferMixin) okProg(minSeq uint64, checkOff bool) bool {
-	return m.valid && m.meta.IsValid() && (!checkOff || m.offset <= m.meta.totalBytes) && m.nextSeq >= minSeq && m.lastDigest.IsValid()
+func (m *sealedTransferMixin) okProg(minSeq uint64) bool {
+	return m.valid && m.meta.IsValid() && m.nextSeq >= minSeq && m.lastDigest.IsValid()
 }
-func (s *TransferInitialized) IsValid() bool               { return s != nil && s.valid && s.meta.IsValid() }
-func (s *TransferStreaming) IsValid() bool                 { return s != nil && s.okProg(2, true) }
-func (s *TransferVerifying) IsValid() bool                 { return s != nil && s.okProg(2, false) }
-func (s *TransferCommitting) IsValid() bool                { return s != nil && s.okProg(4, false) }
-func (s *TransferCommitted) IsValid() bool                 { return s != nil && s.valid && s.meta.IsValid() }
-func (s *TransferAborted) IsValid() bool                   { return s != nil && s.valid && s.meta.IsValid() }
-func (s *TransferUncertainCommit) IsValid() bool           { return s != nil && s.valid && s.meta.IsValid() }
+func (s *TransferInitialized) IsValid() bool {
+	return s != nil && s.valid && s.kind == TransferKindInitialized && s.meta.IsValid()
+}
+func (s *TransferStreaming) IsValid() bool {
+	return s != nil && s.kind == TransferKindStreaming && s.okProg(2) && s.offset < s.meta.totalBytes
+}
+func (s *TransferVerifying) IsValid() bool {
+	return s != nil && s.kind == TransferKindVerifying && s.okProg(2) && s.offset == s.meta.totalBytes
+}
+func (s *TransferCommitting) IsValid() bool {
+	return s != nil && s.kind == TransferKindCommitting && s.okProg(4) && s.offset == s.meta.totalBytes
+}
+func (s *TransferCommitted) IsValid() bool {
+	return s != nil && s.valid && s.kind == TransferKindCommitted && s.meta.IsValid()
+}
+func (s *TransferAborted) IsValid() bool {
+	return s != nil && s.valid && s.kind == TransferKindAborted && s.meta.IsValid()
+}
+func (s *TransferUncertainCommit) IsValid() bool {
+	return s != nil && s.valid && s.kind == TransferKindUncertainCommit && s.meta.IsValid()
+}
 func (s *TransferInitialized) Kind() TransferStateKind     { return tKind(s) }
 func (s *TransferStreaming) Kind() TransferStateKind       { return tKind(s) }
 func (s *TransferVerifying) Kind() TransferStateKind       { return tKind(s) }
