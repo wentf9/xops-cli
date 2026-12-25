@@ -123,6 +123,7 @@ type preReadyDiagClassifySpec struct {
 	exitCode       int
 	hasExit        bool
 	isSFTP         bool
+	sftpNotFound   bool
 	nonInteractive bool
 }
 
@@ -136,7 +137,8 @@ func classifyPreReadyDiagSnapshot(sp preReadyDiagClassifySpec) preReadyDiagResul
 	safeSummary := sanitizePreReadyDiag(sp.preSendDiag, sp.stripTokens, maxPreReadyDiagSummaryBytes)
 	diagErr := classifyPreReadyDiagnostic(preReadyDiagInput{
 		Method: sp.method, Diag: sp.diag, PreSendDiag: sp.preSendDiag, SentAttempts: sp.sentAttempts,
-		ExitCode: sp.exitCode, HasExitCode: sp.hasExit, IsSFTP: sp.isSFTP, SafeSummary: safeSummary,
+		ExitCode: sp.exitCode, HasExitCode: sp.hasExit, IsSFTP: sp.isSFTP, SFTPNotFound: sp.sftpNotFound,
+		SafeSummary: safeSummary,
 	})
 	if diagErr != nil {
 		return preReadyDiagResult{diagErr: diagErr, safeSummary: safeSummary}
@@ -163,7 +165,7 @@ func classifyEscalationErr(
 	if errors.Is(err, errHandshakeEndedBeforeReady) {
 		cls := classifyPreReadyDiagSnapshot(preReadyDiagClassifySpec{
 			method: req.Method(), diag: state.diagText(), preSendDiag: state.safePreSendDiagText(sentAttempts),
-			stripTokens: []string{state.tokens.prompt, state.tokens.ready}, sentAttempts: sentAttempts,
+			stripTokens: handshakeDiagStripTokens(state.tokens), sentAttempts: sentAttempts,
 			exitCode: exitCode, hasExit: hasExit, nonInteractive: req.NonInteractive(),
 		})
 		if cls.diagErr != nil {

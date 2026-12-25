@@ -13,6 +13,8 @@ import (
 )
 
 const (
+	privPromptPrefix = "[xops-priv-prompt-"
+	privReadyPrefix  = "[xops-priv-ready-"
 	// suHexChunkRawBytes 限制 su -c 单块 256B（512 hex 字符），避开 4.4BSD csh 1024B 单词上限与 Linux MAX_ARG_STRLEN。
 	suHexChunkRawBytes = 256
 	suBootstrapScript  = `x=$(LC_ALL=C awk "BEGIN{h=ARGV[1];` +
@@ -22,8 +24,10 @@ const (
 )
 
 type handshakeTokens struct {
-	prompt string
-	ready  string
+	prompt    string
+	promptHex string
+	ready     string
+	readyHex  string
 }
 
 func generateHandshakeTokens(entropy ports.Entropy) (handshakeTokens, error) {
@@ -35,10 +39,48 @@ func generateHandshakeTokens(entropy ports.Entropy) (handshakeTokens, error) {
 	if _, err := io.ReadFull(r, raw[:]); err != nil {
 		return handshakeTokens{}, domi18n.WrapS(ports.ErrEntropyShortRead, err, domi18n.KeyPrivTokenGenFailed)
 	}
+	promptHex := hex.EncodeToString(raw[:nonceRawBytes])
+	readyHex := hex.EncodeToString(raw[nonceRawBytes:])
 	return handshakeTokens{
-		prompt: "[xops-priv-prompt-" + hex.EncodeToString(raw[:nonceRawBytes]) + "]",
-		ready:  "[xops-priv-ready-" + hex.EncodeToString(raw[nonceRawBytes:]) + "]",
+		prompt:    privPromptPrefix + promptHex + "]",
+		promptHex: promptHex,
+		ready:     privReadyPrefix + readyHex + "]",
+		readyHex:  readyHex,
 	}, nil
+}
+
+func formatSplitShellReady(readyHex, readyFull string) (string, error) {
+	if readyHex == "" {
+		readyHex = strings.TrimSuffix(strings.TrimPrefix(readyFull, privReadyPrefix), "]")
+	}
+	qHex, err := execution.QuotePOSIX(readyHex)
+	if err != nil {
+		return "", domi18n.WrapS(ports.ErrInvalidArgument, err, domi18n.KeyPrivQuoteArgFailed)
+	}
+	return `printf '` + privReadyPrefix + `%s]' ` + qHex + ` >&2`, nil
+}
+
+// formatSplitSudoPromptArg 将 sudo -p 参数拆为相邻单引号字面量，POSIX/Fish/Csh 均等值拼接且命令行不出现连续明文令牌。
+func formatSplitSudoPromptArg(promptToken, promptHex string, outerQuote func(string) (string, error)) (string, error) {
+	if promptHex == "" {
+		promptHex = strings.TrimSuffix(strings.TrimPrefix(promptToken, privPromptPrefix), "]")
+	}
+	if promptHex != "" && promptToken == privPromptPrefix+promptHex+"]" {
+		qPrefix, err := outerQuote(privPromptPrefix)
+		if err != nil {
+			return "", domi18n.WrapS(ports.ErrInvalidArgument, err, domi18n.KeyPrivQuoteArgFailed)
+		}
+		qSuffix, err := outerQuote(promptHex + "]")
+		if err != nil {
+			return "", domi18n.WrapS(ports.ErrInvalidArgument, err, domi18n.KeyPrivQuoteArgFailed)
+		}
+		return qPrefix + qSuffix, nil
+	}
+	qPrompt, err := outerQuote(promptToken)
+	if err != nil {
+		return "", domi18n.WrapS(ports.ErrInvalidArgument, err, domi18n.KeyPrivQuoteArgFailed)
+	}
+	return qPrompt, nil
 }
 
 // buildEscalationPlan 统一用 /usr/bin/env LC_ALL=C 防 csh 报错与 ! 展开，su -c 走 hex 不动点引导器，所有路径均先向 stderr 输出 readyToken 隔离认证与命令载荷。
@@ -55,13 +97,13 @@ func buildEscalationPlan(req ports.PrivilegeRequest, tokens handshakeTokens) (ex
 	}
 	scriptBody, hasScript := cmd.StdinPayload()
 
-	qReady, err := execution.QuotePOSIX(tokens.ready)
+	readyEmit, err := formatSplitShellReady(tokens.readyHex, tokens.ready)
 	if err != nil {
-		return zero, "", false, domi18n.WrapS(ports.ErrInvalidArgument, err, domi18n.KeyPrivQuoteArgFailed)
+		return zero, "", false, err
 	}
-	elevBody := "printf '%s' " + qReady + " >&2; " + innerCmd
+	elevBody := readyEmit + "; " + innerCmd
 
-	wrapped, err := formatPrivilegeWrapper(req, outerDialect, tokens.prompt, elevBody)
+	wrapped, err := formatPrivilegeWrapper(req, outerDialect, tokens.prompt, tokens.promptHex, elevBody)
 	if err != nil {
 		return zero, "", false, err
 	}
@@ -123,11 +165,11 @@ func outerQuoteFunc(d execution.LaunchDialect) func(string) (string, error) {
 	}
 }
 
-func formatPrivilegeWrapper(req ports.PrivilegeRequest, outerDialect execution.LaunchDialect, promptToken, elevBody string) (string, error) {
+func formatPrivilegeWrapper(req ports.PrivilegeRequest, outerDialect execution.LaunchDialect, promptToken, promptHex, elevBody string) (string, error) {
 	outerQuote := outerQuoteFunc(outerDialect)
 	switch req.Method() {
 	case ports.PrivilegeMethodSudo:
-		return formatSudoWrapper(req, promptToken, elevBody, outerQuote)
+		return formatSudoWrapper(req, promptToken, promptHex, elevBody, outerQuote)
 	case ports.PrivilegeMethodSu:
 		return formatSuWrapper(req, elevBody, outerQuote)
 	case ports.PrivilegeMethodDoas:
@@ -137,14 +179,14 @@ func formatPrivilegeWrapper(req ports.PrivilegeRequest, outerDialect execution.L
 	}
 }
 
-func formatSudoWrapper(req ports.PrivilegeRequest, promptToken, elevBody string, outerQuote func(string) (string, error)) (string, error) {
+func formatSudoWrapper(req ports.PrivilegeRequest, promptToken, promptHex, elevBody string, outerQuote func(string) (string, error)) (string, error) {
 	var prefix string
 	if req.NonInteractive() {
 		prefix = "/usr/bin/env LC_ALL=C sudo -n"
 	} else {
-		qPrompt, err := outerQuote(promptToken)
+		qPrompt, err := formatSplitSudoPromptArg(promptToken, promptHex, outerQuote)
 		if err != nil {
-			return "", domi18n.WrapS(ports.ErrInvalidArgument, err, domi18n.KeyPrivQuoteArgFailed)
+			return "", err
 		}
 		prefix = "/usr/bin/env LC_ALL=C sudo -S -p " + qPrompt
 	}

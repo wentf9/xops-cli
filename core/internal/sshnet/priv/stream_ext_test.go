@@ -31,7 +31,7 @@ import (
 var _ ports.PrivilegedStreamPort = (*priv.Escalator)(nil)
 
 func findSudoPromptTok(cmd string) string {
-	return regexp.MustCompile(`\[xops-priv-prompt-[0-9a-f]{32}\]`).FindString(cmd)
+	return extractBracketToken(cmd, `[xops-priv-prompt-`)
 }
 
 func findSFTPReadyHex(cmd string) (string, bool) {
@@ -43,7 +43,11 @@ func findSFTPReadyHex(cmd string) (string, bool) {
 }
 
 func findSFTPNotFoundMarker(cmd string) string {
-	return regexp.MustCompile(`XOPS_PRIV_SFTP_NOT_FOUND:[0-9a-f]{32}`).FindString(cmd)
+	m := regexp.MustCompile(`XOPS_PRIV_SFTP_NOT_FOUND:%s\\n[^0-9a-f]+([0-9a-f]{32})`).FindStringSubmatch(cmd)
+	if len(m) != 2 {
+		return ""
+	}
+	return "XOPS_PRIV_SFTP_NOT_FOUND:" + m[1]
 }
 
 type streamScriptFunc func(ctx context.Context, cmd string, streams ports.ExecStreams, stdinR io.Reader, stdoutW, stderrW io.Writer, sigCh <-chan string) (int, error)
@@ -214,12 +218,11 @@ func (s *streamStubSession) Close() error {
 }
 
 func extractShellReadyToken(cmd string) string {
-	reReady := regexp.MustCompile(`\[xops-priv-ready-[0-9a-f]{32}\]`)
-	if m := reReady.FindString(cmd); m != "" {
-		return m
+	if tok := extractBracketToken(cmd, `[xops-priv-ready-`); tok != "" {
+		return tok
 	}
 	if decoded := decodeSuBootstrapBody(cmd); decoded != "" {
-		return reReady.FindString(decoded)
+		return extractBracketToken(decoded, `[xops-priv-ready-`)
 	}
 	return ""
 }
@@ -613,7 +616,7 @@ func assertSFTPSudoSMOTDAndBinaryExact(t *testing.T, ctx context.Context) {
 			pkt.Write(binaryFrame1)
 			_, _ = stdoutW.Write(pkt.Bytes())
 			_, _ = stdoutW.Write(binaryFrame2)
-			_, _ = io.WriteString(stderrW, "sftp-server diag line\n")
+			_, _ = io.WriteString(stderrW, "MOTD-STDERR-NOISE\nXOPS_PRIV_SFTP_READY:"+readyHex+"\nsftp-server diag line\n")
 			return 0, nil
 		},
 	}

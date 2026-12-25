@@ -16,6 +16,7 @@ import (
 const (
 	defaultKeepTailHoldBytes = 96
 	maxPreReadyHoldBytes     = 64 * 1024
+	maxPreReadyNoiseBytes    = 256 * 1024
 )
 
 type sharedHandshakeState struct {
@@ -27,6 +28,7 @@ type sharedHandshakeState struct {
 	truncated      atomic.Bool
 
 	readyFlag       atomic.Bool
+	noiseOverflow   atomic.Bool
 	readyOnce       sync.Once
 	readyCh         chan struct{}
 	controlDoneOnce sync.Once
@@ -64,6 +66,7 @@ type streamScanner struct {
 	pending               []byte
 	feedback              sudoPromptFeedback
 	authHeaderConsumed    int
+	preReadyBytes         int
 	customWindowExhausted bool
 	writeErr              error
 
@@ -132,7 +135,19 @@ func (sc *streamScanner) feed(ctx context.Context, data []byte) error {
 		return nil
 	}
 	sc.pending = append(sc.pending, data...)
-	return sc.scanControlPending()
+	if err := sc.scanControlPending(); err != nil {
+		return err
+	}
+	if !sc.state.readyFlag.Load() {
+		sc.preReadyBytes += len(data)
+		if sc.preReadyBytes > maxPreReadyNoiseBytes {
+			sc.state.noiseOverflow.Store(true)
+			sc.state.recordDiag(sc.pending)
+			sc.pending = nil
+			return errHandshakeEndedBeforeReady
+		}
+	}
+	return nil
 }
 
 func (sc *streamScanner) feedSecondary(ctx context.Context, data []byte) error {
@@ -301,7 +316,7 @@ func (sc *streamScanner) scanControlPending() error {
 			}
 			continue
 		}
-		if !needMore {
+		if sc.state.customPromptRE == nil || !needMore {
 			sc.trimSafeDiagPrefix()
 		}
 		return nil
@@ -326,7 +341,7 @@ func (sc *streamScanner) handleMatchedPrompt(pStart, pEnd int) error {
 	isSudoRS := sc.state.method == ports.PrivilegeMethodSudo && bytes.HasPrefix(sc.pending[pStart:pEnd], []byte(sudoRSPromptPrefix))
 	sc.feedback = sudoPromptFeedback(isSudoRS)
 	sc.authHeaderConsumed += pEnd
-	sc.pending = sc.pending[pEnd:]
+	sc.pending = append(sc.pending[:0], sc.pending[pEnd:]...)
 	select {
 	case sc.state.promptCh <- struct{}{}:
 		return nil
@@ -336,14 +351,15 @@ func (sc *streamScanner) handleMatchedPrompt(pStart, pEnd int) error {
 }
 
 func (sc *streamScanner) trimSafeDiagPrefix() {
-	keep := max(len(sc.state.tokens.ready), len(sc.state.tokens.prompt)) + defaultKeepTailHoldBytes
+	keep := max(len(sc.state.tokens.ready), len(sc.state.tokens.prompt)) +
+		max(defaultKeepTailHoldBytes, len(sudoRSPromptPrefix)+maxSudoRSSuffixBytes)
 	if len(sc.pending) <= keep {
 		return
 	}
 	cut := len(sc.pending) - keep
 	sc.state.recordDiag(sc.pending[:cut])
 	sc.authHeaderConsumed += cut
-	sc.pending = sc.pending[cut:]
+	sc.pending = append(sc.pending[:0], sc.pending[cut:]...)
 }
 
 func (sc *streamScanner) flushTailOnEOF(ctx context.Context) error {

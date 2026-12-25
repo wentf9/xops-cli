@@ -28,7 +28,10 @@ import (
 var _ ports.PrivilegedRemoteFSPort = (*sftp.PrivilegedRemoteFSOpener)(nil)
 
 func findPrivSFTPPrompt(cmd string) string {
-	return regexp.MustCompile(`\[xops-priv-prompt-[0-9a-f]{32}\]`).FindString(cmd)
+	if m := regexp.MustCompile(`\[xops-priv-prompt-(?:'')?([0-9a-f]{32})\]`).FindStringSubmatch(cmd); len(m) == 2 {
+		return "[xops-priv-prompt-" + m[1] + "]"
+	}
+	return ""
 }
 
 func findPrivSFTPReadyHex(cmd string) (string, bool) {
@@ -40,6 +43,9 @@ func findPrivSFTPReadyHex(cmd string) (string, bool) {
 }
 
 func findPrivShellReadyTok(cmd string) string {
+	if m := regexp.MustCompile(`\[xops-priv-ready-%s\][^0-9a-f]+([0-9a-f]{32})`).FindStringSubmatch(cmd); len(m) == 2 {
+		return "[xops-priv-ready-" + m[1] + "]"
+	}
 	return regexp.MustCompile(`\[xops-priv-ready-[0-9a-f]{32}\]`).FindString(cmd)
 }
 
@@ -161,6 +167,9 @@ func (s *privSFTPSession) serveSFTP(ctx context.Context, cmd string, br *bufio.R
 		if err := s.verifySFTPPass(findPrivSFTPPrompt(cmd), br); err != nil {
 			return 1
 		}
+	}
+	if _, err := io.WriteString(s.errW, "XOPS_PRIV_SFTP_READY:"+readyHex+"\n"); err != nil {
+		return 1
 	}
 	if _, err := io.WriteString(s.outW, "XOPS_PRIV_SFTP_READY:"+readyHex+"\n"); err != nil {
 		return 1

@@ -432,7 +432,7 @@ func (b *streamBootstrap) spawnIOAndWait() error {
 	if b.stderrDone != nil {
 		if err := b.nursery.Go(func(context.Context) error {
 			defer close(b.stderrDone)
-			return runSFTPSingleStderrPump(b.started.lifeCtx, b.started.stderrPipe, b.errPipeW, b.started.state)
+			return runSFTPSingleStderrPump(b.started.lifeCtx, b.started.stderrPipe, b.errPipeW, b.started.state, b.stdoutDone)
 		}); err != nil {
 			close(b.stderrDone)
 			_ = b.errPipeW.Close()

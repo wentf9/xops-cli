@@ -404,12 +404,28 @@ func (s *privSSHStub) emitPrompt(ch ssh.Channel, cmd, promptTok string) {
 }
 
 func extractBracketToken(cmd, prefix string) string {
-	re := regexp.MustCompile(regexp.QuoteMeta(prefix) + `[0-9a-f]+\]`)
-	if tok := re.FindString(cmd); tok != "" {
+	quotedPrefix := regexp.QuoteMeta(prefix)
+	// Match split printf format (`[xops-priv-ready-%s]' '<hex>'`) and split adjacent-quote format (`'[xops-priv-prompt-''<hex>]'`).
+	reSplitPrintf := regexp.MustCompile(quotedPrefix + `%s\][^0-9a-f]+([0-9a-f]{32})`)
+	reSplitQuote := regexp.MustCompile(quotedPrefix + `''([0-9a-f]{32})\]`)
+	reDirect := regexp.MustCompile(quotedPrefix + `([0-9a-f]+)\]`)
+	findIn := func(s string) string {
+		if m := reSplitPrintf.FindStringSubmatch(s); len(m) == 2 {
+			return prefix + m[1] + "]"
+		}
+		if m := reSplitQuote.FindStringSubmatch(s); len(m) == 2 {
+			return prefix + m[1] + "]"
+		}
+		if m := reDirect.FindStringSubmatch(s); len(m) == 2 {
+			return prefix + m[1] + "]"
+		}
+		return ""
+	}
+	if tok := findIn(cmd); tok != "" {
 		return tok
 	}
 	if decoded, err := decodeSuHexPayloadFromCmd(cmd); err == nil && decoded != "" {
-		return re.FindString(decoded)
+		return findIn(decoded)
 	}
 	return ""
 }

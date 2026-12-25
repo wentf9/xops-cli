@@ -2,7 +2,6 @@ package priv
 
 import (
 	"regexp"
-	"strings"
 
 	"github.com/wentf9/xops-cli/core/domain/execution"
 	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
@@ -22,6 +21,7 @@ const (
 
 type streamTokens struct {
 	prompt         string
+	promptHex      string
 	readyHex       string
 	readyMarker    string
 	notFoundMarker string
@@ -32,17 +32,17 @@ func generateStreamTokens(entropy ports.Entropy, mode ports.PrivilegeStreamMode)
 	if err != nil {
 		return streamTokens{}, err
 	}
-	readyHex := strings.TrimSuffix(strings.TrimPrefix(base.ready, "[xops-priv-ready-"), "]")
 	toks := streamTokens{
-		prompt:   base.prompt,
-		readyHex: readyHex,
+		prompt:    base.prompt,
+		promptHex: base.promptHex,
+		readyHex:  base.readyHex,
 	}
 	switch mode {
 	case ports.PrivilegeStreamModeInteractiveShell, ports.PrivilegeStreamModeCommand:
 		toks.readyMarker = base.ready
 	case ports.PrivilegeStreamModeSFTPServer:
-		toks.readyMarker = sftpReadyPrefix + readyHex + "\n"
-		toks.notFoundMarker = sftpNotFoundPrefix + readyHex
+		toks.readyMarker = sftpReadyPrefix + base.readyHex + "\n"
+		toks.notFoundMarker = sftpNotFoundPrefix + base.readyHex
 	default:
 		return streamTokens{}, domi18n.EF(ports.ErrInvalidArgument, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "privilege_stream_mode"))
 	}
@@ -106,7 +106,7 @@ func buildStreamEscalationPlan(req ports.PrivilegeStreamRequest, tokens streamTo
 	if err != nil {
 		return zero, err
 	}
-	wrapped, err := formatStreamPrivilegeWrapper(req, outerDialect, tokens.prompt, elevBody)
+	wrapped, err := formatStreamPrivilegeWrapper(req, outerDialect, tokens.prompt, tokens.promptHex, elevBody)
 	if err != nil {
 		return zero, err
 	}
@@ -145,11 +145,11 @@ func buildStreamInnerBody(req ports.PrivilegeStreamRequest, tokens streamTokens)
 }
 
 func buildInteractiveShellBody(tokens streamTokens) (string, error) {
-	qReady, err := execution.QuotePOSIX(tokens.readyMarker)
+	readyEmit, err := formatSplitShellReady(tokens.readyHex, tokens.readyMarker)
 	if err != nil {
-		return "", domi18n.WrapS(ports.ErrInvalidArgument, err, domi18n.KeyPrivQuoteArgFailed)
+		return "", err
 	}
-	return `printf '%s' ` + qReady + ` >&2; exec "${SHELL:-/bin/sh}" -l`, nil
+	return readyEmit + `; exec "${SHELL:-/bin/sh}" -l`, nil
 }
 
 func buildCommandStreamBody(req ports.PrivilegeStreamRequest, tokens streamTokens) (string, error) {
@@ -164,11 +164,11 @@ func buildCommandStreamBody(req ports.PrivilegeStreamRequest, tokens streamToken
 	if err != nil {
 		return "", domi18n.WrapS(ports.ErrInvalidArgument, err, domi18n.KeyPrivBuildCmdFailed)
 	}
-	qReady, err := execution.QuotePOSIX(tokens.readyMarker)
+	readyEmit, err := formatSplitShellReady(tokens.readyHex, tokens.readyMarker)
 	if err != nil {
-		return "", domi18n.WrapS(ports.ErrInvalidArgument, err, domi18n.KeyPrivQuoteArgFailed)
+		return "", err
 	}
-	return `printf '%s' ` + qReady + ` >&2; ` + innerCmd, nil
+	return readyEmit + `; ` + innerCmd, nil
 }
 
 func buildSFTPServerBody(req ports.PrivilegeStreamRequest, tokens streamTokens) (string, error) {
@@ -176,20 +176,18 @@ func buildSFTPServerBody(req ports.PrivilegeStreamRequest, tokens streamTokens) 
 	if err != nil {
 		return "", domi18n.WrapS(ports.ErrInvalidArgument, err, domi18n.KeyPrivQuoteArgFailed)
 	}
-	qNotFound, err := execution.QuotePOSIX(tokens.notFoundMarker)
-	if err != nil {
-		return "", domi18n.WrapS(ports.ErrInvalidArgument, err, domi18n.KeyPrivQuoteArgFailed)
-	}
-	readyAndExec := `printf 'XOPS_PRIV_SFTP_READY:%s\n' ` + qReadyHex + `; exec "$SFTP_BIN"`
-	notFoundGuard := `if [ -z "$SFTP_BIN" ]; then printf '%s\n' ` + qNotFound + ` >&2; exit 127; fi; `
+	readyAndExec := `printf '` + sftpReadyPrefix + `%s\n' ` + qReadyHex + ` >&2; printf '` +
+		sftpReadyPrefix + `%s\n' ` + qReadyHex + `; exec "$SFTP_BIN"`
+	notFoundEmit := `printf '` + sftpNotFoundPrefix + `%s\n' ` + qReadyHex + ` >&2; exit 127`
+	notFoundGuard := `if [ -z "$SFTP_BIN" ]; then ` + notFoundEmit + `; fi; `
 
 	if explicitPath, hasExplicit := req.SFTPServerPath().Get(); hasExplicit {
 		qPath, pErr := execution.QuotePOSIX(explicitPath.String())
 		if pErr != nil {
 			return "", domi18n.WrapS(ports.ErrInvalidArgument, pErr, domi18n.KeyPrivQuoteArgFailed)
 		}
-		return `SFTP_BIN=` + qPath + `; if [ ! -x "$SFTP_BIN" ] || [ -d "$SFTP_BIN" ]; then printf '%s\n' ` +
-			qNotFound + ` >&2; exit 127; fi; ` + readyAndExec, nil
+		return `SFTP_BIN=` + qPath + `; if [ ! -x "$SFTP_BIN" ] || [ -d "$SFTP_BIN" ]; then ` +
+			notFoundEmit + `; fi; ` + readyAndExec, nil
 	}
 	probe := `SFTP_BIN=''; for p in ` + sftpProbePathsOrdered + `; do ` +
 		`if [ -x "$p" ] && [ ! -d "$p" ]; then SFTP_BIN="$p"; break; fi; done; ` +
@@ -198,11 +196,11 @@ func buildSFTPServerBody(req ports.PrivilegeStreamRequest, tokens streamTokens) 
 	return probe + notFoundGuard + readyAndExec, nil
 }
 
-func formatStreamPrivilegeWrapper(req ports.PrivilegeStreamRequest, outerDialect execution.LaunchDialect, promptToken, elevBody string) (string, error) {
+func formatStreamPrivilegeWrapper(req ports.PrivilegeStreamRequest, outerDialect execution.LaunchDialect, promptToken, promptHex, elevBody string) (string, error) {
 	outerQuote := outerQuoteFunc(outerDialect)
 	switch req.Method() {
 	case ports.PrivilegeMethodSudo:
-		return formatStreamSudoWrapper(req, promptToken, elevBody, outerQuote)
+		return formatStreamSudoWrapper(req, promptToken, promptHex, elevBody, outerQuote)
 	case ports.PrivilegeMethodSu:
 		return formatStreamSuWrapper(req, elevBody, outerQuote)
 	case ports.PrivilegeMethodDoas:
@@ -212,14 +210,14 @@ func formatStreamPrivilegeWrapper(req ports.PrivilegeStreamRequest, outerDialect
 	}
 }
 
-func formatStreamSudoWrapper(req ports.PrivilegeStreamRequest, promptToken, elevBody string, outerQuote func(string) (string, error)) (string, error) {
+func formatStreamSudoWrapper(req ports.PrivilegeStreamRequest, promptToken, promptHex, elevBody string, outerQuote func(string) (string, error)) (string, error) {
 	var prefix string
 	if req.NonInteractive() {
 		prefix = "/usr/bin/env LC_ALL=C sudo -n"
 	} else {
-		qPrompt, err := outerQuote(promptToken)
+		qPrompt, err := formatSplitSudoPromptArg(promptToken, promptHex, outerQuote)
 		if err != nil {
-			return "", domi18n.WrapS(ports.ErrInvalidArgument, err, domi18n.KeyPrivQuoteArgFailed)
+			return "", err
 		}
 		prefix = "/usr/bin/env LC_ALL=C sudo -S -p " + qPrompt
 	}

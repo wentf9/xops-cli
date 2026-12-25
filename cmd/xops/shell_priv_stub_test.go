@@ -449,12 +449,39 @@ func extractBracketToken(s, prefix string) string {
 	if idx < 0 {
 		return ""
 	}
-	rest := s[idx:]
-	end := strings.IndexByte(rest, ']')
+	after := s[idx+len(prefix):]
+	if strings.HasPrefix(after, "''") {
+		after = after[2:]
+		if end := strings.IndexByte(after, ']'); end >= 0 {
+			return prefix + after[:end+1]
+		}
+		return ""
+	}
+	if strings.HasPrefix(after, "%s]") {
+		rest := after[3:]
+		for i := 0; i < len(rest); i++ {
+			if isLowerHexByte(rest[i]) {
+				j := i
+				for j < len(rest) && isLowerHexByte(rest[j]) {
+					j++
+				}
+				if j-i == 32 {
+					return prefix + rest[i:j] + "]"
+				}
+				i = j
+			}
+		}
+		return ""
+	}
+	end := strings.IndexByte(after, ']')
 	if end < 0 {
 		return ""
 	}
-	return rest[:end+1]
+	return prefix + after[:end+1]
+}
+
+func isLowerHexByte(b byte) bool {
+	return (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')
 }
 
 type spVaultHelperReq struct {

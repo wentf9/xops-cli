@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
+	"github.com/wentf9/xops-cli/core/domain/security"
 	"github.com/wentf9/xops-cli/core/ports"
 )
 
@@ -95,6 +96,9 @@ func matchPrivilegePrompt(method ports.PrivilegeMethod, promptToken string, data
 }
 
 func matchSudoPrompt(marker string, data []byte) (start, end int, found, needMore bool) {
+	if marker == "" {
+		return 0, 0, false, false
+	}
 	idx := bytes.Index(data, []byte(marker))
 	if idx < 0 {
 		return 0, 0, false, hasPartialTail(data, marker) || hasPartialTail(data, sudoRSPromptPrefix)
@@ -141,17 +145,89 @@ func findPromptColonEnd(win []byte) (int, bool) {
 	return 0, false
 }
 
+func asciiLowerByte(b byte) byte {
+	if b >= 'A' && b <= 'Z' {
+		return b + ('a' - 'A')
+	}
+	return b
+}
+
+func toLowerASCIIString(s string) string {
+	for i := range len(s) {
+		if s[i] >= 'A' && s[i] <= 'Z' {
+			b := make([]byte, len(s))
+			copy(b, s[:i])
+			for j := i; j < len(s); j++ {
+				b[j] = asciiLowerByte(s[j])
+			}
+			return string(b)
+		}
+	}
+	return s
+}
+
+func normalizeDiagForClassify(diag string) string {
+	stripped := security.StripTerminalEscapes(diag, security.TerminalStripOptions{
+		PreserveNewlines: true,
+	})
+	return toLowerASCIIString(stripped)
+}
+
+func indexASCIIFoldBytes(data []byte, needle string) int {
+	nLen := len(needle)
+	if nLen == 0 || len(data) < nLen {
+		return -1
+	}
+	first := asciiLowerByte(needle[0])
+	limit := len(data) - nLen
+	for i := 0; i <= limit; i++ {
+		if asciiLowerByte(data[i]) != first {
+			continue
+		}
+		matched := true
+		for j := 1; j < nLen; j++ {
+			if asciiLowerByte(data[i+j]) != asciiLowerByte(needle[j]) {
+				matched = false
+				break
+			}
+		}
+		if matched {
+			return i
+		}
+	}
+	return -1
+}
+
+func hasPartialTailASCIIFold(data []byte, prefix string) bool {
+	limit := min(len(prefix)-1, len(data))
+	for size := 1; size <= limit; size++ {
+		tail := data[len(data)-size:]
+		matched := true
+		for j := range size {
+			if asciiLowerByte(tail[j]) != asciiLowerByte(prefix[j]) {
+				matched = false
+				break
+			}
+		}
+		if matched {
+			return true
+		}
+	}
+	return false
+}
+
 func matchKeywordPrompt(data []byte, keyword string) (start, end int, found, needMore bool) {
-	lower := bytes.ToLower(data)
-	kw := []byte(keyword)
-	if idx := bytes.Index(lower, kw); idx >= 0 {
-		endIdx := idx + len(kw)
+	if keyword == "" {
+		return 0, 0, false, false
+	}
+	if idx := indexASCIIFoldBytes(data, keyword); idx >= 0 {
+		endIdx := idx + len(keyword)
 		if endIdx < len(data) && data[endIdx] == ' ' {
 			endIdx++
 		}
 		return idx, endIdx, true, false
 	}
-	return 0, 0, false, hasPartialTail(lower, keyword)
+	return 0, 0, false, hasPartialTailASCIIFold(data, keyword)
 }
 
 func hasPartialTail(data []byte, prefix string) bool {
@@ -166,7 +242,7 @@ func hasPartialTail(data []byte, prefix string) bool {
 
 // isPermissionPolicyDeniedDiagnostic 仅在 doas 下将 "operation not permitted" 判为策略拒绝，防 su/sudo 登录壳 ulimit/mesg 告警误阻断重弹窗。
 func isPermissionPolicyDeniedDiagnostic(method ports.PrivilegeMethod, diag string) bool {
-	lower := strings.ToLower(diag)
+	lower := normalizeDiagForClassify(diag)
 	for _, needle := range [...]string{
 		"not in the sudoers",
 		"is not allowed to execute",
@@ -181,15 +257,16 @@ func isPermissionPolicyDeniedDiagnostic(method ports.PrivilegeMethod, diag strin
 		return strings.Contains(lower, "doas: operation not permitted") ||
 			strings.Contains(lower, "doas: not enabled") ||
 			strings.Contains(lower, "doas.conf") ||
-			(strings.Contains(lower, "operation not permitted") && !isPasswordRejectedDiagnostic(diag))
+			(strings.Contains(lower, "operation not permitted") && !isPasswordRejectedNormalized(lower))
 	}
 	return false
 }
 
 // isCommandNotFoundDiagnostic 仅凭发密前诊断识别缺失提权工具或 /bin/sh、/usr/bin/env，排除 /etc/sudoers 等配置文件缺失误判。
 func isCommandNotFoundDiagnostic(method ports.PrivilegeMethod, preSendDiag string) bool {
-	for rawLine := range strings.SplitSeq(preSendDiag, "\n") {
-		line := strings.ToLower(strings.TrimSpace(rawLine))
+	normalized := normalizeDiagForClassify(preSendDiag)
+	for rawLine := range strings.SplitSeq(normalized, "\n") {
+		line := strings.TrimSpace(rawLine)
 		if line != "" && isCommandNotFoundLine(method, line) {
 			return true
 		}
@@ -331,7 +408,7 @@ func containsAnyDiagNeedle(s string, needles ...string) bool {
 }
 
 func isUnknownUserDiagnostic(diag string) bool {
-	lower := strings.ToLower(diag)
+	lower := normalizeDiagForClassify(diag)
 	for _, needle := range [...]string{
 		"unknown user",
 		"does not exist",
@@ -346,7 +423,7 @@ func isUnknownUserDiagnostic(diag string) bool {
 }
 
 func isRequireTTYDiagnostic(diag string) bool {
-	lower := strings.ToLower(diag)
+	lower := normalizeDiagForClassify(diag)
 	for _, needle := range [...]string{
 		"a tty is required",
 		"a terminal is required",
@@ -367,7 +444,7 @@ func isRequireTTYDiagnostic(diag string) bool {
 }
 
 func isPasswordRequiredDiagnostic(diag string) bool {
-	lower := strings.ToLower(diag)
+	lower := normalizeDiagForClassify(diag)
 	for _, needle := range [...]string{
 		"a password is required",
 		"password is required",
@@ -381,7 +458,10 @@ func isPasswordRequiredDiagnostic(diag string) bool {
 }
 
 func isPasswordRejectedDiagnostic(diag string) bool {
-	lower := strings.ToLower(diag)
+	return isPasswordRejectedNormalized(normalizeDiagForClassify(diag))
+}
+
+func isPasswordRejectedNormalized(lower string) bool {
 	for _, needle := range [...]string{
 		"sorry, try again",
 		"incorrect password",
@@ -405,6 +485,7 @@ type preReadyDiagInput struct {
 	ExitCode     int
 	HasExitCode  bool
 	IsSFTP       bool
+	SFTPNotFound bool
 	SafeSummary  string
 }
 
@@ -417,6 +498,9 @@ func classifyPreReadyDiagnostic(in preReadyDiagInput) error {
 			return wrapPreReadyDiag(ports.ErrUnsupported, domi18n.KeyPrivSFTPRequiresSudoOrNoPass, in.SafeSummary)
 		}
 		return wrapPreReadyDiag(ports.ErrUnsupported, domi18n.KeyPrivTTYRequired, in.SafeSummary)
+	}
+	if in.IsSFTP && in.SFTPNotFound {
+		return domi18n.EF(ports.ErrNotFound, domi18n.KeyTransferSFTPServerNotFound)
 	}
 	canMissing := canClassifyMissingCommand(in)
 	if canMissing && in.HasExitCode && in.ExitCode == 127 {

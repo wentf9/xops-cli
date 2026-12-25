@@ -77,7 +77,7 @@ func verifySuAdversarialDialect(t *testing.T, esc *priv.Escalator, targetUser op
 	rendered := captureRenderedPrivCmd(t, esc, ports.PrivilegeMethodSu, targetUser, plan)
 	inner := verifySuOuterAndExtractInner(t, dialect, rendered)
 	decoded := verifySuInnerStructureAndDecode(t, inner, 1)
-	if !strings.HasPrefix(decoded, "printf '%s' '[xops-priv-ready-") || !strings.HasSuffix(decoded, adversarialCmd) {
+	if !strings.HasPrefix(decoded, "printf '[xops-priv-ready-%s]' '") || !strings.HasSuffix(decoded, adversarialCmd) {
 		t.Fatalf("su 解码载荷失配: got=%q", decoded)
 	}
 }

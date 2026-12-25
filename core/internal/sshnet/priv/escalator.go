@@ -214,7 +214,7 @@ func (e *Escalator) driveSessionIOAndHandshake(
 		hsStart := e.now()
 		sentAttempts, hsErr = e.awaitHandshakeOnCaller(nCtx, req, hasSecret, state, readersDone, writeSecret)
 		if hsErr != nil {
-			e.maybeWaitPreReadyExitGrace(nCtx, runCtx, hsErr, sentAttempts, hsStart, waitDone)
+			e.maybeWaitPreReadyExitGrace(nCtx, runCtx, state, hsErr, sentAttempts, hsStart, waitDone)
 			abortAll()
 			<-readersDone
 			return nil
@@ -232,8 +232,8 @@ func (e *Escalator) driveSessionIOAndHandshake(
 	return buildDriveResult(runCtx, sentAttempts, waitOut, waitErr, hsErr, nurseryErr)
 }
 
-func (e *Escalator) maybeWaitPreReadyExitGrace(nCtx, runCtx context.Context, hsErr error, sentAttempts int, hsStart time.Time, waitDone <-chan struct{}) {
-	if errors.Is(hsErr, errHandshakeEndedBeforeReady) && sentAttempts == 0 && nCtx.Err() == nil && runCtx.Err() == nil {
+func (e *Escalator) maybeWaitPreReadyExitGrace(nCtx, runCtx context.Context, state *sharedHandshakeState, hsErr error, sentAttempts int, hsStart time.Time, waitDone <-chan struct{}) {
+	if errors.Is(hsErr, errHandshakeEndedBeforeReady) && sentAttempts == 0 && !state.noiseOverflow.Load() && nCtx.Err() == nil && runCtx.Err() == nil {
 		e.waitPreReadyExitGrace(nCtx, hsStart, waitDone)
 	}
 }

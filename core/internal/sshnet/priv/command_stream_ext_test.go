@@ -166,7 +166,7 @@ func assertCommandStreamWirePayload(t *testing.T, method ports.PrivilegeMethod, 
 	t.Helper()
 	if method == ports.PrivilegeMethodSu {
 		decoded := decodeSuBootstrapBody(rawCmd)
-		if !strings.Contains(decoded, "printf '%s'") || !strings.Contains(decoded, wantCmd) {
+		if !strings.Contains(decoded, "printf '[xops-priv-ready-%s]'") || !strings.Contains(decoded, wantCmd) {
 			t.Fatalf("su Command 解码载荷缺失 ready 或目标命令: %q", decoded)
 		}
 		return
