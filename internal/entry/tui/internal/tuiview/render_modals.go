@@ -124,6 +124,11 @@ func renderNodeFormModal(loc *i18n.Localizer, snap Snapshot, frame modalFrame) (
 		syncPrefix := "  " + termkit.PadRightCols(loc.T(i18n.KeyTUIModalNodeFieldSyncSource), nodeFormLabelCols) + ": "
 		b.WriteString(snap.Theme.Muted.Render(syncPrefix + SanitizeLogLine(syncLabel)))
 	}
+	if hostAliases := formatSanitizedCSV(nf.HostAliases()); hostAliases != "" {
+		b.WriteByte('\n')
+		aliasPrefix := "  " + termkit.PadRightCols(loc.T(i18n.KeyTUIModalNodeFieldHostAliases), nodeFormLabelCols) + ": "
+		b.WriteString(snap.Theme.Muted.Render(TruncateColsEllipsis(aliasPrefix+hostAliases, modalInnerMaxCols(snap, frame))))
+	}
 	renderNodeFormAvailPreview(loc, snap, nf, frame, &b)
 	if fb := nf.ProbeFeedback(); fb.IsValid() {
 		b.WriteByte('\n')
@@ -259,10 +264,10 @@ func renderConfirmDeleteModal(loc *i18n.Localizer, snap Snapshot) string {
 		)
 	case cm.IsHost():
 		title = loc.T(i18n.KeyTUIModalDeleteHostTitle)
-		body = loc.T(i18n.KeyTUIModalDeleteHostBody, i18n.BoundStr("target", cm.NodeID()))
+		body = loc.T(i18n.KeyTUIModalDeleteHostBody, i18n.BoundStr("target", formatTargetWithAliasBudget(snap, cm.NodeID(), targetLookupStandaloneHost, targetAliasMaxCols)))
 	default:
 		title = loc.T(i18n.KeyTUIModalDeleteTitle)
-		body = loc.T(i18n.KeyTUIModalDeleteBody, i18n.BoundStr("target", cm.NodeID()))
+		body = loc.T(i18n.KeyTUIModalDeleteBody, i18n.BoundStr("target", formatTargetWithAliasBudget(snap, cm.NodeID(), targetLookupManagedNode, targetAliasMaxCols)))
 	}
 	var b strings.Builder
 	b.WriteString(snap.Theme.ModalTitle.Render(title))
@@ -393,10 +398,17 @@ func renderLogSourceModal(loc *i18n.Localizer, snap Snapshot, frame modalFrame) 
 	lm := snap.LogSourceModal
 	var b strings.Builder
 	var hint cursorHint
-	b.WriteString(snap.Theme.ModalTitle.Render(loc.T(
+	maxCols := modalInnerMaxCols(snap, frame)
+	baseTitle := loc.T(
 		i18n.KeyTUIModalLogsTitle,
-		i18n.BoundStr("target", PickStr(lm.Target(), "-")),
-	)))
+		i18n.BoundStr("target", PickStr(SanitizeLogLine(lm.Target()), "-")),
+	)
+	aliasBudget := resolveTargetAliasBudget(maxCols, termkit.StringWidth(baseTitle))
+	title := loc.T(
+		i18n.KeyTUIModalLogsTitle,
+		i18n.BoundStr("target", PickStr(formatTargetWithAliasBudget(snap, lm.Target(), targetLookupAny, aliasBudget), "-")),
+	)
+	b.WriteString(snap.Theme.ModalTitle.Render(TruncateColsEllipsis(title, maxCols)))
 	b.WriteByte('\n')
 	fileTab := snap.Theme.TabIdle.Render(loc.T(i18n.KeyTUIModalLogsTabFile))
 	dockerTab := snap.Theme.TabIdle.Render(loc.T(i18n.KeyTUIModalLogsTabDocker))

@@ -53,6 +53,7 @@ func (m Model) viewSnapshot() tuiview.Snapshot {
 		InventoryRev:       m.hosts.rev,
 		DefaultIdentity:    m.hosts.defaultIdentity,
 		TotalHosts:         len(m.hosts.items),
+		AllHosts:           m.hosts.items,
 		FilteredHosts:      m.filteredHosts(),
 		SelectedHost:       m.hosts.selected,
 		SelectedNodeIDs:    m.hosts.selectedNodes,

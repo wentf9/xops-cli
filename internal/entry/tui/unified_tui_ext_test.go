@@ -110,7 +110,7 @@ func assertTUIUnifiedBilingualViews(t *testing.T, items []tui.HostItem) {
 	t.Helper()
 	cat := mustLoadCatalog(t)
 	m := tui.NewModel(tui.ModelOptions{
-		InitialView: tui.ViewHosts, InitialWidth: 160, InitialHeight: 36, Catalog: cat, Locale: domi18n.LocaleEn,
+		InitialView: tui.ViewHosts, InitialWidth: 180, InitialHeight: 36, Catalog: cat, Locale: domi18n.LocaleEn,
 	})
 	m = sendMsgToModel(m, tui.InventoryLoadedMsg{Revision: "rev-2", DefaultIdentity: "id-ops", Hosts: items})
 	if m.DefaultIdentity() != "id-ops" {
@@ -118,13 +118,15 @@ func assertTUIUnifiedBilingualViews(t *testing.T, items []tui.HostItem) {
 	}
 	enHosts := m.View().Content
 	assertContainsAll(t, "EN unified hosts view", enHosts,
-		"[default_identity=id-ops]", "profiles=prod-base", "sync=openssh:/home/ops/.ssh/config#web-1", "profile-prod",
+		"[default_identity=id-ops]", "alias=web-alias,h-web-vip", "profiles=prod-base",
+		"sync=openssh:/home/ops/.ssh/config#web-1", "profile-prod",
 	)
 
 	m = pressKey(m, tea.KeyPressMsg{Code: 'e', Text: "e"})
 	enForm := m.View().Content
 	assertContainsAll(t, "EN node form", enForm,
 		"Profiles (comma)", "Sync Source (read-only)", "openssh:/home/ops/.ssh/config#web-1",
+		"Host Aliases (read-only)", "h-web-vip",
 		"Leave SSH User blank to inherit from Profiles or Default Identity",
 	)
 	m = pressKey(m, tea.KeyPressMsg{Code: tea.KeyEscape})
@@ -132,12 +134,14 @@ func assertTUIUnifiedBilingualViews(t *testing.T, items []tui.HostItem) {
 	m = pressKey(m, tea.KeyPressMsg{Code: 'L', Text: "L"})
 	zhHosts := m.View().Content
 	assertContainsAll(t, "ZH unified hosts view", zhHosts,
-		"[默认身份=id-ops]", "模板=prod-base", "同步=openssh:/home/ops/.ssh/config#web-1",
+		"[默认身份=id-ops]", "别名=web-alias,h-web-vip", "模板=prod-base",
+		"同步=openssh:/home/ops/.ssh/config#web-1",
 	)
 	m = pressKey(m, tea.KeyPressMsg{Code: 'e', Text: "e"})
 	zhForm := m.View().Content
 	assertContainsAll(t, "ZH node form", zhForm,
-		"复用模板（逗号分隔）", "同步来源（只读）", "SSH 用户名留空时将从复用模板或默认身份继承",
+		"复用模板（逗号分隔）", "同步来源（只读）", "主机别名（只读）", "h-web-vip",
+		"SSH 用户名留空时将从复用模板或默认身份继承",
 	)
 	if strings.Contains(zhForm, "Leave SSH User blank") {
 		t.Fatalf("中文表单不得残留英文提示:\n%s", zhForm)

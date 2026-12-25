@@ -158,6 +158,7 @@ func (f *NodeForm) OpenEdit(item HostItem) {
 		origNodeSyncSource:  item.NodeSyncSource,
 		origHostSyncSource:  item.HostSyncSource,
 		origIdentSyncSource: item.IdentSyncSource,
+		origHostAliases:     slices.Clone(item.HostAliases),
 		syncSourceLabel:     syncLabel,
 		focus:               NodeFieldEndpoint,
 		fields:              newNodeFormFields(),
@@ -205,6 +206,7 @@ func (f *NodeForm) Close() {
 		f.seq++
 	}
 	f.active = false
+	f.origHostAliases = nil
 	f.submitting = false
 	f.probing = false
 	f.err = nil
@@ -315,7 +317,14 @@ func (f *NodeForm) Viewport(maxCols int) (visible string, cursorCol int) {
 	return f.FieldViewport(f.focus, maxCols)
 }
 
-func (f *NodeForm) SyncSourceLabel() string        { return f.syncSourceLabel }
+func (f *NodeForm) SyncSourceLabel() string { return f.syncSourceLabel }
+
+func (f *NodeForm) HostAliases() []string {
+	if f == nil || !f.active || len(f.origHostAliases) == 0 {
+		return nil
+	}
+	return slices.Clone(f.origHostAliases)
+}
 func (f *NodeForm) Submitting() bool               { return f != nil && f.submitting }
 func (f *NodeForm) Probing() bool                  { return f != nil && f.probing }
 func (f *NodeForm) ProbeFeedback() domi18n.Message { return f.probeFeedback }

@@ -62,6 +62,7 @@ type Snapshot struct {
 	InventoryRev       string
 	DefaultIdentity    string
 	TotalHosts         int
+	AllHosts           []tuiform.HostItem
 	FilteredHosts      []tuiform.HostItem
 	SelectedHost       int
 	SelectedNodeIDs    map[string]bool

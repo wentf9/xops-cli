@@ -212,10 +212,12 @@ const (
 	KeyTUIHelpExtended               domi18n.MessageID = "tui.help.extended"
 
 	KeyTUIHostsDefaultIdentity          domi18n.MessageID = "tui.hosts.default_identity"
+	KeyTUIHostsAliasesLabel             domi18n.MessageID = "tui.hosts.aliases_label"
 	KeyTUIHostsProfilesLabel            domi18n.MessageID = "tui.hosts.profiles_label"
 	KeyTUIHostsSyncSource               domi18n.MessageID = "tui.hosts.sync_source"
 	KeyTUIModalNodeFieldProfiles        domi18n.MessageID = "tui.modal.node.field_profiles"
 	KeyTUIModalNodeFieldSyncSource      domi18n.MessageID = "tui.modal.node.field_sync_source"
+	KeyTUIModalNodeFieldHostAliases     domi18n.MessageID = "tui.modal.node.field_host_aliases"
 	KeyTUIModalNodeOptionalIdentityHint domi18n.MessageID = "tui.modal.node.optional_identity_hint"
 	KeyTUIErrHostDelete                 domi18n.MessageID = "tui.err.host_delete"
 	KeyTUIModalDeleteHostTitle          domi18n.MessageID = "tui.modal.delete_host.title"

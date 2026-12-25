@@ -53,10 +53,11 @@ func renderHostsView(loc *i18n.Localizer, snap Snapshot) string {
 	}
 	maxRows := max(snap.Height-8, 5)
 	start, end := tuiform.VisibleWindow(snap.SelectedHost, len(hosts), maxRows)
-	cols := computeHostColWidths(hosts[start:end])
-	for i := start; i < end; i++ {
-		b.WriteString(renderHostRow(loc, snap, hosts[i], i == snap.SelectedHost, cols))
-		if i+1 < end {
+	visible := hosts[start:end]
+	cols, aliasCells := computeHostColWidths(loc, visible, hostAliasMaxCols(snap.Width), effectiveFilterQuery(snap))
+	for i := range visible {
+		b.WriteString(renderHostRow(loc, snap, visible[i], aliasCells[i], start+i == snap.SelectedHost, cols))
+		if i+1 < len(visible) {
 			b.WriteByte('\n')
 		}
 	}
@@ -65,23 +66,34 @@ func renderHostsView(loc *i18n.Localizer, snap Snapshot) string {
 
 type hostColWidths struct {
 	idW     int
+	aliasW  int
 	epW     int
 	userW   int
 	originW int
 }
 
-func computeHostColWidths(visible []tuiform.HostItem) hostColWidths {
+func computeHostColWidths(loc *i18n.Localizer, visible []tuiform.HostItem, maxAliasCols int, filterQuery string) (hostColWidths, []string) {
 	w := hostColWidths{idW: 8, epW: 12, userW: 4, originW: 6}
-	for _, h := range visible {
+	aliasCells := make([]string, len(visible))
+	for i, h := range visible {
 		w.idW = max(w.idW, min(termkit.StringWidth(h.NodeID), 18))
+		if cell := formatHostAliasCell(loc, h, maxAliasCols, filterQuery); cell != "" {
+			aliasCells[i] = cell
+			cellW := termkit.StringWidth(cell)
+			if maxAliasCols > 0 {
+				w.aliasW = max(w.aliasW, cellW)
+			} else {
+				w.aliasW = max(w.aliasW, min(cellW, aliasColPadCapUnlimited))
+			}
+		}
 		w.epW = max(w.epW, min(termkit.StringWidth(PickStr(h.Endpoint, "-")), 24))
 		w.userW = max(w.userW, min(termkit.StringWidth(PickStr(h.User, "-")), 12))
 		w.originW = max(w.originW, min(termkit.StringWidth(h.Origin), 8))
 	}
-	return w
+	return w, aliasCells
 }
 
-func renderHostRow(loc *i18n.Localizer, snap Snapshot, h tuiform.HostItem, isCursor bool, cols hostColWidths) string {
+func renderHostRow(loc *i18n.Localizer, snap Snapshot, h tuiform.HostItem, aliasCell string, isCursor bool, cols hostColWidths) string {
 	prefix := "  "
 	if isCursor {
 		prefix = "> "
@@ -95,9 +107,14 @@ func renderHostRow(loc *i18n.Localizer, snap Snapshot, h tuiform.HostItem, isCur
 			mark = "[ ]"
 		}
 	}
-	base := fmt.Sprintf("%s%s %s %s user=%s origin=%s",
+	var aliasCol string
+	if cols.aliasW > 0 {
+		aliasCol = " " + termkit.PadRightCols(aliasCell, cols.aliasW)
+	}
+	base := fmt.Sprintf("%s%s %s%s %s user=%s origin=%s",
 		prefix, mark,
 		termkit.PadRightCols(h.NodeID, cols.idW),
+		aliasCol,
 		termkit.PadRightCols(PickStr(h.Endpoint, "-"), cols.epW),
 		termkit.PadRightCols(PickStr(h.User, "-"), cols.userW),
 		termkit.PadRightCols(h.Origin, cols.originW),
@@ -182,17 +199,34 @@ func effectiveDisplayTags(h tuiform.HostItem) []string {
 
 func renderMetricsView(loc *i18n.Localizer, snap Snapshot) string {
 	var b strings.Builder
+	sortOrder := "(" + loc.T(SortOrderKey(snap.MetricsSortAsc)) + ")"
+	pausedBadge := ""
+	suffixCols := 1 + termkit.StringWidth(sortOrder)
+	if snap.MetricsPaused {
+		pausedBadge = snap.Theme.PausedBadge.Render(loc.T(i18n.KeyTUIMetricsPausedBadge))
+		suffixCols += 1 + termkit.VisibleWidth(pausedBadge)
+	}
+	baseTitle := loc.T(
+		i18n.KeyTUIMetricsTitle,
+		i18n.Str("state", loc.T(StreamActiveKey(snap.MetricsActive))),
+		i18n.BoundStr("target", PickStr(SanitizeLogLine(snap.MetricsTarget), "-")),
+		i18n.Str("sort", loc.T(snap.MetricsSort.LabelKey())),
+	)
+	aliasBudget := resolveTargetAliasBudget(snap.Width, termkit.StringWidth(baseTitle)+suffixCols)
 	title := loc.T(
 		i18n.KeyTUIMetricsTitle,
 		i18n.Str("state", loc.T(StreamActiveKey(snap.MetricsActive))),
-		i18n.BoundStr("target", PickStr(snap.MetricsTarget, "-")),
+		i18n.BoundStr("target", PickStr(formatTargetWithAliasBudget(snap, snap.MetricsTarget, targetLookupAny, aliasBudget), "-")),
 		i18n.Str("sort", loc.T(snap.MetricsSort.LabelKey())),
 	)
+	if snap.Width > 0 && termkit.StringWidth(title)+suffixCols > snap.Width {
+		title = TruncateColsEllipsis(title, max(snap.Width-suffixCols, 1))
+	}
 	b.WriteString(snap.Theme.Section.Render(title))
-	b.WriteString(" " + snap.Theme.Muted.Render("("+loc.T(SortOrderKey(snap.MetricsSortAsc))+")"))
+	b.WriteString(" " + snap.Theme.Muted.Render(sortOrder))
 	if snap.MetricsPaused {
 		b.WriteByte(' ')
-		b.WriteString(snap.Theme.PausedBadge.Render(loc.T(i18n.KeyTUIMetricsPausedBadge)))
+		b.WriteString(pausedBadge)
 	}
 	b.WriteByte('\n')
 	if frame, ok := snap.LatestFrame.Get(); ok {
@@ -277,12 +311,22 @@ func FormatMetricsFrameStyled(
 func renderLogsView(loc *i18n.Localizer, snap Snapshot) string {
 	var b strings.Builder
 	logs := snap.FilteredLogs
+	baseTitle := loc.T(
+		i18n.KeyTUILogsTitle,
+		i18n.Str("state", loc.T(StreamActiveKey(snap.LogsActive))),
+		i18n.BoundStr("target", PickStr(SanitizeLogLine(snap.LogsTarget), "-")),
+		i18n.Int("lines", len(logs)),
+	)
+	aliasBudget := resolveTargetAliasBudget(snap.Width, termkit.StringWidth(baseTitle))
 	title := loc.T(
 		i18n.KeyTUILogsTitle,
 		i18n.Str("state", loc.T(StreamActiveKey(snap.LogsActive))),
-		i18n.BoundStr("target", PickStr(snap.LogsTarget, "-")),
+		i18n.BoundStr("target", PickStr(formatTargetWithAliasBudget(snap, snap.LogsTarget, targetLookupAny, aliasBudget), "-")),
 		i18n.Int("lines", len(logs)),
 	)
+	if snap.Width > 0 {
+		title = TruncateColsEllipsis(title, snap.Width)
+	}
 	b.WriteString(snap.Theme.Section.Render(title))
 	b.WriteByte('\n')
 	matchesText := fmt.Sprintf("%d", snap.LogMatchCount)

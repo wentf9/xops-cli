@@ -99,3 +99,70 @@ func assertMaxLineWidth(t *testing.T, label, content string, maxCols int) {
 		}
 	}
 }
+
+func TestModel_100ColumnAliasesDisplayBilingualFilterAndTargetHints(t *testing.T) {
+	cat := mustLoadCatalog(t)
+	hosts := []tui.HostItem{
+		{
+			NodeID: "root-10.0.0.1-10039", TargetSpec: "root-10.0.0.1-10039", HostID: "h-39",
+			Endpoint: "10.0.0.1:10039", User: "root", Origin: "managed",
+			Aliases: []string{"vm39", "prod-api-primary", "hk-edge"}, EffectiveTags: []string{"prod"},
+			IsManagedNode: true,
+		},
+		{
+			NodeID: "bastion", TargetSpec: "bastion", HostID: "h-bast",
+			Endpoint: "10.0.0.2:22", User: "deploy", Origin: "managed",
+			EffectiveTags: []string{"infra"}, IsManagedNode: true,
+		},
+	}
+
+	m := tui.NewModel(tui.ModelOptions{
+		InitialView: tui.ViewHosts, InitialWidth: 100, InitialHeight: 30, Catalog: cat, Locale: domi18n.LocaleEn,
+	})
+	m = sendMsgToModel(m, tui.InventoryLoadedMsg{Revision: "rev-8", Hosts: hosts})
+
+	enView := m.View().Content
+	assertContainsAll(t, "EN 100-col hosts with alias", enView, "alias=vm39,+2", "10.0.0.1:10039", "10.0.0.2:22")
+	assertMaxLineWidth(t, "EN 100-col hosts with alias", enView, 100)
+
+	// Live toggle to ZH switches alias= -> 别名= cleanly within 100 cols.
+	m = pressKey(m, tea.KeyPressMsg{Code: 'L', Text: "L"})
+	zhView := m.View().Content
+	assertContainsAll(t, "ZH 100-col hosts with alias", zhView, "别名=vm39,+2", "10.0.0.1:10039")
+	assertMaxLineWidth(t, "ZH 100-col hosts with alias", zhView, 100)
+
+	// Filtering by a compacted alias surfaces it first in the row.
+	for _, r := range "/hk-edge" {
+		m = pressKey(m, tea.KeyPressMsg{Code: r, Text: string(r)})
+	}
+	m = pressKey(m, tea.KeyPressMsg{Code: tea.KeyEnter})
+	filteredView := m.View().Content
+	assertContainsAll(t, "ZH filtered alias promotion", filteredView, "别名=hk-edge,vm39,+1")
+	assertMaxLineWidth(t, "ZH filtered 100-col hosts", filteredView, 100)
+
+	// Single-node delete confirm shows canonical target alongside alias hint.
+	m = pressKey(m, tea.KeyPressMsg{Code: 'd', Text: "d"})
+	delView := m.View().Content
+	assertContainsAll(t, "ZH delete confirm alias hint", delView, "root-10.0.0.1-10039 (vm39,prod-api-primary,+1)")
+	assertMaxLineWidth(t, "ZH delete confirm 100-col", delView, 100)
+	m = pressKey(m, tea.KeyPressMsg{Code: tea.KeyEscape})
+
+	// Metrics & Logs views show target alias hint and respect 100-col limit (including EN streaming + paused).
+	m = pressKey(m, tea.KeyPressMsg{Code: 'm', Text: "m"})
+	zhMetrics := m.View().Content
+	assertContainsAll(t, "ZH metrics target alias hint", zhMetrics, "目标=root-10.0.0.1-10039 (vm39,prod-api-primary,+1)")
+	assertMaxLineWidth(t, "ZH metrics 100-col", zhMetrics, 100)
+
+	m = sendMsgToModel(m, tui.StreamStateMsg{Kind: tui.StreamKindMetrics, Target: "root-10.0.0.1-10039", Active: true, Seq: 1})
+	m = pressKey(m, tea.KeyPressMsg{Code: 'p', Text: "p"})
+	m = pressKey(m, tea.KeyPressMsg{Code: 'L', Text: "L"})
+	enPausedMetrics := m.View().Content
+	assertContainsAll(t, "EN paused metrics alias budget", enPausedMetrics, "target=root-10.0.0.1-10039 (vm39,+2)", "[PAUSED]")
+	assertMaxLineWidth(t, "EN paused metrics 100-col", enPausedMetrics, 100)
+
+	m = pressKey(m, tea.KeyPressMsg{Code: 'L', Text: "L"})
+	m = pressKey(m, tea.KeyPressMsg{Code: 'l', Text: "l"})
+	zhLogs := m.View().Content
+	assertContainsAll(t, "ZH logs target alias hint", zhLogs, "目标=root-10.0.0.1-10039 (vm39,prod-api-primary,+1)")
+	assertMaxLineWidth(t, "ZH logs 100-col", zhLogs, 100)
+}
