@@ -158,6 +158,7 @@ type (
 	envFilterWire struct {
 		Clear []string `json:"clear,omitzero"`
 		Added []string `json:"added,omitzero"`
+		Rules []string `json:"rules,omitzero"`
 	}
 	controlPolicyWire struct {
 		Master      string `json:"master,omitzero"`

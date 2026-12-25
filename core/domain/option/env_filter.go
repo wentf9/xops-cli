@@ -13,7 +13,7 @@ import (
 //xops:opaque
 //xops:failclosed
 type EnvFilter struct {
-	clear, added []string
+	ops []envFilterOp
 }
 
 func UnsetEnvFilter() EnvFilter { return EnvFilter{} }
@@ -27,26 +27,63 @@ func ParseEnvFilter(raw string) (EnvFilter, error) {
 }
 
 func ParseEnvFilterTokens(tokens []string) (EnvFilter, error) {
-	clearSet, added, err := parseEnvFilterTokensRaw(tokens, ErrInvalidEnvFilter)
+	ops, err := parseEnvFilterTokensRaw(tokens, ErrInvalidEnvFilter)
 	if err != nil {
 		return EnvFilter{}, err
 	}
-	return EnvFilter{clearSet, added}, nil
+	return EnvFilter{ops}, nil
 }
 
-func (f EnvFilter) IsUnset() bool           { return len(f.clear) == 0 && len(f.added) == 0 }
-func (f EnvFilter) IsZero() bool            { return f.IsUnset() }
-func (f EnvFilter) Patterns() []string      { return slices.Clone(f.added) }
-func (f EnvFilter) ClearPatterns() []string { return slices.Clone(f.clear) }
-func (f EnvFilter) Equal(o EnvFilter) bool {
-	return slices.Equal(f.clear, o.clear) && slices.Equal(f.added, o.added)
+func (f EnvFilter) IsUnset() bool { return len(f.ops) == 0 }
+func (f EnvFilter) IsZero() bool  { return f.IsUnset() }
+func (f EnvFilter) Patterns() []string {
+	var out []string
+	for _, op := range f.ops {
+		if !op.negate {
+			out = append(out, op.pattern)
+		}
+	}
+	return nilIfEmpty(out)
 }
-func (f EnvFilter) Clone() EnvFilter { return EnvFilter{slices.Clone(f.clear), slices.Clone(f.added)} }
+func (f EnvFilter) ClearPatterns() []string {
+	var out []string
+	for _, op := range f.ops {
+		if op.negate {
+			out = appendUniqueStrings(out, []string{op.pattern})
+		}
+	}
+	slices.Sort(out)
+	return nilIfEmpty(out)
+}
+func (f EnvFilter) Tokens() []string {
+	if len(f.ops) == 0 {
+		return nil
+	}
+	out := make([]string, len(f.ops))
+	for i, op := range f.ops {
+		if op.negate {
+			out[i] = "-" + op.pattern
+		} else {
+			out[i] = op.pattern
+		}
+	}
+	return out
+}
+func (f EnvFilter) Equal(o EnvFilter) bool { return slices.Equal(f.ops, o.ops) }
+func (f EnvFilter) Clone() EnvFilter       { return EnvFilter{slices.Clone(f.ops)} }
 func FoldEnvFilters(layers ...EnvFilter) EnvFilter {
 	return foldMonoid(UnsetEnvFilter(), EnvFilter.Compose, layers)
 }
 func (f EnvFilter) Match(envName string) bool {
-	return isValidEnvName(envName) && len(f.added) > 0 && matchesAnyWildcard(envName, f.added)
+	if !isValidEnvName(envName) || len(f.ops) == 0 {
+		return false
+	}
+	for i := len(f.ops) - 1; i >= 0; i-- {
+		if matchASCIIWildcard(envName, f.ops[i].pattern) {
+			return !f.ops[i].negate
+		}
+	}
+	return false
 }
 func (f EnvFilter) FilterNames(names []string) []string {
 	return nilIfEmpty(slices.DeleteFunc(slices.Clone(names), func(n string) bool { return !f.Match(n) }))
@@ -80,22 +117,22 @@ func (f EnvFilter) Compose(lower EnvFilter) EnvFilter {
 	if lower.IsUnset() {
 		return f.Clone()
 	}
-	return EnvFilter{
-		nilIfEmpty(unionSortedStrings(lower.clear, f.clear)),
-		nilIfEmpty(appendUniqueStrings(filterOutMatchedPatterns(lower.added, f.clear), f.added)),
-	}
+	combined := make([]envFilterOp, 0, len(lower.ops)+len(f.ops))
+	combined = append(combined, lower.ops...)
+	combined = append(combined, f.ops...)
+	return EnvFilter{normalizeEnvFilterOps(combined)}
 }
 
 func (f EnvFilter) MarshalJSONTo(e *jsontext.Encoder) error {
-	return mNull(e, f.IsUnset(), true, ErrInvalidEnvFilter, envFilterWire{Clear: f.clear, Added: f.added})
+	return mNull(e, f.IsUnset(), true, ErrInvalidEnvFilter, envFilterWire{Rules: f.Tokens()})
 }
 func (f *EnvFilter) UnmarshalJSONFrom(d *jsontext.Decoder) error {
 	return unJSON(f, d, UnsetEnvFilter, decEnvFilterWire)
 }
 func decEnvFilterWire(w envFilterWire) (EnvFilter, error) {
-	clearSet, added, err := decodeEnvFilterLists(w.Clear, w.Added, ErrInvalidEnvFilter)
+	ops, err := decodeEnvFilterWire(w, ErrInvalidEnvFilter)
 	if err != nil {
 		return UnsetEnvFilter(), err
 	}
-	return EnvFilter{clearSet, added}, nil
+	return EnvFilter{ops}, nil
 }

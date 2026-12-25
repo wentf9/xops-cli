@@ -73,6 +73,9 @@ func (h HopTarget) WithHost(newHost string) (HopTarget, error) {
 }
 
 func RewriteProxyJumpHops(route ProxyRoute, rewrite func(host string) (string, bool)) (ProxyRoute, bool, error) {
+	if err := ValidateProxyRoute(route); err != nil {
+		return nil, false, err
+	}
 	if rewrite == nil {
 		return route, false, nil
 	}
@@ -200,6 +203,7 @@ type ProxyJumpChain struct {
 //xops:failclosed
 type ProxyCommandSpec struct{ cmd SanitizedCmd }
 
+func invalidProxyRoute() ProxyRoute          { return &ProxyCommandSpec{} }
 func (*ProxyUnset) sealedProxyRoute()        {}
 func (*ProxyDisabled) sealedProxyRoute()     {}
 func (*ProxyJumpChain) sealedProxyRoute()    {}
@@ -209,8 +213,14 @@ func NewProxyDisabled() *ProxyDisabled       { return &ProxyDisabled{proxyDisabl
 func NewProxyJumpDisabled() *ProxyDisabled   { return &ProxyDisabled{proxyDisableJumpOnly} }
 func (d *ProxyDisabled) IsFullDisable() bool { return d == nil || d.scope == proxyDisableAll }
 func (d *ProxyDisabled) IsJumpOnly() bool    { return d != nil && d.scope == proxyDisableJumpOnly }
-func (j *ProxyJumpChain) IsValid() bool      { return j != nil && j.hops.IsValid() }
-func (c *ProxyCommandSpec) IsValid() bool    { return c != nil && c.cmd.isValidProxyCmd() }
+func (j *ProxyJumpChain) IsValid() bool {
+	if j == nil || !j.hops.IsValid() || slices.ContainsFunc(j.hops.Slice(), func(h HopTarget) bool { return !h.IsValid() }) {
+		return false
+	}
+	return j.cmdSlot == proxyCmdSlotUnset || j.cmdSlot == proxyCmdSlotDisabled ||
+		(j.cmdSlot == proxyCmdSlotActive && j.cmdValue.isValidProxyCmd())
+}
+func (c *ProxyCommandSpec) IsValid() bool { return c != nil && c.cmd.isValidProxyCmd() }
 func (j *ProxyJumpChain) Hops() algebraic.NonEmpty[HopTarget] {
 	if j == nil {
 		return algebraic.Zero[algebraic.NonEmpty[HopTarget]]()
@@ -325,8 +335,11 @@ func ValidateProxyRoute(route ProxyRoute) error {
 	return nil
 }
 func ComposeProxyRoute(higher, lower ProxyRoute) ProxyRoute {
-	a, _ := toProxyPair(higher)
-	b, _ := toProxyPair(lower)
+	a, okA := toProxyPair(higher)
+	b, okB := toProxyPair(lower)
+	if !okA || !okB {
+		return invalidProxyRoute()
+	}
 	if a.jumpKind == proxyJumpSlotUnset {
 		a.jumpKind, a.hops = b.jumpKind, b.hops
 	}

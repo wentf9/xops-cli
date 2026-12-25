@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	domi18n "github.com/wentf9/xops-cli/core/domain/i18n"
+	"github.com/wentf9/xops-cli/core/domain/netaddr"
 )
 
 func ComputePercentC(localHost, targetHost string, port uint16, user string) (string, error) {
@@ -91,6 +92,9 @@ func resolvePercentToken(tok byte, ctx TokenContext, pathSafe, allowTunnel bool,
 		if ctx.HomeDir == "" {
 			return "", domi18n.EF(baseErr, domi18n.KeyCommonFieldRequired, domi18n.Str("field", "home_dir"))
 		}
+		if pathSafe && hasDotDotPathSegment(ctx.HomeDir) {
+			return "", domi18n.EF(baseErr, domi18n.KeyCommonPathForbidden, domi18n.BoundStr("path", ctx.HomeDir), domi18n.Msg("reason", domi18n.NewMessage(domi18n.KeyPathalgReasonSepOrTraversal)))
+		}
 		return ctx.HomeDir, nil
 	case 'C':
 		return computeConnectionHash(ctx.LocalHost, ctx.TargetHost, ctx.Port, effectiveRemoteUser(ctx), ctx.JumpHost, baseErr)
@@ -107,11 +111,57 @@ func resolvePercentToken(tok byte, ctx TokenContext, pathSafe, allowTunnel bool,
 		if !ok || (tok != 'j' && val == "") {
 			return "", domi18n.EF(baseErr, domi18n.KeyCommonFieldInvalid, domi18n.Str("field", "token"), domi18n.BoundStr("value", "%"+string(tok)))
 		}
-		if pathSafe && val != "" && (strings.ContainsAny(val, `/\`) || val == "." || strings.Contains(val, "..")) {
-			return "", domi18n.EF(baseErr, domi18n.KeyCommonPathForbidden, domi18n.BoundStr("path", val), domi18n.Msg("reason", domi18n.NewMessage(domi18n.KeyPathalgReasonSepOrTraversal)))
+		if pathSafe && val != "" {
+			if err := validatePathTokenValue(tok, val, baseErr); err != nil {
+				return "", err
+			}
 		}
 		return val, nil
 	}
+}
+
+func hasDotDotPathSegment(p string) bool {
+	for start := 0; start <= len(p); {
+		end := strings.IndexAny(p[start:], `/\`)
+		if end < 0 {
+			return p[start:] == ".."
+		}
+		if p[start:start+end] == ".." {
+			return true
+		}
+		start += end + 1
+	}
+	return false
+}
+
+func validatePathTokenValue(tok byte, val string, baseErr error) error {
+	forbidden := func() error {
+		return domi18n.EF(baseErr, domi18n.KeyCommonPathForbidden, domi18n.BoundStr("path", val), domi18n.Msg("reason", domi18n.NewMessage(domi18n.KeyPathalgReasonSepOrTraversal)))
+	}
+	if strings.ContainsAny(val, `/\`) || val == "." || strings.Contains(val, "..") {
+		return forbidden()
+	}
+	if tok != 'h' && tok != 'n' && tok != 'j' {
+		if strings.ContainsRune(val, ':') {
+			return forbidden()
+		}
+		return nil
+	}
+	if hasWindowsDrivePrefix(val) {
+		ch, err := netaddr.ParseCanonicalHost(val)
+		if err != nil || !ch.IsIPv6() {
+			return forbidden()
+		}
+	}
+	return nil
+}
+
+func hasWindowsDrivePrefix(s string) bool {
+	if len(s) < 2 || s[1] != ':' {
+		return false
+	}
+	c := s[0]
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
 }
 
 func lookupStringPercentToken(tok byte, ctx TokenContext) (string, bool) {

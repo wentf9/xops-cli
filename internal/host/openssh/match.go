@@ -388,12 +388,12 @@ func matchHostPatternList(candidate string, patterns []string) bool {
 func matchOpenSSHWildcard(text, pattern string) bool {
 	ti, pi, starIdx, matchIdx := 0, 0, -1, 0
 	for ti < len(text) {
-		if pi < len(pattern) && (pattern[pi] == '?' || pattern[pi] == text[ti]) {
-			ti, pi = ti+1, pi+1
-			continue
-		}
 		if pi < len(pattern) && pattern[pi] == '*' {
 			starIdx, matchIdx, pi = pi, ti, pi+1
+			continue
+		}
+		if pi < len(pattern) && (pattern[pi] == '?' || pattern[pi] == text[ti]) {
+			ti, pi = ti+1, pi+1
 			continue
 		}
 		if starIdx >= 0 {

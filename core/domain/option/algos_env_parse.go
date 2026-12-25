@@ -78,53 +78,93 @@ func transformAlgo(op AlgoOp, tokens, defaults []string) []string {
 	}
 }
 
+type envFilterOp struct {
+	pattern string
+	negate  bool
+}
+
 func isValidEnvPattern(pat string) bool {
 	return len(pat) > 0 && len(pat) <= maxTokenLen && strings.IndexFunc(pat, func(r rune) bool {
 		return r > 127 || (!isASCIIAlphaNum(byte(r)) && r != '_' && r != '*' && r != '?')
 	}) < 0
 }
 
-func parseEnvFilterTokensRaw(tokens []string, baseErr error) ([]string, []string, error) {
-	var clearSet, added []string
+func parseEnvFilterTokensRaw(tokens []string, baseErr error) ([]envFilterOp, error) {
+	ops := make([]envFilterOp, 0, len(tokens))
 	for _, tok := range tokens {
 		if hasAnySpaceOrControl(tok) || tok == "" {
-			return nil, nil, domi18n.EF(baseErr, domi18n.KeyCommonFieldInvalid, domi18n.Str("field", "send_env"), domi18n.BoundStr("value", tok))
+			return nil, domi18n.EF(baseErr, domi18n.KeyCommonFieldInvalid, domi18n.Str("field", "send_env"), domi18n.BoundStr("value", tok))
 		}
-		if pat, isSub := strings.CutPrefix(tok, "-"); isSub {
-			if !isValidEnvPattern(pat) {
-				return nil, nil, domi18n.EF(baseErr, domi18n.KeyCommonFieldInvalid, domi18n.Str("field", "send_env"), domi18n.BoundStr("value", tok))
-			}
-			clearSet, added = appendUniqueStrings(clearSet, []string{pat}), filterOutMatchedPatterns(added, []string{pat})
+		pat, isSub := strings.CutPrefix(tok, "-")
+		if !isValidEnvPattern(pat) {
+			return nil, domi18n.EF(baseErr, domi18n.KeyCommonFieldInvalid, domi18n.Str("field", "send_env"), domi18n.BoundStr("value", tok))
+		}
+		ops = append(ops, envFilterOp{pattern: pat, negate: isSub})
+	}
+	return normalizeEnvFilterOps(ops), nil
+}
+
+func decodeEnvFilterWire(w envFilterWire, baseErr error) ([]envFilterOp, error) {
+	if len(w.Rules) > 0 {
+		if len(w.Clear) > 0 || len(w.Added) > 0 {
+			return nil, domi18n.EF(baseErr, domi18n.KeyCommonFieldValueInvalid, domi18n.Str("field", "send_env"))
+		}
+		return parseEnvFilterTokensRaw(w.Rules, baseErr)
+	}
+	ops := make([]envFilterOp, 0, len(w.Clear)+len(w.Added))
+	for _, pat := range w.Clear {
+		if !isValidEnvPattern(pat) {
+			return nil, domi18n.EF(baseErr, domi18n.KeyCommonFieldInvalid, domi18n.Str("field", "pattern"), domi18n.BoundStr("value", pat))
+		}
+		ops = append(ops, envFilterOp{pattern: pat, negate: true})
+	}
+	for _, pat := range w.Added {
+		if !isValidEnvPattern(pat) {
+			return nil, domi18n.EF(baseErr, domi18n.KeyCommonFieldInvalid, domi18n.Str("field", "pattern"), domi18n.BoundStr("value", pat))
+		}
+		ops = append(ops, envFilterOp{pattern: pat, negate: false})
+	}
+	return normalizeEnvFilterOps(ops), nil
+}
+
+func allASCIIStars(p string) bool {
+	if len(p) == 0 {
+		return false
+	}
+	for i := range len(p) {
+		if p[i] != '*' {
+			return false
+		}
+	}
+	return true
+}
+
+func hasASCIIWildcard(p string) bool {
+	return strings.ContainsAny(p, "*?")
+}
+
+// Reflexive, transitive, sound subsumption preorder: envPatternSubsumes(super, sub) => ∀s, glob(sub, s) -> glob(super, s).
+func envPatternSubsumes(super, sub string) bool {
+	return super == sub || allASCIIStars(super) || (!hasASCIIWildcard(sub) && matchASCIIWildcard(sub, super))
+}
+
+func normalizeEnvFilterOps(ops []envFilterOp) []envFilterOp {
+	if len(ops) == 0 {
+		return nil
+	}
+	kept := make([]envFilterOp, 0, len(ops))
+	for i := len(ops) - 1; i >= 0; i-- {
+		cur := ops[i]
+		if slices.ContainsFunc(kept, func(later envFilterOp) bool { return envPatternSubsumes(later.pattern, cur.pattern) }) {
 			continue
 		}
-		if !isValidEnvPattern(tok) {
-			return nil, nil, domi18n.EF(baseErr, domi18n.KeyCommonFieldInvalid, domi18n.Str("field", "send_env"), domi18n.BoundStr("value", tok))
-		}
-		added = appendUniqueStrings(added, []string{tok})
+		kept = append(kept, cur)
 	}
-	slices.Sort(clearSet)
-	return nilIfEmpty(clearSet), nilIfEmpty(added), nil
-}
-
-func decodeEnvFilterLists(clearIn, addedIn []string, baseErr error) ([]string, []string, error) {
-	var out [2][]string
-	for i, src := range [2][]string{clearIn, addedIn} {
-		for _, pat := range src {
-			if !isValidEnvPattern(pat) {
-				return nil, nil, domi18n.EF(baseErr, domi18n.KeyCommonFieldInvalid, domi18n.Str("field", "pattern"), domi18n.BoundStr("value", pat))
-			}
-			out[i] = appendUniqueStrings(out[i], []string{pat})
-		}
+	slices.Reverse(kept)
+	if len(kept) == 0 {
+		return nil
 	}
-	slices.Sort(out[0])
-	return nilIfEmpty(out[0]), nilIfEmpty(out[1]), nil
-}
-
-func filterOutMatchedPatterns(patterns, clearSet []string) []string {
-	if len(patterns) == 0 || len(clearSet) == 0 {
-		return slices.Clone(patterns)
-	}
-	return nilIfEmpty(slices.DeleteFunc(slices.Clone(patterns), func(p string) bool { return matchesAnyWildcard(p, clearSet) }))
+	return kept
 }
 
 func matchesAnyWildcard(text string, patterns []string) bool {
@@ -134,12 +174,12 @@ func matchesAnyWildcard(text string, patterns []string) bool {
 func matchASCIIWildcard(text, pattern string) bool {
 	ti, pi, starIdx, matchIdx := 0, 0, -1, 0
 	for ti < len(text) {
-		if pi < len(pattern) && (pattern[pi] == '?' || pattern[pi] == text[ti]) {
-			ti, pi = ti+1, pi+1
-			continue
-		}
 		if pi < len(pattern) && pattern[pi] == '*' {
 			starIdx, matchIdx, pi = pi, ti, pi+1
+			continue
+		}
+		if pi < len(pattern) && (pattern[pi] == '?' || pattern[pi] == text[ti]) {
+			ti, pi = ti+1, pi+1
 			continue
 		}
 		if starIdx >= 0 {
@@ -162,12 +202,6 @@ func appendUniqueStrings(dst, src []string) []string {
 		}
 	}
 	return dst
-}
-
-func unionSortedStrings(a, b []string) []string {
-	out := appendUniqueStrings(slices.Clone(a), b)
-	slices.Sort(out)
-	return out
 }
 
 func nilIfEmpty(s []string) []string {

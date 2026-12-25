@@ -55,7 +55,47 @@ func splitCommandTemplate(raw, optionName string, baseErr error) ([]commandToken
 	if err != nil {
 		return nil, err
 	}
-	return finalizeCommandTokens(tokens, optionName, baseErr)
+	tokens, err = finalizeCommandTokens(tokens, optionName, baseErr)
+	if err != nil {
+		return nil, err
+	}
+	if err := validateCommandTokensEnvSyntax(tokens, optionName, baseErr); err != nil {
+		return nil, err
+	}
+	return tokens, nil
+}
+
+func validateCommandTokensEnvSyntax(tokens []commandToken, optionName string, baseErr error) error {
+	for _, tok := range tokens {
+		for _, seg := range tok.segments {
+			if seg.kind != segmentUnquoted && seg.kind != segmentDoubleQuoted {
+				continue
+			}
+			if !hasValidBraceEnvSyntax(seg.text) {
+				return domi18n.EF(baseErr, domi18n.KeyOptionTemplateInvalid, domi18n.Str("option", optionName))
+			}
+		}
+	}
+	return nil
+}
+
+func hasValidBraceEnvSyntax(text string) bool {
+	for i := 0; i < len(text); {
+		if text[i] == '%' && i+1 < len(text) {
+			i += 2
+			continue
+		}
+		if text[i] == '$' && i+1 < len(text) && text[i+1] == '{' {
+			relEnd := strings.IndexByte(text[i+2:], '}')
+			if relEnd <= 0 || !isValidEnvName(text[i+2:i+2+relEnd]) {
+				return false
+			}
+			i += 3 + relEnd
+			continue
+		}
+		i++
+	}
+	return true
 }
 
 func finalizeCommandTokens(tokens []commandToken, optionName string, baseErr error) ([]commandToken, error) {

@@ -183,6 +183,9 @@ func (t TransportPolicySpec) AddressFamily() option.AddressFamily {
 }
 func (t TransportPolicySpec) TCPKeepAlive() bool { return t.valid && t.tcpKeepAlive }
 func (t TransportPolicySpec) StrictHostKeyChecking() option.StrictHostKeyCheckingMode {
+	if !t.valid {
+		return option.StrictHostKeyCheckingUnset
+	}
 	return t.strictHostKeyChecking
 }
 func (t TransportPolicySpec) UserKnownHostsFiles() option.KnownHostsList {
@@ -403,6 +406,5 @@ func writeControlPolicyCanonical(enc *canonicalEncoder, cp option.ControlPolicy)
 }
 
 func writeEnvFilterCanonical(enc *canonicalEncoder, ef option.EnvFilter) {
-	enc.writeStrings(ef.ClearPatterns())
-	enc.writeStrings(ef.Patterns())
+	enc.writeStrings(ef.Tokens())
 }

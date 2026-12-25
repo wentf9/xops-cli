@@ -29,6 +29,7 @@ type (
 	EnvFilterDTO struct {
 		Clear []string `yaml:"clear,omitempty"`
 		Added []string `yaml:"added,omitempty"`
+		Rules []string `yaml:"rules,omitempty"`
 	}
 	//xops:dto
 	EnvAssignmentDTO struct {
@@ -141,10 +142,16 @@ func encodeEnvFilterDTO(f option.EnvFilter) *EnvFilterDTO {
 	if f.IsUnset() {
 		return nil
 	}
-	return &EnvFilterDTO{Clear: f.ClearPatterns(), Added: f.Patterns()}
+	return &EnvFilterDTO{Rules: f.Tokens()}
 }
 
 func decodeEnvFilterDTO(dto *EnvFilterDTO) (option.EnvFilter, error) {
+	if len(dto.Rules) > 0 {
+		if len(dto.Clear) > 0 || len(dto.Added) > 0 {
+			return option.UnsetEnvFilter(), i18n.EF(option.ErrInvalidEnvFilter, i18n.KeyHostYAMLInvalidFieldValue, i18n.Str("field", "send_env"), i18n.Str("value", "mixed rules and clear/added"))
+		}
+		return option.ParseEnvFilterTokens(dto.Rules)
+	}
 	if len(dto.Clear) == 0 && len(dto.Added) == 0 {
 		return option.UnsetEnvFilter(), nil
 	}
