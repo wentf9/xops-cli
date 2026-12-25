@@ -13,7 +13,7 @@
 - **Topic Slice**: `<short-name>` (e.g. `path-boundary`, `frame-scanner`, `graph-sync`)
 - **Go Scope**: `<list of 1-6 core production files / symbols>`
 - **Blind-Spot Class**: `<Infinite Input / Ref Semantics | Algebraic & Graph Law | TLA+ Unbounded-N / Machine-Width>`
-- **Why Existing 5 Layers Miss It**: `<why TLA+, xopsvet, unit tests, and DST cannot catch this>`
+- **Why L1..L5 Miss It**: `<why TLA+, xopsvet, unit tests, and DST cannot catch this>`
 - **Existing Test Blind Spots Observed**: `<what current *_test.go mocked away or assumed>`
 - **Target Lean Spec Budget**: `<= 400 LOC` (`specs/lean/<Topic>.lean` or scratch path)
 ```

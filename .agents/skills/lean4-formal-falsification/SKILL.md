@@ -1,9 +1,9 @@
 ---
 name: lean4-formal-falsification
 description: >-
-  Bug-hunting formal verification workflow using Lean 4 as an unbounded semantic
-  and algebraic falsification engine (L0/L1.5) complementary to XOps v2's TLA+,
-  xopsvet, unit/synctest, DST, and E2E stack. Use when identifying high-ROI
+  Bug-hunting formal verification workflow using Lean 4 as the L0 unbounded
+  semantic and algebraic falsification layer complementary to XOps v2's L1–L5
+  (TLA+, xopsvet, unit/synctest, DST, and E2E) stack. Use when identifying high-ROI
   targets for Lean 4 formal proofs, designing minimal faithful models and
   falsification theorems to uncover deep bugs missed by ordinary audits/tests,
   extracting concrete Go counterexamples, or closing proved fixes without
@@ -20,11 +20,11 @@ description: >-
 
 ## 在 XOps 验证体系中的职责边界
 
-遵循 [formal-abstraction-layering.md](../../../docs/development/formal-abstraction-layering.md) 与 [manifest.json](../../../specs/tla/manifest.json)，Lean 4 充当 **`L0 / L1.5` 无界语义与代数证伪层**，与现有五层严格互补：
+遵循 [formal-abstraction-layering.md](../../../docs/development/formal-abstraction-layering.md) 与 [manifest.json](../../../specs/tla/manifest.json)，Lean 4 位于六层验证体系的 **`L0` 无界语义与代数层**，与 `L1..L5` 严格互补：
 
 - **TLA+ / TLC（L1）**：负责有限界下的跨协程/跨进程交错、锁序、两阶段崩溃提交点与时序活性；**不**用 Lean 4 重做已有 TLA+ 的并发交错模型。
 - **`xopsvet`（L2）**：负责局部语法/SSA 规则与兄弟调用点守卫；无法校验序列化单射性、格单调性或跨层语义等价。
-- **Lean 4（L0/L1.5）**：专攻上述层次的结构性盲区——无限字符串/路径/语法域上的全称量化（`∀`）、代数/格/图不变量、跨系统参考语义对齐（OS/FS/RFC/Shell/终端解析器），以及 `manifest.json` 明确记录的 TLC 有限界与 `delegated_to_go` 盲区。
+- **Lean 4（L0）**：专攻上述层次的结构性盲区——无限字符串/路径/语法域上的全称量化（`∀`）、代数/格/图不变量、跨系统参考语义对齐（OS/FS/RFC/Shell/终端解析器），以及 `manifest.json` 明确记录的 TLC 有限界与 `delegated_to_go` 盲区。
 - **与兄弟 skill 的协作**：
   - 本 skill 负责**选点 → 精简双边建模 → 证伪提取反例 → Go 复现锚定 → 补证防漂移**。
   - 当进入多条缺陷的 Go 修复与收口阶段，交由 [convergent-review-fix](../convergent-review-fix/SKILL.md) 控制单模块切片与逐项 5 查；若修复触及 `manifest.json` 映射的 `contract_sources` / `assumption_sources`，叠加 [formal-concurrency-review](../formal-concurrency-review/SKILL.md)。
